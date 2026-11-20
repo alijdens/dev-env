@@ -1608,6 +1608,36 @@ def test_claim_is_a_branch_on_main_and_only_one_wins(shared, tmp_path):
     assert run("list", "in-progress", cwd=shared).stdout.startswith("a\tin-progress\tA\t20")
 
 
+def test_start_claims_a_batch_atomically(shared, tmp_path):
+    bare = tmp_path / "remote.git"
+    run("new", "c", "--title", "C", cwd=shared)
+    commit_all(shared, "plan c")
+    git("push", "-q", cwd=shared)
+
+    # b waits on a, so a batch naming b refuses without claiming a.
+    assert "b is waiting on: a" in fails("start", "a", "b", "--no-pr", cwd=shared)
+    assert "claim/a-and-1-more" not in remote_branches(bare)
+
+    assert run("start", "a", "c", "a", "--no-pr", cwd=shared).stdout == "pushed claim/a-and-1-more\n"
+    assert git("log", "-1", "--format=%s", "claim/a-and-1-more", cwd=bare) == "Claim tasks a, c"
+    git("fetch", "-q", "origin", cwd=shared)
+    git("merge", "-q", "--ff-only", "origin/claim/a-and-1-more", cwd=shared)
+    assert states(shared) == {"a": "in-progress", "b": "todo", "c": "in-progress"}
+    assert "claimed: " in run("show", "a", cwd=shared).stdout
+    assert "claimed: " in run("show", "c", cwd=shared).stdout
+
+    local = init_repo(tmp_path / "local")
+    run("init", "--local", tmp_path / "local-data", cwd=local)
+    for slug, after in (("x", []), ("y", ["x"]), ("z", [])):
+        run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=local)
+    assert "y is waiting on: x" in fails("start", "x", "y", cwd=local)
+    assert states(local) == {"x": "todo", "y": "todo", "z": "todo"}
+    assert run("start", "x", "z", cwd=local).stdout == "claimed x\nclaimed z\n"
+    assert states(local) == {"x": "in-progress", "y": "todo", "z": "in-progress"}
+    assert "claimed: " in run("show", "x", cwd=local).stdout
+    assert "claimed: " in run("show", "z", cwd=local).stdout
+
+
 def test_stale_fails_when_behind_main_or_dirty(shared, tmp_path):
     assert run("stale", cwd=shared).stdout == "up to date with origin/main\n"
 
@@ -1773,6 +1803,7 @@ def test_start_branch_fails_instead_of_branching_from_a_stale_main(repo, tmp_pat
 
 
 def test_start_branch_in_shared_mode_needs_the_claim_on_main(shared):
+    assert "--branch takes a single task" in fails("start", "a", "b", "--branch", cwd=shared)
     assert "needs the claim on main first" in fails("start", "a", "--branch", "--no-pr", cwd=shared)
     assert "--merge needs the claim PR" in fails("start", "a", "--merge", "--no-pr", cwd=shared)
     assert states(shared)["a"] == "todo"

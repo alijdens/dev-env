@@ -2645,21 +2645,28 @@ def move_or_lost(proj, path, dest_dir, slug):
 
 def cmd_start(args):
     proj = find_project(args.dir)
+    slugs = list(dict.fromkeys(args.slugs))
 
     def claim(p, repo):
         tasks = p.tasks()
-        t = p.get(args.slug, tasks)
-        if t.state not in STARTABLE:
-            raise Error(f"{args.slug} is {t.state}, not todo/tech-debt (already claimed?)")
-        blockers = not_ready(Graph.from_tasks(tasks), args.slug, tasks, p.questions())
-        if blockers:
-            raise Error(f"{args.slug} is waiting on: {', '.join(blockers)}")
-        dest = move_or_lost(p, t.path, os.path.join(p.tasks_dir, "in-progress"), args.slug)
-        set_meta(dest, "claimed", claim_stamp(repo))
+        g, questions = Graph.from_tasks(tasks), p.questions()
+        for slug in slugs:
+            t = p.get(slug, tasks)
+            if t.state not in STARTABLE:
+                raise Error(f"{slug} is {t.state}, not todo/tech-debt (already claimed?)")
+            blockers = not_ready(g, slug, tasks, questions)
+            if blockers:
+                raise Error(f"{slug} is waiting on: {', '.join(blockers)}")
+        stamp = claim_stamp(repo)
+        for slug in slugs:
+            dest = move_or_lost(p, tasks[slug].path, os.path.join(p.tasks_dir, "in-progress"), slug)
+            set_meta(dest, "claimed", stamp)
 
     if args.merge and args.no_pr:
         raise Error("--merge needs the claim PR; drop --no-pr")
     if args.branch:
+        if len(slugs) > 1:
+            raise Error("--branch takes a single task")
         if proj.mode == "shared" and not args.merge:
             raise Error("--branch needs the claim on main first: add --merge, or branch once the claim PR has merged")
         code_repo = toplevel()
@@ -2667,17 +2674,27 @@ def cmd_start(args):
             raise Error(f"{code_repo} has uncommitted changes; commit or stash them before `--branch` switches branches")
     if proj.mode == "local":
         claim(proj, None)
-        print(f"claimed {args.slug}")
+        for slug in slugs:
+            print(f"claimed {slug}")
     else:
-        body = (f"Claims task `{args.slug}` by moving it to in-progress. Merge it before the implementation PR (branch `{args.slug}`) starts.\n\n"
-                "If it conflicts with main, someone else claimed the task first: close this PR.")
-        out = open_pr(proj, f"claim/{args.slug}", f"Claim task {args.slug}", body, claim, not args.no_pr)
+        if len(slugs) == 1:
+            slug = slugs[0]
+            branch, title = f"claim/{slug}", f"Claim task {slug}"
+            body = (f"Claims task `{slug}` by moving it to in-progress. Merge it before the implementation PR (branch `{slug}`) starts.\n\n"
+                    "If it conflicts with main, someone else claimed the task first: close this PR.")
+        else:
+            listed = ", ".join(f"`{s}`" for s in slugs)
+            branch = f"claim/{slugs[0]}-and-{len(slugs) - 1}-more"
+            title = f"Claim tasks {', '.join(slugs)}"
+            body = (f"Claims tasks {listed} by moving them to in-progress. Merge it before their implementation PRs start.\n\n"
+                    "If it conflicts with main, someone else claimed one of the tasks first: close this PR.")
+        out = open_pr(proj, branch, title, body, claim, not args.no_pr)
         print(out)
         if args.merge:
             merge_pr(out, toplevel(proj.root))
             print(f"merged {out}")
     if args.branch:
-        start_branch(code_repo, args.slug, proj if proj.mode == "shared" and toplevel(proj.root) == code_repo else None)
+        start_branch(code_repo, slugs[0], proj if proj.mode == "shared" and toplevel(proj.root) == code_repo else None)
 
 
 def start_branch(repo, slug, proj=None, attempts=3):
@@ -3032,11 +3049,11 @@ def main():
     s.add_argument("--hide-done", action="store_true")
     s.set_defaults(fn=cmd_render)
 
-    s = sub.add_parser("start", help="claim a ready task: opens a claim PR against main (local mode: moves it directly)")
-    s.add_argument("slug")
+    s = sub.add_parser("start", help="claim ready tasks: opens one claim PR against main (local mode: moves them directly)")
+    s.add_argument("slugs", nargs="+", metavar="slug")
     s.add_argument("--no-pr", action="store_true", help="only push the claim branch, don't run `gh pr create`")
     s.add_argument("--merge", action="store_true", help="merge the claim PR right away (`gh pr merge --squash --delete-branch`); fails if GitHub refuses")
-    s.add_argument("--branch", action="store_true", help="then create and switch to branch <slug> from the remote main in this checkout")
+    s.add_argument("--branch", action="store_true", help="then create and switch to branch <slug> from the remote main in this checkout (single task only)")
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("ship", help="commit the uncommitted changes under the data root on a branch from main and open a PR (planning, answers)")
