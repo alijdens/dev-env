@@ -1,11 +1,14 @@
 """Drives the `sdd` CLI against throwaway git repos and bare remotes.
 
-The CLI is the lowest layer here, so these tests cover its behavior in detail; `gh` is never
-reached because every PR-opening command runs with `--no-pr`.
+The CLI is the lowest layer here, so these tests cover its behavior in detail; every PR-opening
+command runs with `--no-pr`, and the commands that read a PR's comments reach a fake `gh` (the
+`gh` fixture, on PATH in every test) instead of GitHub.
 """
+import json
 import os
 import shutil
 import subprocess
+import sys
 import textwrap
 from collections import namedtuple
 from pathlib import Path
@@ -13,6 +16,82 @@ from pathlib import Path
 import pytest
 
 TASKS = Path(__file__).resolve().parents[1] / "bin" / "sdd"
+
+FAKE_GH = """\
+#!/usr/bin/env python3
+import json, os, sys
+path, args = os.environ["FAKE_GH_STATE"], sys.argv[1:]
+with open(path) as f:
+    state = json.load(f)
+state["calls"].append(args)
+with open(path, "w") as f:
+    json.dump(state, f)
+if state["offline"]:
+    sys.exit("gh: none of the git remotes point to a GitHub host")
+if args[:2] == ["pr", "list"]:
+    print(json.dumps([{"number": n, "body": b} for n, b in state["prs"].get(args[args.index("--head") + 1], [])]))
+elif args[0] == "api" and "--paginate" in args:
+    comments = state["comments"].get(args[-1].split("/")[-2], [])
+    for i in range(0, max(len(comments), 1), 2):  # one array per page, as `gh api --paginate` prints them
+        print(json.dumps(comments[i:i + 2]))
+else:
+    sys.exit(f"fake gh: unexpected {args}")
+"""
+
+
+class FakeGh:
+    """The PRs and comments the fake `gh` serves, and the calls it got."""
+
+    def __init__(self, path):
+        self.path = path
+        self.save({"offline": True, "prs": {}, "comments": {}, "calls": [], "next_id": 1001})
+
+    def load(self):
+        return json.loads(self.path.read_text())
+
+    def save(self, state):
+        self.path.write_text(json.dumps(state))
+
+    def pr(self, head, number=7, body="Implements the task."):
+        state = self.load()
+        state["offline"] = False
+        state["prs"].setdefault(head, []).append([number, body])
+        self.save(state)
+        return number
+
+    def comment(self, number, body):
+        state = self.load()
+        cid, state["next_id"] = state["next_id"], state["next_id"] + 1
+        state["comments"].setdefault(str(number), []).append({"id": cid, "body": body})
+        self.save(state)
+        return cid
+
+    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review."):
+        return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings} outside={outside} -->\n\n{text}")
+
+    def decisions(self, number, rnd, review, commit, text="The decisions."):
+        return self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={review} commit={commit} -->\n\n{text}")
+
+    def clear_comments(self):
+        state = self.load()
+        state["comments"] = {}
+        self.save(state)
+
+    def calls(self):
+        return self.load()["calls"]
+
+
+@pytest.fixture(autouse=True)
+def gh(tmp_path, monkeypatch):
+    """A `gh` on PATH for every test: offline until a test gives it a PR, so no test reaches the real one."""
+    bin_dir = tmp_path / "ghbin"
+    bin_dir.mkdir()
+    script = bin_dir / "gh"
+    script.write_text(FAKE_GH)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_GH_STATE", str(tmp_path / "gh-state.json"))
+    return FakeGh(tmp_path / "gh-state.json")
 
 
 def run(*args, cwd, check=True):
@@ -135,7 +214,7 @@ def test_new_list_show_and_ready_follow_dependencies(repo):
 
     assert "[WIP] fix [x]" in run("list", cwd=repo).stdout  # brackets in a title are not a list
     assert states(repo) == {"a": "todo", "b": "todo", "td": "tech-debt"}
-    assert set(run("ready", cwd=repo).stdout.split("\n")[:-1]) == {"a\ttodo\t[WIP] fix [x]\t1\t", "td\ttech-debt\tDebt\t0\t"}
+    assert set(run("ready", cwd=repo).stdout.split("\n")[:-1]) == {"a\ttodo\t[WIP] fix [x]\t1\t\t", "td\ttech-debt\tDebt\t0\t\t"}
     show = run("show", "b", cwd=repo).stdout
     assert "prereqs:\n  a\ttodo" in show and "ready: no, waiting on a" in show
     assert str(repo / "docs/arch" / f"{adr}.md") in run("show", "a", cwd=repo).stdout
@@ -149,7 +228,7 @@ def test_new_list_show_and_ready_follow_dependencies(repo):
 def test_ready_counts_the_work_waiting_behind_each_task(repo):
     for slug, after in (("a", []), ("b", ["a"]), ("c", ["b"]), ("d", [])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t2\t\nd\ttodo\tD\t0\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t2\t\t\nd\ttodo\tD\t0\t\t\n"
 
 
 def test_ready_for_a_target_starts_its_longest_chain_first(repo):
@@ -158,9 +237,9 @@ def test_ready_for_a_target_starts_its_longest_chain_first(repo):
                         ("t", ["a", "b1", "b2", "b3"]), ("x", []), ("bx1", ["b"]), ("bx2", ["b"])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
     r = run("ready", "--for", "t", cwd=repo)
-    assert r.stdout == "a0\ttodo\tA0\t3\t\t4\nb\ttodo\tB\t4\t\t3\n"
+    assert r.stdout == "a0\ttodo\tA0\t3\t\t\t4\nb\ttodo\tB\t4\t\t\t3\n"
     assert r.stderr == ""
-    assert run("ready", "--for", "a0", cwd=repo).stdout == "a0\ttodo\tA0\t0\t\t1\n"
+    assert run("ready", "--for", "a0", cwd=repo).stdout == "a0\ttodo\tA0\t0\t\t\t1\n"
     assert "unknown task" in fails("ready", "--for", "zzz", cwd=repo)
     assert "unknown task" in fails("ready", "--for", "", cwd=repo)
 
@@ -191,13 +270,13 @@ def test_ready_for_a_target_takes_the_longest_of_several_paths_and_stops_at_done
     # r reaches t through a -> c and through b: its chain is the longer path, not their sum.
     for slug, after in (("r", []), ("a", ["r"]), ("b", ["r"]), ("c", ["a"]), ("t", ["b", "c"]), ("p", []), ("m", []), ("u", ["m"])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
-    assert run("ready", "--for", "t", cwd=repo).stdout == "r\ttodo\tR\t4\t\t4\n"
+    assert run("ready", "--for", "t", cwd=repo).stdout == "r\ttodo\tR\t4\t\t\t4\n"
     # A done task keeps its `after:` as history: what it once waited on isn't on the way to u.
     run("start", "m", cwd=repo)
     run("done", "m", cwd=repo)
     done_m = next((tmp_path / "data/tasks/done").glob("*/m.md"))
     done_m.write_text(done_m.read_text().replace("after: []", "after: [p]"))
-    assert run("ready", "--for", "u", cwd=repo).stdout == "u\ttodo\tU\t0\t\t1\n"
+    assert run("ready", "--for", "u", cwd=repo).stdout == "u\ttodo\tU\t0\t\t\t1\n"
 
 
 def test_ready_reports_a_dependency_cycle_instead_of_crashing(repo):
@@ -206,7 +285,7 @@ def test_ready_reports_a_dependency_cycle_instead_of_crashing(repo):
     path = repo / "docs/tasks/todo/a.md"
     path.write_text(path.read_text().replace("after: []", "after: [b]"))  # a hand edit; `sdd dep add` rejects it
     r = run("ready", cwd=repo)
-    assert r.stdout == "x\ttodo\tX\t0\t\n"
+    assert r.stdout == "x\ttodo\tX\t0\t\t\n"
     assert "dependency cycle: a -> b -> a" in r.stderr
     assert fails("ready", "--for", "t", cwd=repo) == "sdd: dependency cycle: a -> b -> a\n"
 
@@ -406,7 +485,7 @@ def test_open_blocking_question_holds_a_task_like_a_prerequisite(repo):
     assert path == repo / "docs/questions/open/per-key.md"
     assert f"tasks: [a]\narch: [{adr}]\nrules: []\nblocks: [b]\nasked: " in path.read_text()
 
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\n"
     assert "ready: no, waiting on question per-key" in run("show", "b", cwd=repo).stdout
     assert "per-key\topen (blocks this task)" in run("show", "b", cwd=repo).stdout
     assert "per-key\topen\t" in run("show", "a", cwd=repo).stdout
@@ -426,7 +505,7 @@ def test_open_blocking_question_holds_a_task_like_a_prerequisite(repo):
     assert answered.is_file() and "answered: " in answered.read_text()
     assert run("questions", cwd=repo).stdout == ""
     assert "per-key\tanswered" in run("questions", "--all", cwd=repo).stdout
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\nb\ttodo\tB\t0\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\nb\ttodo\tB\t0\t\t\n"
     assert "already answered" in fails("answer", "per-key", cwd=repo)
 
 
@@ -623,7 +702,7 @@ def test_needs_marks_tasks_an_agent_cannot_do_alone(repo):
     run("new", "smoke", "--title", "Live smoke", "--needs", "user", "secret", cwd=repo)
     run("new", "a", "--title", "A", cwd=repo)
     assert "needs: [user, secret]" in (repo / "docs/tasks/todo/smoke.md").read_text()
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\nsmoke\ttodo\tLive smoke\t0\tuser,secret\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\nsmoke\ttodo\tLive smoke\t0\tuser,secret\t\n"
     assert "needs: user, secret" in run("show", "smoke", cwd=repo).stdout
     assert "needs:" not in run("show", "a", cwd=repo).stdout
 
@@ -1727,7 +1806,7 @@ def test_done_in_the_code_repo_is_a_working_tree_move(shared):
     dest = run("done", "a", cwd=shared).stdout.strip()
     assert Path(dest).parent.parent.name == "done" and Path(dest).is_file()
     assert git("status", "--porcelain", cwd=shared) != ""
-    assert run("ready", cwd=shared).stdout == "b\ttodo\tB\t0\t\n"
+    assert run("ready", cwd=shared).stdout == "b\ttodo\tB\t0\t\t\n"
 
 
 def test_release_moves_a_claimed_task_back(shared, tmp_path):
@@ -2006,3 +2085,328 @@ def test_changes_tells_docs_from_code_and_tasks_that_left_the_open_states(repo):
     commit_all(repo)
     assert changes("README.md", "AGENTS.md") == ["code", "  the `sdd:` line in AGENTS.md or CLAUDE.md"]
     assert run("changes", "HEAD", cwd=repo).stdout == "docs\n"
+
+
+# --- light tasks and escalations -----------------------------------------------------------
+
+
+def test_new_light_marks_the_task_and_ready_and_show_say_so(repo):
+    run("new", "a", "--title", "A", "--light", "--needs", "user", cwd=repo)
+    run("new", "b", "--title", "B", cwd=repo)
+    run("new", "t", "--title", "T", "--after", "a", "b", cwd=repo)
+    assert "worker: light\n" in (repo / "docs/tasks/todo/a.md").read_text()
+    assert "worker" not in (repo / "docs/tasks/todo/b.md").read_text()
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\nb\ttodo\tB\t1\t\t\n"
+    assert run("ready", "--for", "t", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\t2\nb\ttodo\tB\t1\t\t\t2\n"
+    assert "worker: light\n" in run("show", "a", cwd=repo).stdout
+    assert "worker:" not in run("show", "b", cwd=repo).stdout
+    assert "worker: light\n" in run("brief", "a", cwd=repo).stdout
+
+
+def test_validate_rejects_a_worker_that_is_not_light_and_escalating_a_task_that_is_not(repo):
+    run("new", "a", "--title", "A", "--light", cwd=repo)
+    run("new", "b", "--title", "B", cwd=repo)
+    a, b = repo / "docs/tasks/todo/a.md", repo / "docs/tasks/todo/b.md"
+    a.write_text(a.read_text().replace("worker: light", "worker: light\nescalated: 2"))
+    assert run("validate", cwd=repo).returncode == 0
+
+    b.write_text(b.read_text().replace("title: B", "title: B\nworker: heavy"))
+    out = run("validate", cwd=repo, check=False)
+    assert out.returncode == 1 and f"{b}: worker must be `light`, got 'heavy'" in out.stdout
+
+    b.write_text(b.read_text().replace("worker: heavy", "escalated: 1"))
+    out = run("validate", cwd=repo, check=False)
+    assert out.returncode == 1 and f"{b}: escalated needs worker: light" in out.stdout
+
+    b.write_text(b.read_text().replace("escalated: 1", "worker: light\nescalated: soon"))
+    out = run("validate", cwd=repo, check=False)
+    assert out.returncode == 1 and f"{b}: escalated must be the review round" in out.stdout
+
+
+def claimed_light_tasks(repo, tmp_path, *slugs, plain=()):
+    """Local-mode tasks, light and `plain` ones, all in progress."""
+    data = tmp_path / "data"
+    run("init", "--local", data, cwd=repo)
+    for slug in slugs:
+        run("new", slug, "--title", slug.upper(), "--light", cwd=repo)
+    for slug in plain:
+        run("new", slug, "--title", slug.upper(), cwd=repo)
+    run("start", *slugs, *plain, cwd=repo)
+    return data
+
+
+def test_escalate_marks_a_light_task_once(repo, tmp_path):
+    data = claimed_light_tasks(repo, tmp_path, "a", plain=["p"])
+    run("new", "t", "--title", "T", "--light", cwd=repo)
+    task = data / "tasks/in-progress/a.md"
+    assert run("escalate", "a", "--round", 2, cwd=repo).stdout == "escalated a: round 2\n"
+    assert "escalated: 2\n" in task.read_text()
+    assert "escalated: 2\n" in run("show", "a", cwd=repo).stdout
+    assert run("validate", cwd=repo).returncode == 0
+
+    before = task.read_text()
+    assert "already escalated (round 2)" in run("escalate", "a", "--round", 2, cwd=repo).stdout
+    assert "already escalated (round 2)" in run("escalate", "a", "--round", 3, cwd=repo).stdout  # the first round stays
+    assert task.read_text() == before
+
+    assert "isn't a light task" in fails("escalate", "p", "--round", 1, cwd=repo)
+    assert "t is todo" in fails("escalate", "t", "--round", 1, cwd=repo)
+    assert "from 1" in fails("escalate", "a", "--round", 0, cwd=repo)
+    assert "unknown task" in fails("escalate", "zzz", "--round", 1, cwd=repo)
+    fails("escalate", "a", cwd=repo)  # --round is required
+
+    run("done", "a", cwd=repo)
+    run("done", "p", cwd=repo)
+    run("start", "t", cwd=repo)
+    assert "escalated t: round 4" in run("escalate", "t", "--round", 4, cwd=repo).stdout
+    run("done", "t", cwd=repo)
+    assert "escalated: 4\n" in next((data / "tasks/done").glob("*/t.md")).read_text()
+
+
+def test_escalations_count_the_done_light_tasks_that_were_escalated(repo, tmp_path, gh):
+    data = claimed_light_tasks(repo, tmp_path, "a", "b", "c", plain=["p"])
+    run("escalate", "a", "--round", 2, cwd=repo)
+    run("escalate", "c", "--round", 1, cwd=repo)
+    run("new", "open", "--title", "Open", "--light", cwd=repo)
+    assert run("escalations", cwd=repo).stdout == "light: 0 done, 0 escalated (0%)\n"
+
+    for slug in ("a", "b", "c", "p"):
+        run("done", slug, cwd=repo)
+    assert run("escalations", cwd=repo).stdout == "light: 3 done, 2 escalated (67%)\na\t2\tA\nc\t1\tC\n"
+    assert gh.calls() == []
+
+    run("start", "open", cwd=repo)
+    run("done", "open", cwd=repo)
+    assert run("escalations", cwd=repo).stdout.startswith("light: 4 done, 2 escalated (50%)\n")
+    assert (data / "tasks/done").is_dir()
+
+
+# --- what to do next on a PR ---------------------------------------------------------------
+
+
+def parsed(out):
+    return dict(line.split(": ", 1) for line in out.splitlines())
+
+
+# (the PR's markers in order, what `sdd round` says besides pr, reviews, decisions and rules): one row per row of the
+# decision table. A review is (round, findings, outside), its commit r<position>; a decisions marker is (round,), commit d<position>.
+ROUNDS = [
+    ([], {"round": "1", "next": "review", "agent": "fresh", "model": "default"}),
+    ([("r", 1, "0/0/0/0", 0)], {"round": "1", "next": "approve"}),
+    ([("r", 1, "0/0/0/2", 0)], {"round": "1", "next": "final-fix", "agent": "resume"}),
+    ([("r", 1, "0/0/0/2", 1)], {"round": "1", "next": "final-fix", "agent": "resume"}),
+    ([("r", 1, "0/0/0/2", 2)], {"round": "1", "next": "approve"}),
+    ([("r", 1, "0/0/1/3", 0)], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 1, "1/0/0/0", 0)], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 3, "0/1/0/0", 0)], {"round": "3", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 4, "0/1/0/0", 0)], {"round": "4", "next": "fix", "agent": "fresh", "model": "stronger"}),
+    ([("r", 5, "0/0/1/0", 0)], {"round": "5", "next": "fix", "agent": "fresh", "model": "stronger"}),
+    ([("r", 6, "0/0/1/0", 0)], {"round": "6", "next": "stop"}),
+    ([("r", 1, "0/0/0/1", 0), ("d", 1)], {"round": "1", "next": "approve"}),
+    ([("r", 1, "0/0/1/1", 0), ("d", 1)], {"round": "2", "next": "review", "agent": "fresh", "model": "default", "range": "r0..d1"}),
+    ([("r", 1, "0/0/1/0", 0), ("d", 1), ("r", 2, "0/0/1/0", 0), ("d", 2), ("r", 3, "0/1/0/0", 0), ("d", 3)],
+     {"round": "4", "next": "review", "agent": "fresh", "model": "stronger", "range": "r4..d5"}),
+]
+
+
+def markers_of(gh, number, spec):
+    ids = {"r": [], "d": []}
+    for i, (kind, rnd, *rest) in enumerate(spec):
+        if kind == "r":
+            ids["r"].append(gh.review(number, rnd, f"r{i}", rest[0], rest[1]))
+        else:
+            ids["d"].append(gh.decisions(number, rnd, ids["r"][-1], f"d{i}"))
+    return ids
+
+
+@pytest.mark.parametrize("spec,expected", ROUNDS, ids=[f"row{i}" for i in range(len(ROUNDS))])
+def test_round_says_what_the_orchestrator_does_next(repo, gh, spec, expected):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    ids = markers_of(gh, number, spec)
+    out = parsed(run("round", "a", cwd=repo).stdout)
+    assert out.pop("pr") == "12"
+    assert out.pop("rules") == "dispatch.md"
+    assert out.pop("reviews", "") == " ".join(map(str, ids["r"]))
+    assert out.pop("decisions", "") == " ".join(map(str, ids["d"]))
+    assert out == expected
+
+
+def test_round_prints_its_lines_in_order_and_leaves_out_what_does_not_apply(repo, gh):
+    run("new", "a", "--title", "A", "--light", cwd=repo)
+    number = gh.pr("a", 12)
+    r1 = gh.review(number, 1, "c1", "0/0/1/0")
+    d1 = gh.decisions(number, 1, r1, "c2")
+    r2 = gh.review(number, 2, "c3", "0/1/0/0")
+    assert run("round", "a", cwd=repo).stdout == (
+        f"pr: 12\nround: 2\nnext: fix\nagent: fresh\nmodel: default\nescalate: 2\nreviews: {r1} {r2}\ndecisions: {d1}\nrules: dispatch.md\n")
+    d2 = gh.decisions(number, 2, r2, "c4")
+    assert run("round", "a", cwd=repo).stdout == (
+        f"pr: 12\nround: 3\nnext: review\nagent: fresh\nmodel: default\nreviews: {r1} {r2}\ndecisions: {d1} {d2}\nrange: c3..c4\nrules: dispatch.md\n")
+    assert run("round", "a", cwd=repo).stdout.count("\n") == 9
+
+
+def test_round_asks_a_light_task_to_escalate_only_the_first_time(repo, tmp_path, gh):
+    claimed_light_tasks(repo, tmp_path, "a", "b", plain=["p"])
+    for slug, number in (("a", 1), ("b", 2), ("p", 3)):
+        gh.pr(slug, number)
+        gh.review(number, 1, "c1", "0/0/1/0")
+    assert parsed(run("round", "a", cwd=repo).stdout)["escalate"] == "1"
+    assert "escalate" not in parsed(run("round", "p", cwd=repo).stdout)
+
+    run("escalate", "a", "--round", 1, cwd=repo)
+    out = parsed(run("round", "a", cwd=repo).stdout)
+    assert out["next"] == "fix" and out["model"] == "default" and "escalate" not in out
+
+    gh.pr("b", 2)
+    gh.review(2, 2, "c2", "0/0/0/2", 0)  # lows only: the resumed worker keeps its model, nothing is escalated
+    out = parsed(run("round", "b", "--pr", 2, cwd=repo).stdout)
+    assert out["next"] == "final-fix" and "model" not in out and "escalate" not in out
+
+
+def test_round_names_the_stronger_model_even_for_a_light_task_that_reaches_round_four(repo, gh):
+    run("new", "a", "--title", "A", "--light", cwd=repo)
+    gh.review(gh.pr("a"), 4, "c1", "0/0/1/0")
+    out = parsed(run("round", "a", cwd=repo).stdout)
+    assert out["next"] == "fix" and out["model"] == "stronger"
+
+
+def test_round_takes_the_pr_number_without_looking_for_the_branch(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("elsewhere", 31)
+    gh.review(number, 1, "c1", "0/0/0/0")
+    out = parsed(run("round", "a", "--pr", 31, cwd=repo).stdout)
+    assert out["pr"] == "31" and out["next"] == "approve"
+    assert not any(call[:2] == ["pr", "list"] for call in gh.calls())
+    assert "no open PR with head branch a" in fails("round", "a", cwd=repo)
+
+
+def test_round_reads_only_comments_whose_first_line_is_a_marker_across_pages(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a")
+    gh.comment(number, "Looks good to me.")
+    gh.comment(number, "Quoting it: <!-- sdd-review pr=7 round=3 commit=x findings=0/0/0/0 outside=0 -->")
+    gh.comment(number, "intro\n<!-- sdd-review pr=7 round=3 commit=x findings=0/0/0/0 outside=0 -->")
+    r1 = gh.review(number, 1, "c1", "0/0/1/0")
+    gh.comment(number, "ack")
+    d1 = gh.decisions(number, 1, r1, "c2")
+    r2 = gh.review(number, 2, "c3", "0/0/0/0")
+    out = parsed(run("round", "a", cwd=repo).stdout)
+    assert (out["round"], out["next"], out["reviews"], out["decisions"]) == ("2", "approve", f"{r1} {r2}", str(d1))
+
+
+def test_round_fails_on_what_it_cannot_read(repo, gh, monkeypatch, tmp_path):
+    run("new", "a", "--title", "A", cwd=repo)
+    assert "none of the git remotes" in fails("round", "a", cwd=repo)  # gh offline
+
+    number = gh.pr("a")
+    old = gh.comment(number, f"<!-- sdd-review pr={number} round=1 commit=c1 -->\n\nPosted before the counts.")
+    assert f"comment {old}: the sdd-review marker has no findings=" in fails("round", "a", cwd=repo)
+
+    gh.clear_comments()
+    gh.review(number, 2, "c2", "1/2")
+    assert "must be <critical>/<high>/<medium>/<low>" in fails("round", "a", cwd=repo)
+
+    gh.clear_comments()
+    bad = gh.comment(number, "<!-- sdd-decisions pr=7 round=x review=1 commit=c -->")
+    assert f"comment {bad}: the sdd-decisions marker's round=x isn't a number" in fails("round", "a", cwd=repo)
+
+    gh.clear_comments()
+    orphan = gh.decisions(number, 3, 99, "c9")
+    assert f"comment {orphan}: no sdd-review comment for the sdd-decisions marker's round 3" in fails("round", "a", cwd=repo)
+    assert "unknown task" in fails("round", "zzz", "--pr", number, cwd=repo)
+
+    bare = tmp_path / "nogh"
+    bare.mkdir()
+    (bare / "python3").symlink_to(sys.executable)  # not a pyenv shim, which needs bash on PATH
+    (bare / "git").symlink_to(shutil.which("git"))
+    monkeypatch.setenv("PATH", str(bare))
+    assert "`gh` not found" in fails("round", "a", cwd=repo)
+
+
+def test_round_names_the_installed_dispatch_rules(repo, gh, tmp_path):
+    run("new", "a", "--title", "A", cwd=repo)
+    gh.pr("a")
+    installed = tmp_path / "installed"
+    (installed / "bin").mkdir(parents=True)
+    (installed / "docs/sdd").mkdir(parents=True)
+    shutil.copy(TASKS, installed / "bin/sdd")
+    r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
+    assert parsed(r.stdout)["rules"] == "dispatch.md", r.stderr
+    (installed / "docs/sdd/dispatch.md").write_text("Rules.\n")
+    r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
+    assert parsed(r.stdout)["rules"] == str(installed / "docs/sdd/dispatch.md"), r.stderr
+
+
+# --- the context a fix worker and a re-reviewer get in one call ----------------------------
+
+
+def test_brief_fix_adds_the_pr_description_and_the_latest_review(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    number = gh.pr("a", 12, body="Adds A.\n\nCloses nothing.")
+    gh.review(number, 1, "oldsha", "0/0/1/0", text="Round one: rename it.")
+    latest = gh.review(number, 2, head, "0/1/0/0", text="Round two: fix the bound.")
+
+    out = run("brief", "a", "--fix", cwd=repo).stdout
+    plain = run("brief", "a", cwd=repo).stdout
+    assert out.split("\n\n=== PR #12 description\n\n")[0].split("\n\n=== ", 1)[1].rstrip("\n") == plain.split("\n\n=== ", 1)[1].rstrip("\n")  # the brief, then the PR's parts
+    description, review = out.split("\n\n=== PR #12 description\n\n")[1].split(f"\n\n=== latest review: comment {latest}\n\n")
+    assert description == "Adds A.\n\nCloses nothing."
+    assert review.startswith(f"<!-- sdd-review pr=12 round=2 commit={head} ") and review.rstrip().endswith("Round two: fix the bound.")
+    assert "Round one" not in out
+    toc = out.split("\n\n=== ", 1)[0].splitlines()
+    assert toc[-2].endswith("PR #12 description") and toc[-1].endswith(f"latest review: comment {latest}")
+    assert run("brief", "a", "--fix", cwd=repo).stdout == out  # the same call again, the same brief
+
+    short = gh.review(number, 3, head[:7], "0/0/1/0")
+    assert f"latest review: comment {short}" in run("brief", "a", "--fix", cwd=repo).stdout
+
+
+def test_brief_fix_needs_the_review_of_the_checked_out_commit(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert "none of the git remotes" in fails("brief", "a", "--fix", cwd=repo)
+    number = gh.pr("a")
+    assert "no sdd-review comment" in fails("brief", "a", "--fix", cwd=repo)
+    gh.review(number, 1, "0123abc", "0/0/1/0")
+    err = fails("brief", "a", "--fix", cwd=repo)
+    assert "0123abc" in err and head in err
+    fails("brief", "a", "--fix", "--review", cwd=repo)
+    gh.comment(number, "<!-- sdd-review pr=7 round=2 findings=0/0/1/0 outside=0 -->")
+    assert "the sdd-review marker has no commit=" in fails("brief", "a", "--fix", cwd=repo)
+
+
+def test_brief_fix_too_long_to_print_goes_to_a_file_like_any_brief(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", body="y" * 30_000)
+    gh.review(number, 1, git("rev-parse", "HEAD", cwd=repo), "0/0/1/0")
+    out = run("brief", "a", "--fix", cwd=repo).stdout
+    toc, note = out.rstrip().split("\n\n")
+    path = Path(note.rsplit(" ", 1)[1])
+    try:
+        assert "PR #7 description" in toc and "y" * 30_000 in path.read_text() and "latest review: comment" in path.read_text()
+    finally:
+        path.unlink()
+
+
+def test_brief_review_adds_the_earlier_reviews_decisions_and_the_fixes_range(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    first = run("brief", "a", "--review", cwd=repo)
+    assert "no earlier reviews read" in first.stderr  # gh offline: the first review needs nothing from the PR
+
+    number = gh.pr("a")
+    assert run("brief", "a", "--review", cwd=repo).stdout == first.stdout  # a PR with no markers yet
+    gh.comment(number, "Thanks!")
+    r1 = gh.review(number, 1, "c1", "0/0/1/0", text="Round one findings.")
+    d1 = gh.decisions(number, 1, r1, "c2", text="Round one decisions.")
+    out = run("brief", "a", "--review", cwd=repo).stdout
+    tail = out.split("\n\n=== sdd-review comment ", 1)[1]
+    assert tail.startswith(f"{r1}\n\n<!-- sdd-review pr=7 round=1 commit=c1 ") and "Thanks!" not in out
+    assert tail.index("Round one findings.") < tail.index(f"=== sdd-decisions comment {d1}") < tail.index("Round one decisions.")
+    assert tail.rstrip().endswith("=== fixes since the last review (git diff range)\n\nc1..c2")
+
+    r2 = gh.review(number, 2, "c3", "0/0/0/0")  # the latest marker is a review again: no range to show
+    out = run("brief", "a", "--review", cwd=repo).stdout
+    assert out.index(f"sdd-review comment {r1}") < out.index(f"sdd-review comment {r2}") and "fixes since" not in out
+    assert "fixes since" not in run("brief", "a", cwd=repo).stdout

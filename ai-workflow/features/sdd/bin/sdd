@@ -1058,6 +1058,92 @@ def merge_pr(url, cwd):
     raise Error(f"{url} is open but `gh pr merge` failed:\n{r.stderr.strip()}")
 
 
+# --- review and decision markers on a PR ---------------------------------------------------
+
+
+Marker = namedtuple("Marker", "kind id body fields")
+MARKER_LINE_RE = re.compile(r"^<!--\s*(sdd-review|sdd-decisions)\s+(.*?)\s*-->$")
+# A review past this many rounds without approval goes to the user; from `STRONGER_FROM` on, agents run on the stronger model.
+ROUND_CAP = 5
+STRONGER_FROM = 4
+
+
+def gh(repo, *args):
+    try:
+        r = subprocess.run(["gh", *args], cwd=repo, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Error("`gh` not found: the PR's comments are read through the GitHub CLI") from None
+    if r.returncode != 0:
+        raise Error(f"`gh {' '.join(args)}` failed:\n{r.stderr.strip()}")
+    return r.stdout
+
+
+def find_pr(repo, slug):
+    """(number, description) of the open PR whose head branch is `slug`."""
+    prs = json.loads(gh(repo, "pr", "list", "--head", slug, "--state", "open", "--json", "number,body"))
+    if len(prs) != 1:
+        raise Error(f"no open PR with head branch {slug}" if not prs else f"several open PRs have head branch {slug}: " + ", ".join(f"#{p['number']}" for p in prs))
+    return prs[0]["number"], prs[0].get("body") or ""
+
+
+def pr_markers(repo, number):
+    """The PR's comments whose first line is an sdd-review or sdd-decisions marker, oldest first."""
+    text, comments, decoder = gh(repo, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments").strip(), [], json.JSONDecoder()
+    while text:  # --paginate prints one JSON array per page, back to back
+        page, end = decoder.raw_decode(text)
+        comments += page
+        text = text[end:].lstrip()
+    markers = []
+    for c in comments:
+        body = c.get("body") or ""
+        m = MARKER_LINE_RE.match(body.split("\n", 1)[0].strip())
+        if m:
+            markers.append(Marker(m.group(1), c["id"], body, dict(kv.split("=", 1) for kv in m.group(2).split() if "=" in kv)))
+    return markers
+
+
+def marker_field(m, key):
+    value = m.fields.get(key)
+    if not value:
+        raise Error(f"comment {m.id}: the {m.kind} marker has no {key}=")
+    return value
+
+
+def marker_round(m):
+    value = marker_field(m, "round")
+    if not value.isdigit():
+        raise Error(f"comment {m.id}: the {m.kind} marker's round={value} isn't a number")
+    return int(value)
+
+
+def review_counts(m):
+    """(critical, high, medium, low, outside) of a review marker."""
+    raw = m.fields.get("findings")
+    if raw is None:
+        raise Error(f"comment {m.id}: the sdd-review marker has no findings= (a review posted before `sdd round` counted them)")
+    counts = raw.split("/")
+    if len(counts) != 4 or not all(c.isdigit() for c in counts) or not m.fields.get("outside", "0").isdigit():
+        raise Error(f"comment {m.id}: the sdd-review marker's findings={raw} outside={m.fields.get('outside')} must be <critical>/<high>/<medium>/<low> and a number")
+    return (*map(int, counts), int(m.fields.get("outside", "0")))
+
+
+def decided_review(markers, decisions):
+    """The review a decisions marker answers: the one it names, else the latest of its round."""
+    reviews = [m for m in markers if m.kind == "sdd-review"]
+    named = [m for m in reviews if str(m.id) == decisions.fields.get("review")]
+    found = named or [m for m in reviews if marker_round(m) == marker_round(decisions)]
+    if not found:
+        raise Error(f"comment {decisions.id}: no sdd-review comment for the sdd-decisions marker's round {marker_round(decisions)}")
+    return found[-1]
+
+
+def fixes_range(markers):
+    """`<commit the review names>..<commit the decisions name>` when the latest marker is a decisions one, else None."""
+    if not markers or markers[-1].kind != "sdd-decisions":
+        return None
+    return f"{marker_field(decided_review(markers, markers[-1]), 'commit')}..{marker_field(markers[-1], 'commit')}"
+
+
 def slugify(text, limit=40):
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", text.lower())).strip("-")[:limit].rstrip("-") or "changes"
 
@@ -1315,6 +1401,8 @@ def cmd_new(args):
         set_meta(path, "uses", args.uses)
     if args.needs:
         set_meta(path, "needs", args.needs)
+    if args.light:
+        set_meta(path, "worker", "light")
     print(path)
 
 
@@ -1887,7 +1975,7 @@ def cmd_ready(args):
         order = lambda s: (-behind[s], s)
     for slug in sorted(ready, key=order):
         t = tasks[slug]
-        row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or [])]
+        row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or []), t.meta.get("worker", "")]
         print("\t".join(row + ([str(chain[slug])] if args.target is not None else [])))
 
 
@@ -1952,6 +2040,9 @@ def print_show(data, slug):
         print(f"claimed: {t.meta['claimed']}")
     if t.meta.get("needs"):
         print(f"needs: {', '.join(t.meta['needs'])}")
+    for key in ("worker", "escalated"):
+        if t.meta.get(key):
+            print(f"{key}: {t.meta[key]}")
     state_of = lambda s: tasks[s].state if s in tasks else "missing"
     print("prereqs:" + "".join(f"\n  {p}\t{state_of(p)}" for p in g.prereqs(slug)))
     print("dependents:" + "".join(f"\n  {d}\t{state_of(d)}" for d in g.dependents(slug)))
@@ -2063,13 +2154,52 @@ def brief_parts(data, slug, review=False, full=False):
     return parts
 
 
+def pr_part(title, text):
+    return (title, text, len(text.encode()), None)
+
+
+def fix_parts(slug):
+    """The PR's description and the latest review, for the worker that fixes it: the review must be of the checked-out commit."""
+    repo = toplevel()
+    number, description = find_pr(repo, slug)
+    reviews = [m for m in pr_markers(repo, number) if m.kind == "sdd-review"]
+    if not reviews:
+        raise Error(f"PR #{number} has no sdd-review comment to fix")
+    latest = reviews[-1]
+    head, commit = git("rev-parse", "HEAD", cwd=repo).stdout.strip(), marker_field(latest, "commit")
+    if not (head.startswith(commit) or commit.startswith(head)):
+        raise Error(f"the latest review (comment {latest.id}) is of commit {commit}, but HEAD is {head}: "
+                    "check out the commit it reviewed, or wait for the review of this one")
+    return [pr_part(f"PR #{number} description", description.rstrip()), pr_part(f"latest review: comment {latest.id}", latest.body.rstrip())]
+
+
+def rereview_parts(slug):
+    """The earlier reviews and decisions on the PR, and the commits the fixes made. A review of a branch with no PR
+    yet, or with `gh` out of reach, is the first one: it only says so on stderr."""
+    try:
+        repo = toplevel()
+        number, _ = find_pr(repo, slug)
+        markers = pr_markers(repo, number)
+        fixes = fixes_range(markers)
+    except Error as e:
+        print(f"sdd: no earlier reviews read: {e}", file=sys.stderr)
+        return []
+    parts = [pr_part(f"{m.kind} comment {m.id}", m.body.rstrip()) for m in markers]
+    return parts + ([pr_part("fixes since the last review (git diff range)", fixes)] if fixes else [])
+
+
 def cmd_brief(args):
     """Prints a task and everything linked to it, review checks included so a worker keeps them from the start:
     what `working.md` asks a worker to read, and with `--review` what `reviewing.md` asks a reviewer to read, in
     one output instead of a dozen reads. A table of contents with sizes comes first, ADRs, specs the task only uses
     and answered questions are cut to what binds the work unless `--full`, and a brief too long for a tool to print
-    in full goes to a file."""
+    in full goes to a file. `--fix` adds the PR's description and the latest review, and `--review` the earlier reviews
+    and decisions and the commits the fixes made, all in the same output."""
     parts = brief_parts(Loaded(find_project(args.dir)), args.slug, args.review, args.full)
+    if args.fix:
+        parts += fix_parts(args.slug)
+    elif args.review:
+        parts += rereview_parts(args.slug)
     toc = "contents (bytes):\n" + "".join(f"  {size:>6}  {title}\n" for title, _, size, _ in parts)
     brief = toc + "".join(f"\n=== {title}\n\n{text}\n" for title, text, _, _ in parts)
     if len(brief) <= BRIEF_MAX:
@@ -2378,6 +2508,12 @@ def cmd_validate(args):
             continue
         if not meta.get("title"):
             errors.append(f"{path}: missing title")
+        if "worker" in meta and meta["worker"] != "light":
+            errors.append(f"{path}: worker must be `light`, got {meta['worker']!r}; leave it out for the default model")
+        if "escalated" in meta and meta.get("worker") != "light":
+            errors.append(f"{path}: escalated needs worker: light; only a light task is escalated")
+        elif "escalated" in meta and not (meta["escalated"].isdigit() and int(meta["escalated"]) >= 1):
+            errors.append(f"{path}: escalated must be the review round, a positive number, got {meta['escalated']!r}")
         tasks[slug] = Task(state, path, date, meta)
     for d in proj.state_dirs():
         # Projects set up before ideas existed get their directories from the next mutating command.
@@ -2798,8 +2934,78 @@ def cmd_done(args):
     print(open_pr(proj, f"done/{args.slug}", f"Finish task {args.slug}", body, finish, not args.no_pr))
 
 
+def cmd_escalate(args):
+    """Marks a light task whose review found more than lows: its fix went to the default model. Not committed: the fix worker does."""
+    proj = find_project(args.dir)
+    t = proj.get(args.slug)
+    if t.meta.get("worker") != "light":
+        raise Error(f"{args.slug} isn't a light task (`worker: light`): there is nothing to escalate")
+    if t.state not in ("in-progress", "done"):
+        raise Error(f"{args.slug} is {t.state}: only a task with a PR is escalated")
+    if args.round < 1:
+        raise Error("--round is the review's round, from 1")
+    if t.meta.get("escalated"):  # the first round stays: the orchestrator may ask again before the mark reaches its checkout
+        print(f"{args.slug} is already escalated (round {t.meta['escalated']})")
+        return
+    set_meta(t.path, "escalated", args.round)
+    print(f"escalated {args.slug}: round {args.round}")
+
+
+def cmd_escalations(args):
+    """How often a light task had to be redone on the default model, from the done tasks."""
+    light = [(slug, t) for slug, t in find_project(args.dir).tasks().items() if t.state == "done" and t.meta.get("worker") == "light"]
+    escalated = [(slug, t) for slug, t in light if t.meta.get("escalated")]
+    print(f"light: {len(light)} done, {len(escalated)} escalated ({int(100 * len(escalated) / len(light) + 0.5) if light else 0}%)")
+    for slug, t in escalated:
+        print("\t".join([slug, t.meta["escalated"], t.meta.get("title", "")]))
+
+
+def cmd_round(args):
+    """What the orchestrator does next on a task's PR, from the review and decisions markers alone."""
+    proj = find_project(args.dir)
+    t = proj.get(args.slug)
+    repo = toplevel()
+    number = args.pr if args.pr is not None else find_pr(repo, args.slug)[0]
+    markers = pr_markers(repo, number)
+    for m in markers:
+        if m.kind == "sdd-review":
+            review_counts(m)
+        marker_round(m)
+    step = {"round": 1, "next": "review", "agent": "fresh"}
+    last = markers[-1] if markers else None
+    if last is not None:
+        rnd = marker_round(last)
+        review = last if last.kind == "sdd-review" else decided_review(markers, last)
+        critical, high, medium, low, outside = review_counts(review)
+        above = critical + high + medium
+        if last.kind == "sdd-decisions":
+            step = {"round": rnd, "next": "approve"} if not above else {"round": rnd + 1, "next": "review", "agent": "fresh"}
+        elif above:
+            step = {"round": rnd, "next": "fix", "agent": "fresh"} if rnd <= ROUND_CAP else {"round": rnd, "next": "stop"}
+        elif low > outside:
+            step = {"round": rnd, "next": "final-fix", "agent": "resume"}
+        else:
+            step = {"round": rnd, "next": "approve"}
+    if step["next"] in ("review", "fix"):
+        step["model"] = "stronger" if step["round"] >= STRONGER_FROM else "default"
+    if step["next"] == "fix" and t.meta.get("worker") == "light" and not t.meta.get("escalated"):
+        step["escalate"] = step["round"]
+    if markers:
+        step["reviews"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-review")
+        step["decisions"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-decisions")
+        step["range"] = fixes_range(markers) if step["next"] == "review" else None
+    here = os.path.dirname(os.path.realpath(__file__))
+    installed = os.path.normpath(os.path.join(here, "..", "docs", "sdd", "dispatch.md"))
+    step["rules"] = installed if os.path.isfile(installed) else "dispatch.md"
+    order = ("round", "next", "agent", "model", "escalate", "reviews", "decisions", "range", "rules")
+    print(f"pr: {number}")
+    for key in order:
+        if step.get(key) not in (None, ""):
+            print(f"{key}: {step[key]}")
+
+
 READ_ONLY = (cmd_ready, cmd_show, cmd_brief, cmd_cost, cmd_list, cmd_context, cmd_checks, cmd_records, cmd_areas,
-             cmd_questions, cmd_blockers, cmd_ideas, cmd_validate, cmd_render, cmd_doc)
+             cmd_questions, cmd_blockers, cmd_ideas, cmd_validate, cmd_render, cmd_doc, cmd_round, cmd_escalations)
 
 
 def run_command(args):
@@ -2862,6 +3068,7 @@ def main():
     s.add_argument("--spec", nargs="+", action="extend", default=[], metavar="SPEC", help="specs it implements or changes")
     s.add_argument("--uses", nargs="+", action="extend", default=[], metavar="SPEC", help="specs of components it relies on without changing them: `sdd brief` prints only their summary")
     s.add_argument("--needs", nargs="+", action="extend", default=[], metavar="WHAT", help="what an agent can't provide on its own (e.g. user, secret); `sdd ready` shows it and orchestrated runs skip the task")
+    s.add_argument("--light", action="store_true", help="a very simple task: sets `worker: light`, so its worker runs on a cheaper model (`sdd ready` shows it)")
     s.set_defaults(fn=cmd_new)
 
     for kind, what, create_help in ((ADR, "decisions", "create an architecture decision record dated today"),
@@ -2962,7 +3169,7 @@ def main():
     s.add_argument("state", nargs="?", choices=[*OPEN_STATES, "done"])
     s.set_defaults(fn=cmd_list)
 
-    s = sub.add_parser("ready", help="list todo/tech-debt tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs")
+    s = sub.add_parser("ready", help="list todo/tech-debt tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty)")
     s.add_argument("--for", dest="target", metavar="SLUG", help="only SLUG and the ones it waits on, longest chain to SLUG first; adds that chain's length as a last column, counts only the work waiting on the way to SLUG, and prints to stderr what else holds it up")
     s.set_defaults(fn=cmd_ready)
 
@@ -2972,10 +3179,27 @@ def main():
 
     s = sub.add_parser("brief", help="print a task with its ADRs and rules (each followed by its amendments and successors), specs, questions and review checks, after a table of contents; --review adds goal, principles and dependents; to a file when too long to print")
     s.add_argument("slug")
-    s.add_argument("--review", action="store_true", help="what a reviewer reads: also the project docs and the dependents' task files")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--review", action="store_true", help="what a reviewer reads: also the project docs and the dependents' task files, and when the PR has earlier "
+                   "reviews or decisions, their comments and the commit range of the fixes (needs `gh`)")
+    g.add_argument("--fix", action="store_true", help="what a fix worker reads: also the PR's description and the latest review comment; fails unless that review is of HEAD (needs `gh`)")
     s.add_argument("--full", action="store_true", help="print ADRs whole, not only their Intent and Decision: also " + ", ".join(ADR_FULL_ONLY)
                    + "; the specs it uses whole, not only their summary; and answered questions whole, not only their Answer")
     s.set_defaults(fn=cmd_brief)
+
+    s = sub.add_parser("round", help="what to do next on a task's PR, from its sdd-review and sdd-decisions comments: pr, round, next (review, fix, final-fix, approve, stop), "
+                       "agent, model, escalate, reviews, decisions, range, rules (needs `gh`)")
+    s.add_argument("slug")
+    s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")
+    s.set_defaults(fn=cmd_round)
+
+    s = sub.add_parser("escalate", help="record that a light task's review found more than lows in a round, so its fix went to the default model: sets `escalated`, uncommitted")
+    s.add_argument("slug")
+    s.add_argument("--round", type=int, required=True, metavar="N", help="the review's round")
+    s.set_defaults(fn=cmd_escalate)
+
+    s = sub.add_parser("escalations", help="how many done light tasks were escalated, then those: slug, round, title")
+    s.set_defaults(fn=cmd_escalations)
 
     s = sub.add_parser("cost", help="what the docs cost to read: the live tasks' brief sizes, then each ADR, business rule and spec they load "
                        "by its bytes times the tasks loading it: product, bytes, tasks, kind, name")

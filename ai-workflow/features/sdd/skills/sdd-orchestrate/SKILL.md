@@ -19,5 +19,6 @@ Read and follow, in order:
 
 1. [overview.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/overview.md) and [managing.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/managing.md): the `sdd` CLI, modes and layout, and how the data changes.
 2. [orchestrating.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/orchestrating.md): the inputs, loop and report.
+3. [dispatch.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/dispatch.md): how each sub-agent is started; re-read it after every compaction.
 
-Workers and reviewers load their own docs through their skills; don't load `working.md`, `reviewing.md` or the planning docs.
+Workers and reviewers load their own docs through their role files; don't load those, `working.md`, `reviewing.md` or the planning docs.

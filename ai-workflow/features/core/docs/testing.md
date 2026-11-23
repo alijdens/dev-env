@@ -24,6 +24,8 @@ A `parse_date` lib function used by a `ReportService`, exposed through a `/repor
 
 A test only counts as covering a guard, a bound or a branch if it fails when that code is taken out. Before claiming coverage for one (in a PR description, a review or a report), check it: remove or invert the guarded line and run the test; if it still passes, the test asserts something else. Run the probe in place when the working copy is one nobody else is using: commit the work first so the mutation is the only uncommitted change, mutate the line, run the test, restore it with `git checkout -- <file>` and confirm `git status` is clean before going on. Don't use `git stash`: its stack is shared by every worktree of the repository, so with concurrent agents one can pop another's. When the working copy is shared or has uncommitted work, probe in a scratch copy instead. A probe that hangs instead of failing (a removed loop bound, a removed timeout) is not a kill either: the test needs its own bound so a broken guard fails fast. Don't claim coverage you didn't check this way.
 
+A test is proven once. When work comes back in rounds (review fixes, later commits on the same branch), probe only the tests the round adds or changes, and the ones guarding code the round changes. A test proven in an earlier round whose test and guarded code are both unchanged keeps its proof, so cite that round instead of probing it again.
+
 ## Don't wait on real time
 
 Tests must not depend on real sleeps or wall-clock time: they are slow, and they fail under load for reasons unrelated to the code. Raising a timeout or adding a delay is never the fix for a flaky test.
