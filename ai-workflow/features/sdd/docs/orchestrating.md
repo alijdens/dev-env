@@ -1,98 +1,97 @@
 # Task Workflow: Orchestrating Tasks
 
-The orchestrator takes ready tasks through claim, implementation, review and fixes using sub-agents, and merges the PRs its merge policy allows. It coordinates and decides; it doesn't implement or review itself. If the tool can't spawn sub-agents, stop and say so.
+An orchestrated run takes ready tasks through claim, implementation, review and fixes, and merges the PRs its merge policy allows. `sdd orchestrate` (the driver) runs the loop: every step is a rule over what git and the hosting service hold (task files, PR comment markers, `sdd round`), so no model holds the run's history. Models run only as headless agents, one per step: a worker, a reviewer or a fix worker reading its role file (`dispatch.md` is the prompt each one gets), and two short-lived ones for what needs judgement: deciding a `disputed` finding, and triage of a step that failed in a way the driver can't classify. The `sdd-orchestrate` skill launches it and relays what `sdd orchestrate wait` reports; any session answers the user about the run from its status, and none runs the loop itself.
 
 ## Inputs
 
-- **Concurrency** (default 1): how many tasks are in flight at once. Each in-flight task has at most one agent running at a time (its worker or its reviewer), so this also caps the number of agents.
-- **Merge policy** (default `none`): which implementation PRs the orchestrator merges, by the risk the reviewer rated:
-  - `none`: merge nothing, leave the PRs to the user.
-  - `low`, `medium`, `high`: merge PRs rated up to that level.
-  - `all`: merge anything, critical included.
-- **Approve** (default `yes`): `approve=no` skips step 4; the PRs are marked ready for review but not approved.
-- **Tasks** (optional): limit the run to these slugs (and only start them once they're ready). Otherwise, the run's task set is every task on main when the run starts, plus the tasks this run's own merges make ready, including the rest of a task a worker split (`working.md`). Tasks that others add to main during the run are not started: a planning session running in parallel would otherwise keep the run going indefinitely. They go in the report for the next run.
-- **Target** (optional): one task to reach as soon as possible. The run's task set is the target plus every unfinished task it waits on, transitively; the run ends once the target is done or nothing in that set can start (e.g. the target is already in progress outside the run). It takes the place of Tasks: if the user gives both, ask which one they meant.
-- **Budget** (optional): a number of tasks or a duration. Once reached, no new task starts and in-flight ones finish.
+- **Concurrency** (`--concurrency`, default 1): how many tasks are in flight at once, each with at most one agent running.
+- **Merge policy** (`--merge`, default `none`): which implementation PRs merge, by the risk the last review rated: `none` merges nothing; `low`, `medium`, `high` merge PRs rated up to that level; `all` merges anything, critical included.
+- **Approve** (`--approve`, default `yes`): `no` marks PRs ready for review without approving them.
+- **Tasks** (positional slugs): limit the run to these, started once ready; their `needs` don't skip them. Otherwise the run's set is every task on main when it starts, plus the rest of a task a worker split. Tasks others add to main during the run are left for the next one: a planning session running in parallel would otherwise keep the run going indefinitely. The report lists them.
+- **Targets** (`--target <slug>...`, in priority order): each target with every unfinished task it waits on. Unlike a run without targets, the set follows the graph: a prerequisite planning adds to a target joins the run, since the target can't start without it. Any change to a target's set is a notice; one that grows it by more than `--replan-limit` tasks (default 3) pauses that target until `sdd orchestrate continue <target>`, and a target removed or renamed on main pauses until `targets` drops it. A target in progress outside the run isn't paused: the run waits for it to be done, and the notice says who has it; when that is another run on this machine whose driver isn't running, the notice pings and gives the command that resumes it. A new run lists those stranded runs when it starts. A target is reached once it's done.
+- **Budget** (`--budget`): a number of tasks or a duration (`90m`, `3h`); once reached, no new task starts and in-flight ones finish.
+- **Models** (`--model-default`, `--model-light`, `--model-stronger`): the model for each slot below ("Models"), over what the repo's `sdd-models:` line sets for it (`sdd init --model-<slot>`, read from the checkout the run starts in), over the built-in defaults: the agent tool's own model, `sonnet` and `fable`.
+- **Run name** (`--run`): a new run is named after its first target or task (`all` without either, with `-2`, `-3`... when taken). The name is how the commands reach it.
 
-When the user changes the inputs mid-run, restate the new reading in one line and wait for the answer before acting on it: a misread merge policy or a skipped step is cheap to confirm and expensive to undo. "Stop" means: pick no new task, let in-flight PRs finish their current round, then report. "Stop now" means: also stop the running agents, leave their branches pushed, and report where each task stands.
+What has to pass before a PR lands, the merge method and a merge queue aren't inputs: they are the repo's (`hosting.md`), and the driver only asks the host to merge.
 
-Invoking the orchestrator authorizes merging every claim PR, whatever the policy (they only move a task file), merging the implementation PRs its policy allows, shipping planning changes it is told to make (scope changes, held questions, below), and creating the worktrees below. It never authorizes bypassing branch protection (no `--admin`) or merging a PR whose checks fail.
+## Starting a run
 
-## Setup
+`sdd root` must succeed. Confirm the inputs with the user in one line, as the start command they become, then run `sdd orchestrate start --detach ...`: it sets the run up, so a bad input fails right away, then leaves the driver running in the background, where it outlives the session that launched it (its output goes to `driver.log` in the run's state), and prints the run's name and its progress page's URL (`--ui-port`, default 8765, or the next free port; `sdd orchestrate ui` serves it on its own). Without `--detach` it runs in the foreground until the run ends, for a terminal the user keeps open. `start --run <name>` resumes an unfinished run from what git and the host say; its settings stand.
 
-`sdd root` must succeed. Keep the user's working copy untouched: give the orchestrator its own worktree at `origin/main` (e.g. `../<repo>-worktrees/orchestrator`) and refresh it with `git fetch -q` and a reset to `origin/main` before every pick, so `sdd ready` sees what main sees. Record the commit main was at when the run started: the report reads the questions raised since then from it.
+The driver keeps the user's checkout untouched: it works in a worktree of its own at `origin/main` (`../<repo>-worktrees/orchestrator-<run>`, refreshed before every pick, removed when the run ends) and one per task next to it, and keeps its state in the git common dir (`sdd-orchestrate/<run>/`: `run.json`, `status.json`, the agents' logs, `report.md`).
 
-With a target, flag early what only the user can clear, so the run isn't stuck on it later. Before the first pick, if the stderr of `sdd ready --for <target>` names anything besides the run's own in-flight tasks, tell the user in one line, with each item and what it waits for: a notice ("Asking the user"). Repeat it on a refresh only when that list changes.
+## While it runs
 
-On every refresh, before resetting, diff the in-flight tasks' files and the specs they link between the old and new `origin/main` (`git diff <old> <new> -- <data root>/tasks/in-progress/ <data root>/specs/`). A planning session may have merged a change to a task, or to the feature spec, that a worker is implementing: forward the new definition to that worker as a scope change (below), so its PR is reviewed against it. A task that was removed or moved out of `in-progress` by someone else is dropped from the run and reported.
-## Loop
+- **Where it stands** comes from the progress page or `sdd orchestrate status` (or `--json`), read when the user asks, not polled: the driver pings the user itself for what blocks (a held PR, a task dropped or left to them, a paused target, the remote out of reach, the run ending). `sdd orchestrate wait` blocks until one of those happens, or the driver stops without ending the run, prints it with the command to run next and exits (3 needs the user, 4 the driver is gone, 0 the run ended), for a session that watches the run.
+- **Changing the run**: `sdd orchestrate stop` picks nothing new and lets running agents finish their step, then ends the run; `stop --now` also stops the agents, leaving their branches pushed. `pause <slug>` / `resume <slug>` hold a task's next step, `targets <slug>...` replaces the targets, `continue <target>` takes a paused target on from its plan as it now stands.
+- **Sending a PR back**: `sdd orchestrate rework <slug> -m "<finding>"...` (or `--file <findings>`) posts the user's review as the PR's next round, for a PR no run is working on (one left to the user, or whose run ended). It counts as `medium` findings, so a fresh fix worker applies it and a re-review follows; the fix worker can't reject them, only hold the PR on a question, and the round cap doesn't stop them. The request is `refs/sdd/rework/<slug>/<round>`: the first run going, or started, to refresh takes the PR on through the resume lock (below) and deletes it.
+- Every command takes `--run <name>`; without it, it acts on the only run going, and with several going it lists them and asks for one. `status` without `--run` shows every run going.
+- **A scope change** the user asks for goes to main (below); the driver sees it on its next refresh and sends it to the task's next fix worker.
+- **An answer** to a held question is the user's (`sdd-answer-questions`), shipped to main; the driver takes the PR on from there.
 
-While a slot is free and a task in the set is ready, start one; when nothing is in flight and nothing can be started, stop. Every dispatch follows `dispatch.md`; the role files it names hold each agent's reading, rules and report, so no prompt repeats them.
+When the user changes the inputs mid-run, restate the new reading in one line and wait for the answer before acting on it: a misread merge policy is cheap to confirm and expensive to undo.
 
-1. **Pick** a ready task that isn't in flight. `sdd ready` lists them with the number of tasks waiting behind each, most first: take the first one not in flight. With a target, use `sdd ready --for <target>` instead: it lists only the target and the tasks it waits on, longest chain to the target first, since the target can't start until every chain is done; its stderr names what holds the target up that finishing ready tasks won't free (open questions, `needs`, unknown prerequisites, tasks in progress, which include the run's own in-flight ones). If `sdd ready` reports a dependency cycle, don't fix it: report it. It already leaves out tasks blocked by an open question; never answer a question to free one up, and don't ask the user mid-run: the questions go in the final report (a held PR gets a one-line notice, see "Held PRs"). Skip tasks whose `needs` column isn't empty (a credential, the user's go-ahead) unless the user named them in the inputs, and report them.
-2. **Work.** Create a worktree for it at `origin/main` (e.g. `../<repo>-worktrees/<slug>`) and start its worker. If its claim fails or the task needs re-planning, drop the task and report it; don't re-plan.
-3. **Review and fix.** From the worker's report on, `sdd round <slug>` says what comes next, from the PR's comment markers. A **round** is one review and the fix that follows it; the first review opens round 1. The reasons behind what it prints:
+## The loop
+
+The driver repeats, on every agent's end and every couple of minutes: refresh from main, read the agents that ended, move each task one step, fill free slots.
+
+1. **Pick** the first task of `sdd ready` (with targets, of `sdd ready --for` each target in order) that isn't in the run and has no `needs` unless the user named it. Sharing a spec doesn't hold a task back: which tasks would step on each other is the plan's to say, with `after:` (`planning.md`, "Dependencies"). A task whose claim was pushed since the last refresh (its claim branch, or its move to `in-progress` on main) is skipped.
+2. **Work**: a worktree at `origin/main` and a worker (`role-worker.md`), on the light model when the task is marked `worker: light`.
+3. **Review and fix**: from the worker's report on, `sdd round <slug>` says what comes next, and the driver does it:
    - A fresh reviewer each round isn't anchored on the worker's reasoning or its own earlier rounds.
-   - A fix goes to a new worker, not the one that built the PR: a resumed worker re-reads its whole session on every turn, so even a one-line fix costs what that session weighs.
-   - A round with only `low` findings ends the loop: the lows whose fix stays within the lines they name (a test, a doc line, a guard) go as one last fix without a re-review, the others are skipped. It goes to the worker that made the last commit: a few turns cost less than a new worker loading the task, and the one that wrote the code is the least likely to break it in a fix nobody reviews. It is the only fix that lands unreviewed: name its review comment in the report.
-   - Findings stay off the orchestrator's context, which each later turn re-reads: the fix worker reads them from the PR and rejects what it can with a reason, and the re-review judges the reasons. Act only on what a report flags. A `hold` is the user's (below): the next fix worker holds the PR on it. An `other_task` line goes, with the comment's ID, to that task's worker, or to the report. A `disputed` finding (rejected again after the re-review re-raised it) you read with both reasons and decide, finally: the decision goes to the next worker if the finding stands and to the reviewer either way.
-   - Whatever reaches a worker after its PR is open (a scope change, a held question's answer, a failed check) goes by message to a worker still running, and otherwise to a new fix worker.
-4. **Approve.** Once `sdd round` says `approve`, mark the PR ready for review and, unless `approve=no`, approve it (`gh pr review --approve`). Approving is best effort: GitHub refuses self-approval unless the account is allowed to, so on failure note it and carry on.
-5. **Merge** if the policy allows the PR's risk: wait for its checks, then `gh pr merge`. If the checks fail, send the failure to a fix worker as a finding. If GitHub refuses the merge (missing approval, branch protection), leave the PR for the user. When the data lives in a separate repo or in local mode, the merged PR didn't move the task: run `sdd done <slug>` yourself right after merging (it opens a PR in the data repo, which you merge like a claim PR; in local mode it just moves the file), or dependents never become ready. Remove the worktree once the PR is merged or handed over.
+   - A fix goes to a new worker, not the one that built the PR: a resumed worker re-reads its whole session on every turn.
+   - A round with only `low` findings ends the loop: the ones whose fix stays within the lines they name go as one last fix to the worker that made the last commit, resumed, without a re-review. It is the only fix that lands unreviewed, and the report names its review comment.
+   - Findings stay on the PR: the fix worker reads them there and rejects what it can with a reason, and the re-review judges the reasons. A `disputed` finding (rejected again after the re-review re-raised it) goes to a judgement agent, whose decision goes to the next fix worker when the finding stands and to the reviewer either way.
+   - Whatever reaches a task after its PR is open and isn't a review (a scope change, a held question's answer, a failed check, a conflict with main, another review's `other_task`) goes to a new fix worker, and its fix to a review.
+4. **Approve** once `sdd round` says `approve`: mark the PR ready and, unless `--approve no`, approve it (best effort: hosts refuse self-approval unless the account may).
+5. **Merge**, when the policy allows the review's risk: ask the host to merge the reviewed head (`sdd host pr-merge`), then follow the PR's state (`hosting.md`, "PR states") on every pass. A conflict with main, a branch behind it that the repo won't land, or a required check that failed withdraws the merge and goes to a fix worker, and its fix to a review. With the data in a separate repo or in local mode, `sdd done <slug> --merge` follows the merge. The worktree is removed once the PR merges or goes to the user.
 
-Merging a PR can make others conflict with main: a fix worker merges `origin/main` into the branch, and the PR is reviewed again if resolving the conflicts changed code. Tasks depending on an unmerged PR stay blocked; work on other ready tasks meanwhile. Some collisions aren't git conflicts: two PRs allocating from one shared sequence (migration numbers, enum values, port numbers) both apply cleanly and break at runtime. When a project review check names such a sequence, merge those PRs in allocation order and have the worker renumber in that merge.
+The driver also checks every pair of pushed in-flight branches of the run for conflicts (`git merge-tree`): a conflict the plan didn't predict is a notice. Neither task is paused; the conflict surfaces in the later PR's merge once the earlier one lands.
 
 ### Models
 
-- Reviewers run on the run's default model: the review is what lets a PR merge unattended, so it is not where to save.
-- A task planned as very simple (`worker: light`, `sdd ready`'s `worker` column) gets its worker on a cheaper model. When its review has a finding above `low`, the mark didn't hold: the fixes go to the default model, and the first runs `sdd escalate`, so the report can say whether the mark pays off. The final all-low fix keeps the model of the worker it goes to.
-- From round 4 on, worker and reviewer run on a more capable model: a PR still open after three rounds is harder than the model it had.
+- Reviewers run on the default model: the review is what lets a PR merge unattended, so it is not where to save.
+- A task planned as very simple (`worker: light`) gets its worker on the light model. When its review has a finding above `low`, the fixes go to the default model and the first runs `sdd escalate`, so `sdd escalations` can say whether the mark pays off.
+- From round 4 on, worker and reviewer run on the stronger model: a PR still open after three rounds is harder than the model it had.
 
-## The orchestrator's context
-
-Every turn re-reads the orchestrator's whole context, so whatever enters it costs again until the run ends:
-
-- Fetch quietly (`git fetch -q`): a plain fetch lists every ref it updated.
-- A question from the user that needs code read goes to a fresh search sub-agent that returns the conclusion, where the tool has one.
-- Keep no notes file: a turn spent only on notes re-reads the whole context. Reviews, decisions and rounds are on the PRs (`sdd round` prints the comment IDs); task, PR and worktree states come from `sdd list`, `gh pr list` and `git worktree list`.
+Each agent runs under the user's configured permission mode, as a sub-agent would, and its role file says what it may do.
 
 ## What the orchestrator doesn't decide
 
-The orchestrator applies the plan; it doesn't change it. Three things are the user's, whatever the merge policy says:
+The run applies the plan; it doesn't change it. Three things are the user's, whatever the merge policy says:
 
-- **A finding that changes an accepted decision**, breaks a principle, or shows a criterion the code can't meet. It isn't resolved by picking a side, by "keep the behaviour and add a proposed ADR", by adding an exception to the record, or by rewording the criterion.
-- **A decision a worker added.** An implementation PR that adds a `proposed` ADR or business rule carries a decision the user hasn't seen: it may merge under the policy, but the report lists every such record under "decisions awaiting acceptance". One that supersedes an accepted record, or changes what one says, is a hold (below).
-- **Facts not in the plan.** Context added to a worker's prompt is quoted from the task, its ADRs, business rules, specs or questions, with the source named. What the orchestrator can't source that way isn't sent as context; if the worker needs it, it's a question.
-
-**Asking the user.** Only a question that blocks the run (nothing in flight can move until it's answered) is asked with the tool's blocking question, and a push notification goes with it if the tool can send one. Everything else isn't asked: a notice, a held PR, or a decision the run can wait on while other tasks move goes to the tool's list of pending items, if it keeps one, with the options in its context, and the run continues. An item is resolved once the user answers it.
+- **A finding that changes an accepted decision**, breaks a principle, or shows a criterion the code can't meet. The reviewer flags it `hold`, and the next fix worker holds the PR on it. It isn't resolved by picking a side, by "keep the behaviour and add a proposed ADR", by adding an exception to the record, or by rewording the criterion.
+- **A decision a worker added.** An implementation PR that adds a `proposed` ADR or business rule may merge under the policy, but the report lists it under "decisions awaiting acceptance". One that supersedes an accepted record, or changes what one says, is a hold.
+- **Facts not in the plan.** Agents get the task, its records and the PR; nothing the run can't source from them is sent as context. What a worker needs beyond that is a question.
 
 ### Held PRs
 
-When one of the above comes up on a PR that already exists, the run holds it instead of guessing or discarding the work:
-
-1. The fix worker holds the PR on a question that blocks the task (`role-fix.md`, "A hold").
-2. The orchestrator ships the question file to main (`sdd ship --title "Hold <slug>: <question>" --merge`), so `sdd blockers` and the decisions band show it while the PR waits. The task stays `in-progress`.
-3. The slot is freed, and the user gets a one-line notice that the PR is held and on what.
-4. When the question is answered on main (checked on each refresh, and at the start of a later run from `sdd blockers`' held rows), a fix worker gets the answer verbatim, and the loop continues at step 3.
+1. The worker or fix worker holds the PR on a question that blocks the task (`role-fix.md`, "A hold").
+2. The driver ships the question file to main (`sdd ship --title "Hold <slug>: <question>" --merge`), so `sdd blockers` and the decisions band show it while the PR waits. The task stays `in-progress`, its slot is freed, and the user gets a ping.
+3. Once the question is answered on main (checked on every refresh, and at the start of a later run for in-progress tasks an answered question blocks), a fix worker gets the answer and the loop goes on at step 3. Taking the PR on goes through a lock, since the run that held it and a later one may both be going: `refs/sdd/resume/<slug>/<question>` pushed without force, so only the first push lands. The other run reports the task as taken.
 
 ## Scope changes during a run
 
-When the user changes what an in-flight task must deliver, the change goes to main before the worker hears of it, so a planning session elsewhere sees the same task the worker is building. Edit the task file (acceptance criteria, Notes) in the orchestrator's worktree and ship it with `sdd ship --title "..." --merge`, then tell the worker to fetch and implement against the updated task. Never put the change only in the worker's prompt, and the worker must not write it into the task file inside its implementation PR: that PR carries the task's move to done, not its definition. A change big enough to split the task or add dependencies is re-planning: drop the task from the run and report it.
+When the user changes what an in-flight task must deliver, the change goes to main before the worker hears of it, so a planning session elsewhere sees the same task the worker is building. Edit the task file (acceptance criteria, Notes) in a worktree of your own at `origin/main` and ship it with `sdd ship --title "..." --merge`; the driver forwards it to the task's next fix worker. Never put the change only in a prompt, and the worker must not write it into the task file inside its implementation PR: that PR carries the task's move to done, not its definition. A change big enough to split the task or add dependencies is re-planning: an in-flight task that gains an unfinished prerequisite is dropped from the run and reported, as is one whose worker stops because it needs re-planning. A dropped task keeps its claim. Once main has it released (`sdd release`) or with changed prerequisites, the run takes it again when it is ready, if the run is still going; a dropped task nobody changed on main stays out of the run. A retake doesn't count against the budget. What the dropped attempt left behind that a fresh worker can't start next to (a worktree kept for its uncommitted changes, a branch with commits only here or still on the remote) is the user's to save or remove: the task waits with a ping saying what, and is taken once it's gone. The same holds for a new run that finds such leftovers.
 
-A planning PR a worker reports (`planning=`: another task's criteria it had to change, `working.md`, step 5) is the orchestrator's to merge.
-
-In local mode, claims are plain file moves; the rest is the same, but the merge policy usually can't apply to repos you don't own.
+A planning PR a worker reports (`planning=`: another task's criteria it had to change, `working.md`, step 5) is merged by the driver.
 
 ## Limits
 
-Sub-agents can stall or loop, so every one of them runs under a bound, and reaching a bound is a reportable outcome, not a reason to try harder:
+Agents can stall or loop, so each runs under a bound, and reaching one is a reportable outcome, not a reason to try harder:
 
 - One PR, one review or one fix round per agent, and a report when stuck on a step (the role files).
-- A time bound as well as an attempt bound: a worker whose worktree hasn't changed (no new commit, no modified file) for 30 minutes, or a reviewer silent that long, is taken as stalled, typically on a command waiting for input. Stop it; it counts as a failed attempt under the next rule.
-- At most 5 rounds with findings still open per PR (`sdd round` then prints `stop`) and 2 rounds of merging `origin/main` into the branch per PR; past that, hand the PR to the user as is.
-- If a sub-agent returns without a usable report (without the first key of its role file's report, or with an error), or was stopped as stalled, retry it once with the same prompt; on a second failure drop the task and report it.
-- A run ends when its task set is exhausted or its budget is reached; in-flight tasks finish either way.
+- An agent whose worktree and output haven't changed for 30 minutes is taken as stalled, typically on a command waiting for input, and stopped; it counts as a failed attempt.
+- An agent that ends without a usable report (without the first key of its role file's report) or was stopped as stalled is tried once more; on a second failure the task is dropped and reported.
+- At most 5 rounds with findings still open per PR (`sdd round` then prints `stop`) and 2 merges the host turned back (a conflict, a branch behind main, a failed check); past that, the PR goes to the user as is.
+- A step that fails unexpectedly gets one triage agent, which says retry, drop, or what the user must do; a second failure of the same step drops the task.
+- A command that fails on the network (a fetch, a push, a call to the host) is tried again with backoff for a few minutes, by `sdd` and by the driver. Past that the remote counts as out of reach: the user is pinged (at most once an hour), and the run starts no agent and no merge (agents already running go on) until a later refresh fetches again. An agent that stopped on it (`unreachable=`, or a `stopped=` naming a network error) gets the same step, with the same prompt, once the remote is back, up to 5 times. None of it is a failure of the task's step, and none of it ends the run.
+
+## Several runs
+
+Runs can share a repo, on one machine or several. Each has its own state and orchestrator worktree, and they coordinate only through what is pushed: a task belongs to the run whose claim pushed first, a held PR to the run whose resume lock did. A worker whose claim another run won reports `taken=`, and the task ends as taken, not as a failure. Concurrency and budget are per run.
 
 ## Report
 
-At the end, one row per task: PR link, risk, final state (merged, held and on which question, ready for the user, blocked and why, dropped and why), rejected findings with their reason (from the workers' reports), and steps that failed (e.g. approval refused, a screenshot left as a placeholder, with the reason the worker gave). Then: the reviews' notes for whoever plans next; proposed ADRs and business rules the merged PRs added (decisions awaiting acceptance); tasks skipped for their `needs`; tasks that appeared on main during the run; the tasks still waiting on unmerged PRs; with a target, whether it was reached and, if not, what `sdd ready --for <target>` says still holds it up besides the run's own PRs; any dependency cycle `sdd ready` reported; the summary line of `sdd escalations`, which tells whether light marks pay off. Finally the open questions: first `sdd blockers`, the ones that alone keep a task from starting or hold a built PR, with the work waiting behind each; then the rest from `sdd questions --since <start commit>`, the questions raised during the run, each with the tasks it blocks, so the user can answer them before the next run.
+When the run ends the driver writes `report.md` (`sdd orchestrate report` prints it, or the state so far while it runs): one row per task (PR, risk, final state, rejected findings and failed steps from the agents' reports, the unreviewed final fix), proposed records awaiting acceptance, tasks skipped for their `needs`, tasks added to main during the run, whether each target was reached and what holds it up, the summary line of `sdd escalations`, then the questions holding up work (`sdd blockers`) and those raised during the run. The run's end pings the user.

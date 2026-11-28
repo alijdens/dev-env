@@ -21,6 +21,25 @@ Right after a first `sdd init`, offer to write `goal.md` and `principles.md`, an
 Re-running `sdd init` (or `sdd init --local`) without a path keeps the current one. It recreates missing state directories and their `.gitkeep` files, and in shared mode rewrites the section between `<!-- sdd:start -->` and `<!-- sdd:end -->` in the agent file with the current instructions. Passing a path moves the configuration to it; it doesn't move existing data.
 
 
+## How PRs land
+
+In shared mode, select the hosting service and ask how a PR reaches main in this repo, and record both, so every agent and run works with them instead of guessing ([hosting.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/hosting.md)). The workflow doesn't decide the CI/CD strategy; it only has to know it.
+
+1. **The host.** The workflow supports GitHub, through `gh` logged in to the repo's host. A repo hosted elsewhere, or one that merges through a bot rather than the host's merge (bors, Mergify), can't use shared mode yet: say so, and offer local mode.
+2. **The CI/CD strategy.** Look it up first, then confirm it with the user in a few lines:
+   - the merge methods the repo allows and whether it allows auto-merge: `gh api repos/{owner}/{repo} --jq '{allow_squash_merge, allow_merge_commit, allow_rebase_merge, allow_auto_merge}'`;
+   - what the default branch requires before a merge (status checks, a merge queue, branches up to date): its rulesets, `gh api repos/{owner}/{repo}/rules/branches/<branch>`, and its classic branch protection, `gh api repos/{owner}/{repo}/branches/<branch>/protection`, which needs admin access: when it's refused, ask the user;
+   - and the CI the repo runs on PRs, from its workflows, to name the checks in the summary.
+
+   Required checks or a queue mean `--auto-merge yes`, which also needs auto-merge allowed in the repo's settings; propose turning it on when it isn't. Nothing required means `--auto-merge no`: a PR merges as soon as it's asked to.
+3. **Record** it: `sdd init --host github --merge-method <method> --auto-merge yes|no`.
+
+Re-running `sdd init` keeps what was recorded unless a flag changes it.
+
+## Models
+
+Orchestrated runs use a model per slot ([orchestrating.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/orchestrating.md), "Models"). Ask whether the repo should use others than the built-in defaults, and record them with `sdd init --model-default|--model-light|--model-stronger <model>` (`none` drops one); `sdd config` shows what is recorded.
+
 ## CI
 
 In shared mode, once the layout is in place, suggest a CI step running `sdd validate` on pull requests and on pushes to main. Each branch's own checks can't catch everything: two branches can each add a valid dependency that only forms a cycle once both are merged, and a cycle means the tasks in it can never start. It also catches hand edits and broken links between tasks, ADRs, rules and specs. The job needs Python 3, git, and the `sdd` script (a single file); ask the user how CI should get it. Have it fetch the main branch too (e.g. `fetch-depth: 0`): without `origin/main`, the check that accepted ADRs and rules weren't rewritten is skipped. Add the step only if the user agrees.

@@ -28,8 +28,30 @@ with open(path, "w") as f:
     json.dump(state, f)
 if state["offline"]:
     sys.exit("gh: none of the git remotes point to a GitHub host")
-if args[:2] == ["pr", "list"]:
+down = state["down"].get(" ".join(args[:2]))
+if down:
+    state["down"][" ".join(args[:2])] = down - 1 if down > 0 else down
+    with open(path, "w") as f:
+        json.dump(state, f)
+    sys.exit("error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com")
+if args[:2] == ["pr", "create"]:
+    head, body = args[args.index("--head") + 1], open(args[args.index("--body-file") + 1]).read()
+    state["prs"].setdefault(head, []).append([9, body])
+    with open(path, "w") as f:
+        json.dump(state, f)
+    print("https://github.com/o/r/pull/9")
+elif args[:2] == ["pr", "list"]:
     print(json.dumps([{"number": n, "body": b} for n, b in state["prs"].get(args[args.index("--head") + 1], [])]))
+elif args[:2] == ["pr", "view"] and args[3:] == ["--json", "body", "--jq", ".body"]:
+    print(next((b for prs in state["prs"].values() for n, b in prs if str(n) == args[2]), None) or sys.exit(f"no pull requests found for {args[2]}"))
+elif args[:2] == ["pr", "view"]:
+    print(json.dumps(state["views"].get(args[2], {"state": "MERGED"})))
+elif args[:2] == ["pr", "merge"]:
+    if state.get("refuse"):
+        state["refuse"] -= 1
+        with open(path, "w") as f:
+            json.dump(state, f)
+        sys.exit("X Pull request is not mergeable")
 elif args[0] == "api" and "--paginate" in args:
     comments = state["comments"].get(args[-1].split("/")[-2], [])
     for i in range(0, max(len(comments), 1), 2):  # one array per page, as `gh api --paginate` prints them
@@ -44,7 +66,28 @@ class FakeGh:
 
     def __init__(self, path):
         self.path = path
-        self.save({"offline": True, "prs": {}, "comments": {}, "calls": [], "next_id": 1001})
+        self.save({"offline": True, "prs": {}, "comments": {}, "calls": [], "next_id": 1001, "views": {}, "down": {}})
+
+    def online(self):
+        state = self.load()
+        state["offline"] = False
+        self.save(state)
+
+    def down(self, command, times):
+        """`gh <command>` (e.g. "pr merge") fails on the network the next `times` times, every time with -1."""
+        state = self.load()
+        state["down"][command] = times
+        self.save(state)
+
+    def view(self, number, data):
+        state = self.load()
+        state["views"][str(number)] = data
+        self.save(state)
+
+    def clear_calls(self):
+        state = self.load()
+        state["calls"] = []
+        self.save(state)
 
     def load(self):
         return json.loads(self.path.read_text())
@@ -66,8 +109,9 @@ class FakeGh:
         self.save(state)
         return cid
 
-    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review."):
-        return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings} outside={outside} -->\n\n{text}")
+    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review.", risk=None):
+        rated = f" risk={risk}" if risk else ""
+        return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings} outside={outside}{rated} -->\n\n{text}")
 
     def decisions(self, number, rnd, review, commit, text="The decisions."):
         return self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={review} commit={commit} -->\n\n{text}")
@@ -91,6 +135,7 @@ def gh(tmp_path, monkeypatch):
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_GH_STATE", str(tmp_path / "gh-state.json"))
+    monkeypatch.setenv("SDD_RETRY_SECONDS", "0,0")
     return FakeGh(tmp_path / "gh-state.json")
 
 
@@ -207,6 +252,7 @@ def test_root_fails_when_not_set_up(tmp_path):
 def test_new_list_show_and_ready_follow_dependencies(repo):
     run("adr", "store", "--title", "Store", cwd=repo)
     adr = next((repo / "docs/arch").glob("*-store.md")).stem
+    run("accept", adr, cwd=repo)
     assert "already exists" in fails("adr", "store", "--title", "Again", cwd=repo)
     run("new", "a", "--title", "[WIP] fix [x]", "--arch", adr, cwd=repo)
     run("new", "b", "--title", "B", "--after", "a", cwd=repo)
@@ -538,6 +584,25 @@ def test_validate_requires_questions_to_stand_alone(repo):
 
     path.write_text("---\ntitle: Q\ntasks: []\narch: []\nblocks: []\n---\n\n## Question\n\nQ\n\n## Context\n\nC\n\n## Answer\n")
     assert "links to no task, architecture decision or business rule" in run("validate", cwd=repo).stdout
+
+
+def test_a_task_waits_until_the_records_its_brief_reads_are_accepted(repo, tmp_path):
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    base = adr(repo, "store", "--title", "Store")
+    run("accept", base, cwd=repo)
+    amend = adr(repo, "store-ttl", "--title", "TTL", "--amends", base)
+    rule = Path(run("rule", "keep-it", "--title", "Keep it", cwd=repo).stdout.strip()).stem
+    run("new", "a", "--title", "A", "--arch", base, cwd=repo)  # held through the proposed amendment its brief reads
+    run("new", "b", "--title", "B", "--rule", rule, cwd=repo)
+    run("new", "c", "--title", "C", "--after", "a", cwd=repo)
+
+    assert run("ready", cwd=repo).stdout == ""
+    assert f"a is waiting on: proposed {amend}" in fails("start", "a", cwd=repo)
+    assert f"ready: no, waiting on proposed {rule}" in run("show", "b", cwd=repo).stdout
+    assert f"also waits on: a (proposed {amend})" in run("ready", "--for", "c", cwd=repo).stderr
+
+    run("accept", amend, rule, cwd=repo)
+    assert {line.split("\t")[0] for line in run("ready", cwd=repo).stdout.splitlines()} == {"a", "b"}
 
 
 def test_a_claimed_task_may_be_held_by_a_question_but_not_a_done_one(repo, tmp_path):
@@ -1676,14 +1741,17 @@ def test_claim_is_a_branch_on_main_and_only_one_wins(shared, tmp_path):
     assert states(shared)["a"] == "todo"  # the checkout is untouched until main is pulled
     assert git("status", "--porcelain", cwd=shared) == ""
 
-    assert "could not push claim/a" in fails("start", "a", "--no-pr", cwd=shared)
+    other = tmp_path / "other"  # another claimant: the same checkout trying again picks up its own claim
+    git("worktree", "add", "-q", "--detach", str(other), "HEAD", cwd=shared)
+    assert "could not push claim/a" in fails("start", "a", "--no-pr", cwd=other)
+    assert run("start", "a", "--no-pr", cwd=shared).stdout == "pushed claim/a (the claim this checkout pushed earlier)\n"
     assert "waiting on: a" in fails("start", "b", "--no-pr", cwd=shared)
 
     git("fetch", "-q", "origin", cwd=shared)
     git("merge", "-q", "--ff-only", "origin/claim/a", cwd=shared)
     git("push", "-q", cwd=shared)
     assert "claimed: " in run("show", "a", cwd=shared).stdout
-    assert "already claimed" in fails("start", "a", "--no-pr", cwd=shared)
+    assert "already claimed" in fails("start", "a", "--no-pr", cwd=other)
     assert run("list", "in-progress", cwd=shared).stdout.startswith("a\tin-progress\tA\t20")
 
 
@@ -1922,6 +1990,17 @@ def test_done_in_a_separate_data_repo_opens_a_branch_there(tmp_path):
     assert git("status", "--porcelain", cwd=data) == ""
 
 
+def test_a_bug_is_a_state_of_its_own_started_and_parked_like_tech_debt(repo, tmp_path):
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    run("new", "b", "--title", "Broken", "--bug", cwd=repo)
+    assert "not allowed with" in fails("new", "c", "--title", "C", "--bug", "--tech-debt", cwd=repo)
+    assert states(repo) == {"b": "bug"}
+    assert run("ready", cwd=repo).stdout == "b\tbug\tBroken\t0\t\t\n"
+    run("start", "b", cwd=repo)
+    run("release", "b", "--bug", cwd=repo)
+    assert states(repo) == {"b": "bug"}
+
+
 def test_local_mode_claims_and_finishes_with_plain_moves(repo, tmp_path):
     run("init", "--local", tmp_path / "data", cwd=repo)
     run("new", "a", "--title", "A", cwd=repo)
@@ -1955,6 +2034,150 @@ def test_moves_keep_relative_links_and_validate_flags_broken_ones(repo, tmp_path
     fill_question(question, answer="Yes.")
     run("answer", "q", cwd=repo)  # a link to a question by its folder goes stale once it is answered
     assert f"warning: {done}: links that don't resolve: ../../../questions/open/q.md\n" in run("validate", cwd=repo).stdout
+
+
+# --- the hosting service -------------------------------------------------------------------
+
+def test_init_records_the_repos_host_and_merge_and_keeps_them_when_run_again(repo):
+    run("init", "--host", "github", "--merge-method", "rebase", "--auto-merge", "yes", cwd=repo)
+    run("init", cwd=repo)
+    assert "sdd: docs\nsdd-host: github\nsdd-merge: rebase auto\n\n" in (repo / "AGENTS.md").read_text()
+    assert "older version" not in run("validate", cwd=repo).stdout
+    run("init", "--auto-merge", "no", cwd=repo)
+    assert "sdd: docs\nsdd-host: github\nsdd-merge: rebase\n\n" in (repo / "AGENTS.md").read_text()
+    assert "invalid choice: 'gitlab'" in fails("init", "--host", "gitlab", cwd=repo)
+    agents = repo / "AGENTS.md"
+    agents.write_text(agents.read_text().replace("sdd-host: github", "sdd-host: gitlab"))  # by hand
+    assert "`sdd-host: gitlab`: the workflow supports github" in fails("host", "pr-state", "1", cwd=repo)
+
+
+def test_init_records_the_models_of_orchestrated_runs_per_slot_and_config_reads_them(repo):
+    run("init", "--model-stronger", "fable", "--model-default", "claude-opus-5-5", cwd=repo)
+    run("init", "--model-light", "haiku", cwd=repo)
+    assert "sdd: docs\nsdd-models: default=claude-opus-5-5 light=haiku stronger=fable\n\n" in (repo / "AGENTS.md").read_text()
+    assert "older version" not in run("validate", cwd=repo).stdout
+    run("init", "--model-stronger", "none", cwd=repo)
+    assert json.loads(run("config", "--json", cwd=repo).stdout) == {
+        "host": "github", "merge_method": "squash", "auto_merge": False, "models": {"default": "claude-opus-5-5", "light": "haiku"}}
+    agents = repo / "AGENTS.md"
+    agents.write_text(agents.read_text().replace("light=haiku", "cheap=haiku"))  # by hand
+    assert "give any of default=<model> light=<model> stronger=<model>" in fails("config", cwd=repo)
+
+
+def test_claims_wait_until_the_host_says_merged_and_delete_their_branch(shared, tmp_path, gh):
+    gh.online()
+    url = "https://github.com/o/r/pull/9"
+    assert run("start", "a", "--merge", cwd=shared).stdout == f"{url}\nmerged {url}\n"
+    assert [c[:2] for c in gh.calls()] == [["pr", "create"], ["pr", "merge"], ["pr", "view"]]
+    assert "claim/a" not in remote_branches(tmp_path / "remote.git")  # deleted once merged: the next claim of a reuses the name
+
+    run("new", "c", "--title", "C", cwd=shared)
+    commit_all(shared, "plan c")
+    git("push", "-q", "origin", "HEAD:main", cwd=shared)
+    gh.view(9, {"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"})
+    assert f"{url} didn't merge: conflict" in fails("start", "c", "--merge", cwd=shared)
+
+
+@pytest.mark.parametrize("view, state", [
+    ({"state": "MERGED"}, "merged"),
+    ({"state": "CLOSED"}, "closed"),
+    ({"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "conflict"),
+    ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "statusCheckRollup": [{"name": "unit", "conclusion": "FAILURE"}, {"context": "lint", "state": "SUCCESS"}]},
+     "failed unit"),
+    # A check that isn't required fails without blocking the merge.
+    ({"state": "OPEN", "mergeStateStatus": "UNSTABLE", "statusCheckRollup": [{"name": "flaky", "conclusion": "FAILURE"}]}, "open"),
+    ({"state": "OPEN", "mergeStateStatus": "BEHIND"}, "behind"),
+    ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "autoMergeRequest": {"mergeMethod": "SQUASH"}}, "waiting"),
+])
+def test_the_github_host_reads_a_prs_state_from_what_gh_says(repo, gh, view, state):
+    gh.pr("a", 12)
+    data = gh.load()
+    data["views"]["12"] = view
+    gh.save(data)
+    assert run("host", "pr-state", "12", cwd=repo).stdout == f"{state}\n"
+
+
+def test_the_github_host_merges_the_way_the_section_records(repo, gh):
+    gh.pr("a", 12)
+    run("host", "pr-merge", "12", "abc", cwd=repo)
+    run("init", "--merge-method", "rebase", "--auto-merge", "yes", cwd=repo)
+    run("host", "pr-merge", "12", cwd=repo)
+    assert [c for c in gh.calls() if c[:2] == ["pr", "merge"]] == [["pr", "merge", "12", "--squash", "--match-head-commit", "abc"],
+                                                                   ["pr", "merge", "12", "--rebase", "--auto"]]
+
+
+def test_the_github_host_tries_a_refused_merge_again_only_while_the_pr_reads_as_open(repo, gh):
+    gh.pr("a", 12)
+    gh.view(12, {"state": "OPEN", "mergeStateStatus": "UNKNOWN"})  # GitHub hasn't computed mergeability yet
+    data = gh.load()
+    data["refuse"] = 1
+    gh.save(data)
+    run("host", "pr-merge", "12", cwd=repo)
+    assert [c[:2] for c in gh.calls()] == [["pr", "merge"], ["pr", "view"], ["pr", "merge"]]
+
+    gh.clear_calls()
+    gh.view(12, {"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"})
+    data = gh.load()
+    data["refuse"] = 1
+    gh.save(data)
+    assert "not mergeable" in fails("host", "pr-merge", "12", cwd=repo)
+    assert [c[:2] for c in gh.calls()] == [["pr", "merge"], ["pr", "view"]]
+
+
+def test_a_host_call_the_network_cut_off_is_tried_again_and_exits_75_once_retries_run_out(repo, gh):
+    gh.pr("a", 9)
+    gh.down("pr view", 2)
+    assert run("host", "pr-state", "9", cwd=repo).stdout == "merged\n"  # through both retries
+    assert [c[:3] for c in gh.calls()] == [["pr", "view", "9"]] * 3
+    gh.down("pr view", -1)
+    r = run("host", "pr-state", "9", cwd=repo, check=False)
+    assert r.returncode == 75 and "out of reach after retrying" in r.stderr
+    gh.down("pr view", 0)
+    gh.clear_calls()
+    r = run("host", "pr-body", "10", cwd=repo, check=False)  # a request GitHub turned down isn't tried again
+    assert r.returncode == 1 and len(gh.calls()) == 1
+
+
+def test_start_run_again_picks_up_the_claim_it_pushed_and_another_checkout_doesnt(shared, tmp_path, gh):
+    gh.online()
+    gh.down("pr merge", -1)
+    assert run("start", "a", "--merge", cwd=shared, check=False).returncode == 75
+    other = tmp_path / "other"
+    git("worktree", "add", "-q", "--detach", str(other), "HEAD", cwd=shared)
+    assert "could not push claim/a" in fails("start", "a", "--merge", cwd=other)
+
+    gh.down("pr merge", 0)
+    gh.clear_calls()
+    assert run("start", "a", "--merge", cwd=shared).stdout == "9 (the claim this checkout pushed earlier)\nmerged 9\n"
+    assert [c[:2] for c in gh.calls()] == [["pr", "list"], ["pr", "merge"], ["pr", "view"]]
+    assert "claim/a" not in remote_branches(tmp_path / "remote.git")
+
+
+def test_start_run_again_leaves_a_claim_branch_someone_else_pushed_since_to_them(shared, tmp_path, gh):
+    gh.online()
+    gh.down("pr merge", -1)
+    assert run("start", "a", "--merge", cwd=shared, check=False).returncode == 75
+    git("push", "-q", "origin", "--delete", "claim/a", cwd=shared)  # its PR closed and the branch deleted
+    other = tmp_path / "other"
+    git("worktree", "add", "-q", "--detach", str(other), "HEAD", cwd=shared)
+    run("start", "a", "--no-pr", cwd=other)
+
+    gh.down("pr merge", 0)
+    assert "could not push claim/a" in fails("start", "a", "--merge", cwd=shared)
+
+
+def test_start_run_again_after_its_claim_landed_goes_on_without_claiming_again(shared, tmp_path, gh):
+    gh.online()
+    gh.down("pr view", -1)  # the merge went through, then the network went
+    assert run("start", "a", "--merge", cwd=shared, check=False).returncode == 75
+    git("fetch", "-q", "origin", "claim/a", cwd=shared)
+    git("push", "-q", "origin", "FETCH_HEAD:refs/heads/main", cwd=shared)
+
+    gh.down("pr view", 0)
+    gh.clear_calls()
+    assert run("start", "a", "--merge", cwd=shared).stdout == "a: the claim this checkout pushed earlier is on main\n"
+    assert gh.calls() == []
+    assert "claim/a" not in remote_branches(tmp_path / "remote.git")
 
 
 # --- blockers ------------------------------------------------------------------------------
@@ -2232,6 +2455,13 @@ def test_round_says_what_the_orchestrator_does_next(repo, gh, spec, expected):
     assert out == expected
 
 
+def test_round_sends_the_users_own_review_to_a_fix_even_past_the_round_cap(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    gh.comment(number, f"<!-- sdd-review pr={number} round=6 commit=c findings=0/0/1/0 outside=0 source=user -->\n\nThe user's review.")
+    assert parsed(run("round", "a", cwd=repo).stdout)["next"] == "fix"
+
+
 def test_round_prints_its_lines_in_order_and_leaves_out_what_does_not_apply(repo, gh):
     run("new", "a", "--title", "A", "--light", cwd=repo)
     number = gh.pr("a", 12)
@@ -2244,6 +2474,52 @@ def test_round_prints_its_lines_in_order_and_leaves_out_what_does_not_apply(repo
     assert run("round", "a", cwd=repo).stdout == (
         f"pr: 12\nround: 3\nnext: review\nagent: fresh\nmodel: default\nreviews: {r1} {r2}\ndecisions: {d1} {d2}\nrange: c3..c4\nrules: dispatch.md\n")
     assert run("round", "a", cwd=repo).stdout.count("\n") == 9
+
+
+def test_round_sends_a_fix_whose_finding_came_in_the_prompt_to_review_even_after_a_clean_review(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    r1 = gh.review(number, 1, "c1", "0/0/0/0")
+    gh.comment(number, f"<!-- sdd-decisions pr={number} round=1 review={r1} commit=c2 source=prompt -->\n\nFixed the failed check.")
+    assert parsed(run("round", "a", cwd=repo).stdout)["next"] == "review"
+    assert parsed(run("round", "a", cwd=repo).stdout)["range"] == "c1..c2"
+
+
+def test_round_json_carries_the_last_reviews_risk_once_it_says_approve(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    r1 = gh.review(number, 1, "c1", "0/0/1/0", risk="high")
+    out = json.loads(run("round", "a", "--json", cwd=repo).stdout)
+    assert out == {"pr": 12, "round": 1, "next": "fix", "agent": "fresh", "model": "default", "reviews": str(r1), "rules": "dispatch.md"}
+    d1 = gh.decisions(number, 1, r1, "c2")
+    r2 = gh.review(number, 2, "c3", "0/0/0/0", risk="medium")
+    out = json.loads(run("round", "a", "--json", cwd=repo).stdout)
+    assert (out["next"], out["risk"], out["reviews"], out["decisions"]) == ("approve", "medium", f"{r1} {r2}", str(d1))
+    assert "risk: medium\n" in run("round", "a", cwd=repo).stdout
+    gh.clear_comments()
+    gh.review(number, 1, "c1", "0/0/0/0")  # a review posted before reviews rated risk in the marker
+    assert "risk" not in json.loads(run("round", "a", "--json", cwd=repo).stdout)
+
+
+def test_list_ready_and_questions_print_json_for_scripts(repo):
+    run("spec", "store", "--title", "Store", cwd=repo)
+    run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", cwd=repo)
+    run("new", "b", "--title", "B", "--after", "a", "--light", cwd=repo)
+    run("new", "t", "--title", "T", "--after", "b", cwd=repo)
+    fill_question(Path(run("ask", "q", "--title", "Q", "--task", "b", "--blocks", "b", cwd=repo).stdout.strip()))
+    listed = {t["slug"]: t for t in json.loads(run("list", "--json", cwd=repo).stdout)}
+    assert listed["a"] == {"slug": "a", "state": "todo", "date": None, "title": "A", "claimed": "", "after": [], "spec": ["store"], "uses": [],
+                           "needs": ["user"], "worker": ""}
+    assert (listed["b"]["after"], listed["b"]["worker"]) == (["a"], "light")
+    assert json.loads(run("ready", "--json", cwd=repo).stdout) == {
+        "cycle": None, "ready": [{"slug": "a", "state": "todo", "title": "A", "behind": 2, "needs": ["user"], "worker": ""}]}
+    toward = json.loads(run("ready", "--for", "t", "--json", cwd=repo).stdout)
+    assert (toward["target"], toward["done"], toward["closure"]) == ("t", False, ["a", "b", "t"])
+    assert toward["stuck"] == {"a": ["needs user"], "b": ["question q"]}
+    assert [r["chain"] for r in toward["ready"]] == [3]
+    [question] = json.loads(run("questions", "--json", cwd=repo).stdout)
+    assert question.pop("asked")
+    assert question == {"slug": "q", "state": "open", "deferred": False, "title": "Q", "tasks": ["b"], "blocks": ["b"]}
 
 
 def test_round_asks_a_light_task_to_escalate_only_the_first_time(repo, tmp_path, gh):

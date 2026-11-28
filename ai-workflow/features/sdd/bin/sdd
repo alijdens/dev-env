@@ -14,7 +14,7 @@ Layout under the data root:
   arch/YYYY-MM-DD-<slug>.md              architecture decision records (once accepted, edited only with the user's agreement)
   rules/YYYY-MM-DD-<slug>.md             business rules, the same kind of record for product rules
   specs/<slug>.md                        living descriptions of how things are, updated by PRs
-  tasks/{todo,in-progress,tech-debt}/<slug>.md
+  tasks/{todo,in-progress,tech-debt,bug}/<slug>.md
   tasks/done/YYYY-MM-DD/<slug>.md        grouped by the date `sdd done` ran
   questions/{open,answered}/<slug>.md    open questions, linked to tasks and ADRs
   ideas/{open,closed}/<slug>.md          ideas waiting for a planning session, by area
@@ -49,8 +49,8 @@ SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RECORD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
-OPEN_STATES = ("todo", "in-progress", "tech-debt")
-STARTABLE = ("todo", "tech-debt")
+OPEN_STATES = ("todo", "in-progress", "tech-debt", "bug")
+STARTABLE = ("todo", "tech-debt", "bug")
 QUESTION_STATES = ("open", "answered")
 IDEA_STATES = ("open", "closed")
 RECORD_STATUSES = ("proposed", "accepted", "superseded", "retired", "deprecated")
@@ -282,8 +282,45 @@ class Error(Exception):
     pass
 
 
+class Unreachable(Error):
+    """The remote or the host stayed out of reach through every retry: worth running again later, not a failure of the request."""
+
+
+# What git and gh print when the network failed, not the request. Same as bin/sdd-orchestrate's.
+NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error connecting to|connection (refused|reset|timed out|closed)|"
+                        r"network is unreachable|no route to host|temporary failure in name resolution|operation timed out|i/o timeout|"
+                        r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")
+EXIT_UNREACHABLE = 75  # EX_TEMPFAIL: the orchestrator and the role files tell it from a failed request by this code
+
+
+def retry_seconds():
+    # A blip (a laptop waking up, a Wi-Fi handover) passes within these. SDD_RETRY_SECONDS is for tests.
+    env = os.environ.get("SDD_RETRY_SECONDS")
+    return tuple(float(s) for s in env.split(",") if s) if env is not None else (5, 15, 30, 60, 60)
+
+
+def on_network(what, attempt):
+    """Runs `attempt()`, a command's CompletedProcess, again while it fails on the network; Unreachable once retries run out."""
+    for delay in (*retry_seconds(), None):
+        r = attempt()
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode == 0 or not NETWORK_RE.search(out):
+            return r
+        if delay is None:
+            raise Unreachable(f"{what}: out of reach after retrying for {round(sum(retry_seconds()))}s:\n{out.strip()}")
+        time.sleep(delay)
+
+
 def git(*args, cwd=None, check=True):
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise Error(f"git {' '.join(args)} failed:\n{r.stderr.strip()}")
+    return r
+
+
+def net_git(*args, cwd=None, check=True):
+    """`git` for a command that reaches the remote."""
+    r = on_network(f"git {args[0]}", lambda: git(*args, cwd=cwd, check=False))
     if check and r.returncode != 0:
         raise Error(f"git {' '.join(args)} failed:\n{r.stderr.strip()}")
     return r
@@ -938,9 +975,15 @@ def open_blockers(questions, slug):
     return sorted(q for q, v in questions.items() if v.state == "open" and slug in (v.meta.get("blocks") or []))
 
 
-def not_ready(g, slug, tasks, questions):
-    """Why a task can't start: unmet prerequisites and open blocking questions, for messages."""
-    return unmet(g, slug, tasks) + [f"question {q}" for q in open_blockers(questions, slug)]
+def unaccepted(records, meta):
+    """The proposed records a task's brief would read: what they decide isn't agreed yet, so building on it may be redone."""
+    return [name for name, _ in in_force(records, linked_records(meta)) if name in records and records[name].meta.get("status") == "proposed"]
+
+
+def not_ready(g, slug, tasks, questions, records):
+    """Why a task can't start: unmet prerequisites, open blocking questions and proposed records, for messages."""
+    return (unmet(g, slug, tasks) + [f"question {q}" for q in open_blockers(questions, slug)]
+            + [f"proposed {r} (`sdd accept`)" for r in unaccepted(records, tasks[slug].meta)])
 
 
 def check_dag(tasks):
@@ -983,26 +1026,33 @@ def open_pr(proj, branch, title, body, mutate, create_pr=True):
     repo = toplevel(proj.root)
     rel = os.path.relpath(proj.root, repo)
     base = default_branch(repo)
-    git("fetch", REMOTE, base, cwd=repo)
+    net_git("fetch", REMOTE, base, cwd=repo)
     tmp = tempfile.mkdtemp(prefix="tasks-")
     try:
         git("worktree", "add", "--detach", tmp, f"{REMOTE}/{base}", cwd=repo)
         mutate(Project(os.path.join(tmp, rel), proj.mode), repo)
         git("add", "-A", "--", rel, cwd=tmp)
         git("commit", "-m", title, cwd=tmp)
-        r = git("push", REMOTE, f"HEAD:refs/heads/{branch}", cwd=tmp, check=False)
+        r = net_git("push", REMOTE, f"HEAD:refs/heads/{branch}", cwd=tmp, check=False)
         if r.returncode != 0:
             raise Error(f"could not push {branch} (an open PR from that branch may already exist):\n{r.stderr.strip()}")
-        if not create_pr:
-            return f"pushed {branch}"
-        r = subprocess.run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body],
-                           cwd=tmp, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise Error(f"pushed {branch} but `gh pr create` failed:\n{r.stderr.strip()}")
-        return r.stdout.strip()
+        return create_pr_for(base, branch, title, body, tmp) if create_pr else f"pushed {branch}"
     finally:
         git("worktree", "remove", "--force", tmp, cwd=repo, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def create_pr_for(base, branch, title, body, cwd):
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(body)
+    try:
+        return host("pr-create", base, branch, title, f.name, cwd=cwd).strip().splitlines()[-1]
+    except Unreachable:
+        raise
+    except Error as e:
+        raise Error(f"pushed {branch} but opening its PR failed: {e}") from None
+    finally:
+        os.remove(f.name)
 
 
 def porcelain(repo, rel):
@@ -1046,16 +1096,202 @@ def sync_with_main(repo, base, rel):
     return kept
 
 
-def merge_pr(url, cwd):
-    """Squash-merges a PR and deletes its branch. GitHub computes mergeability after the PR opens, so a merge
-    right after `gh pr create` can be refused for a few seconds; retried briefly, then the caller gets the error."""
+def land(url, cwd, branch=None, wait=None):
+    """Asks the host to merge one of sdd's own PRs (a claim, a plan, an answer) and returns once it is on main,
+    however the repo lands PRs: at once, once its checks pass, or through a queue. What comes next builds on it."""
+    number = pr_number(url)
+    host("pr-merge", number, cwd=cwd)
+    deadline = time.monotonic() + (MERGE_WAIT_SECONDS if wait is None else wait)
+    while True:
+        state = host("pr-state", number, cwd=cwd).strip()
+        kind = state.split()[0] if state else ""
+        if kind == "merged":
+            break
+        if kind not in ("open", "waiting"):
+            raise Error(f"{url} didn't merge: {state or 'the host gave no state'}")
+        if time.monotonic() >= deadline:
+            raise Error(f"{url} isn't merged after {round((MERGE_WAIT_SECONDS if wait is None else wait) / 60)} min: {state}")
+        time.sleep(MERGE_POLL_SECONDS)
+    if branch:
+        # Claim branches are deterministic per task: one left behind would refuse the next claim of it.
+        git("push", "-q", REMOTE, "--delete", branch, cwd=cwd, check=False)
+
+
+# --- the hosting service -------------------------------------------------------------------
+
+
+HOST_RE = re.compile(r"^sdd-host:\s*(\S+)\s*$", re.M)
+MERGE_RE = re.compile(r"^sdd-merge:\s*(\S+)((?:[ \t]+\S+)*)[ \t]*$", re.M)
+MERGE_METHODS = ("squash", "merge", "rebase")
+MODELS_RE = re.compile(r"^sdd-models:[ \t]*(.*?)[ \t]*$", re.M)
+MODEL_SLOTS = ("default", "light", "stronger")
+# The first word `pr-state` prints (hosting.md).
+PR_STATES = ("open", "waiting", "merged", "closed", "conflict", "behind", "failed")
+MERGE_WAIT_SECONDS = 30 * 60
+MERGE_POLL_SECONDS = 5
+# Each verb's arguments; a trailing `?` marks an optional one.
+HOST_VERBS = {
+    "pr-create": ("base", "head", "title", "body-file"),
+    "pr-find": ("branch",),
+    "pr-body": ("pr",),
+    "pr-state": ("pr",),
+    "pr-merge": ("pr", "head?"),
+    "pr-cancel-merge": ("pr",),
+    "pr-ready": ("pr",),
+    "pr-approve": ("pr",),
+    "comment-post": ("pr", "file"),
+    "comment-list": ("pr",),
+    "comment-get": ("pr", "id"),
+}
+
+
+def pr_number(text):
+    """A PR's number from its URL or from the number itself: the last number in it."""
+    m = re.search(r"(\d+)\D*$", str(text).strip())
+    if not m:
+        raise Error(f"no PR number in {text!r}")
+    return int(m.group(1))
+
+
+def agent_files_text(repo=None):
+    """The agent files of the checkout sdd runs in, where setup records the repo's settings."""
+    repo = repo or try_toplevel()
+    text = ""
+    for name in AGENT_FILES if repo else ():
+        path = os.path.join(repo, name)
+        if os.path.isfile(path):
+            with open(path) as f:
+                text += f.read() + "\n"
+    return text
+
+
+def parse_models(value):
+    models = {}
+    for part in value.split():
+        slot, sep, model = part.partition("=")
+        if not sep or slot not in MODEL_SLOTS or not model:
+            raise Error(f"`sdd-models: {value}`: give any of {' '.join(f'{s}=<model>' for s in MODEL_SLOTS)}")
+        models[slot] = model
+    return models
+
+
+def models_config(repo=None):
+    """The models the repo's orchestrated runs use per slot (orchestrating.md, "Models"), from its `sdd-models:` line."""
+    m = MODELS_RE.search(agent_files_text(repo))
+    return parse_models(m.group(1)) if m else {}
+
+
+def host_config(repo=None):
+    """(host, merge method, auto) from the agent-file section of the checkout sdd runs in, where setup records how
+    the repo's PRs land. Without them: GitHub, squash, merged at once."""
+    text = agent_files_text(repo)
+    name, merge = HOST_RE.search(text), MERGE_RE.search(text)
+    name = name.group(1) if name else "github"
+    if name not in HOSTS:
+        raise Error(f"`sdd-host: {name}`: the workflow supports {', '.join(HOSTS)}")
+    method, flags = (merge.group(1), merge.group(2).split()) if merge else ("squash", [])
+    if method not in MERGE_METHODS or any(f != "auto" for f in flags):
+        raise Error(f"`sdd-merge: {merge.group(0).split(':', 1)[1].strip()}`: give one of {', '.join(MERGE_METHODS)}, optionally followed by `auto`")
+    return name, method, "auto" in flags
+
+
+def host(verb, *args, cwd=None):
+    """One operation on the hosting service the repo's `sdd-host:` line names (hosting.md)."""
+    names = HOST_VERBS[verb]
+    if not len([n for n in names if not n.endswith("?")]) <= len(args) <= len(names):
+        raise Error(f"sdd host {verb} takes {' '.join(f'[{n[:-1]}]' if n.endswith('?') else f'<{n}>' for n in names)}")
+    name, method, auto = host_config()
+    return HOSTS[name][verb](cwd, method, auto, *[str(a) for a in args])
+
+
+def gh(cwd, *args):
+    try:
+        r = on_network(f"gh {args[0]}", lambda: subprocess.run(["gh", *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True))
+    except FileNotFoundError:
+        raise Error("`gh` not found: the GitHub host goes through the GitHub CLI") from None
+    if r.returncode != 0:
+        raise Error(f"`gh {' '.join(args)}` failed:\n{r.stderr.strip()}")
+    return r.stdout
+
+
+GH_FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+
+
+def gh_pr_state(cwd, pr):
+    d = json.loads(gh(cwd, "pr", "view", pr, "--json", "state,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup"))
+    if d["state"] == "MERGED":
+        return "merged\n"
+    if d["state"] == "CLOSED":
+        return "closed\n"
+    status = d.get("mergeStateStatus")
+    if d.get("mergeable") == "CONFLICTING" or status == "DIRTY":
+        return "conflict\n"
+    failed = [c.get("name") or c.get("context") or "?" for c in d.get("statusCheckRollup") or []
+              if (c.get("conclusion") or c.get("state") or "").upper() in GH_FAILED]
+    # BLOCKED with a failed check: a required one failed. A failed check that isn't required leaves it mergeable.
+    if failed and status == "BLOCKED":
+        return f"failed {', '.join(failed)}\n"
+    if status == "BEHIND":
+        return "behind\n"
+    return "waiting\n" if d.get("autoMergeRequest") else "open\n"
+
+
+def gh_pr_merge(cwd, method, auto, pr, head=None):
+    args = ["pr", "merge", pr, f"--{method}", *(["--auto"] if auto else []), *(["--match-head-commit", head] if head else [])]
+    # GitHub computes mergeability after the PR opens, so a merge right after it can be refused for a few seconds,
+    # while the PR still reads as open; one that conflicts or failed a check won't merge by waiting.
     for attempt in range(3):
-        r = subprocess.run(["gh", "pr", "merge", url, "--squash", "--delete-branch"], cwd=cwd, capture_output=True, text=True)
-        if r.returncode == 0:
-            return
-        if attempt < 2:
-            time.sleep(3)
-    raise Error(f"{url} is open but `gh pr merge` failed:\n{r.stderr.strip()}")
+        try:
+            return gh(cwd, *args)
+        except Unreachable:
+            raise
+        except Error:
+            if attempt == 2 or gh_pr_state(cwd, pr) != "open\n":
+                raise
+            time.sleep(retry_seconds()[0])
+
+
+def gh_comments(cwd, pr):
+    text, comments, decoder = gh(cwd, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{pr}/comments").strip(), [], json.JSONDecoder()
+    while text:  # --paginate prints one JSON array per page, back to back
+        page, end = decoder.raw_decode(text)
+        comments += page
+        text = text[end:].lstrip()
+    return json.dumps([{"id": c["id"], "body": c.get("body") or ""} for c in comments]) + "\n"
+
+
+GITHUB = {
+    "pr-create": lambda cwd, m, a, base, head, title, body: gh(cwd, "pr", "create", "--base", base, "--head", head, "--title", title, "--body-file", body),
+    "pr-find": lambda cwd, m, a, branch: "".join(f"{p['number']}\n" for p in json.loads(gh(cwd, "pr", "list", "--head", branch, "--state", "open", "--json", "number"))),
+    "pr-body": lambda cwd, m, a, pr: gh(cwd, "pr", "view", pr, "--json", "body", "--jq", ".body"),
+    "pr-state": lambda cwd, m, a, pr: gh_pr_state(cwd, pr),
+    "pr-merge": gh_pr_merge,
+    "pr-cancel-merge": lambda cwd, m, a, pr: gh(cwd, "pr", "merge", pr, "--disable-auto"),
+    "pr-ready": lambda cwd, m, a, pr: gh(cwd, "pr", "ready", pr),
+    "pr-approve": lambda cwd, m, a, pr: gh(cwd, "pr", "review", pr, "--approve"),
+    "comment-post": lambda cwd, m, a, pr, file: gh(cwd, "api", f"repos/{{owner}}/{{repo}}/issues/{pr}/comments", "-F", f"body=@{file}", "--jq", ".id"),
+    "comment-list": lambda cwd, m, a, pr: gh_comments(cwd, pr),
+    "comment-get": lambda cwd, m, a, pr, cid: gh(cwd, "api", f"repos/{{owner}}/{{repo}}/issues/comments/{cid}", "--jq", ".body"),
+}
+
+
+# The hosting services the workflow works with: `sdd-host: <name>` picks one. A new host is a table like GITHUB.
+HOSTS = {"github": GITHUB}
+
+
+def cmd_config(args):
+    host_name, method, auto = host_config()
+    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config()}
+    if args.json:
+        print(json.dumps(data))
+        return
+    print(f"host: {host_name}\nmerge: {method}{' auto' if auto else ''}")
+    for slot, model in data["models"].items():
+        print(f"model {slot}: {model}")
+
+
+def cmd_host(args):
+    sys.stdout.write(host(args.verb, *args.args))
 
 
 # --- review and decision markers on a PR ---------------------------------------------------
@@ -1066,33 +1302,20 @@ MARKER_LINE_RE = re.compile(r"^<!--\s*(sdd-review|sdd-decisions)\s+(.*?)\s*-->$"
 # A review past this many rounds without approval goes to the user; from `STRONGER_FROM` on, agents run on the stronger model.
 ROUND_CAP = 5
 STRONGER_FROM = 4
-
-
-def gh(repo, *args):
-    try:
-        r = subprocess.run(["gh", *args], cwd=repo, capture_output=True, text=True)
-    except FileNotFoundError:
-        raise Error("`gh` not found: the PR's comments are read through the GitHub CLI") from None
-    if r.returncode != 0:
-        raise Error(f"`gh {' '.join(args)}` failed:\n{r.stderr.strip()}")
-    return r.stdout
+RISKS = ("low", "medium", "high", "critical")
 
 
 def find_pr(repo, slug):
-    """(number, description) of the open PR whose head branch is `slug`."""
-    prs = json.loads(gh(repo, "pr", "list", "--head", slug, "--state", "open", "--json", "number,body"))
-    if len(prs) != 1:
-        raise Error(f"no open PR with head branch {slug}" if not prs else f"several open PRs have head branch {slug}: " + ", ".join(f"#{p['number']}" for p in prs))
-    return prs[0]["number"], prs[0].get("body") or ""
+    """The number of the open PR whose head branch is `slug`."""
+    numbers = host("pr-find", slug, cwd=repo).split()
+    if len(numbers) != 1:
+        raise Error(f"no open PR with head branch {slug}" if not numbers else f"several open PRs have head branch {slug}: " + ", ".join(f"#{n}" for n in numbers))
+    return int(numbers[0])
 
 
 def pr_markers(repo, number):
     """The PR's comments whose first line is an sdd-review or sdd-decisions marker, oldest first."""
-    text, comments, decoder = gh(repo, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments").strip(), [], json.JSONDecoder()
-    while text:  # --paginate prints one JSON array per page, back to back
-        page, end = decoder.raw_decode(text)
-        comments += page
-        text = text[end:].lstrip()
+    comments = json.loads(host("comment-list", number, cwd=repo) or "[]")
     markers = []
     for c in comments:
         body = c.get("body") or ""
@@ -1230,15 +1453,16 @@ def tooling_url():
     return url.removesuffix(".git")
 
 
-def format_section(path):
+def format_section(path, host_lines=()):
     url = tooling_url()
+    hosting = "".join(f"{line}\n" for line in host_lines)
     origin = f"installed from {url} (`ai-workflow/install.sh`)" if url else "installed by the `ai-workflow` tooling (`install.sh`)"
     return (
         f"{SECTION_HEADER}\n"
         f"## Task workflow\n\n"
         f"This project tracks architecture decisions, business rules and tasks with the `sdd` CLI. The CLI and the agent skills it relies on "
         f"(`sdd-planning`, `sdd-claim-task`, `sdd-review-task`, `sdd-orchestrate`) are {origin}.\n\n"
-        f"sdd: {path}\n\n"
+        f"sdd: {path}\n{hosting}\n"
         f"When planning a feature, use the `sdd-planning` skill. When working on or claiming a task, use the `sdd-claim-task` skill. When reviewing a task's PR, use the `sdd-review-task` skill. When orchestrating tasks with sub-agents, use the `sdd-orchestrate` skill. "
         f"To write or revise the project's goal or principles docs, use the `sdd-setup-task-workflow` skill. "
         f"An idea to plan later rather than now is recorded with `sdd idea <slug> --title \"...\" --areas <area>... [--after <task>...]`, "
@@ -1250,13 +1474,37 @@ def format_section(path):
     )
 
 
-def update_agent_file(path, data_path):
+def hosting_lines(content, args=None):
+    """The `sdd-host:`, `sdd-merge:` and `sdd-models:` lines of the section: what `sdd init`'s flags say, else what it has now."""
+    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge")}
+    current = MODELS_RE.search(content)
+    models = parse_models(current.group(1)) if current else {}
+    for slot in MODEL_SLOTS:
+        model = getattr(args, f"model_{slot}", None)
+        if model == "none":
+            models.pop(slot, None)
+        elif model:
+            models[slot] = model
+    name, merge = HOST_RE.search(content), MERGE_RE.search(content)
+    name = given["host"] or (name.group(1) if name else None)
+    method, flags = (merge.group(1), merge.group(2).split()) if merge else (None, [])
+    method = given["merge_method"] or method
+    auto = given["auto_merge"] == "yes" if given["auto_merge"] else "auto" in flags
+    lines = [f"sdd-host: {name}"] if name else []
+    if method or auto:
+        lines.append(f"sdd-merge: {method or 'squash'}{' auto' if auto else ''}")
+    if models:
+        lines.append("sdd-models: " + " ".join(f"{s}={models[s]}" for s in MODEL_SLOTS if s in models))
+    return lines
+
+
+def update_agent_file(path, data_path, args):
     content = ""
     if os.path.isfile(path):
         with open(path) as f:
             content = f.read()
 
-    new_section = format_section(data_path)
+    new_section = format_section(data_path, hosting_lines(content, args))
     if SECTION_HEADER in content and SECTION_FOOTER in content:
         pattern = re.compile(rf"{re.escape(SECTION_HEADER)}.*?{re.escape(SECTION_FOOTER)}\n?", re.S)
         updated = pattern.sub(new_section, content)
@@ -1269,13 +1517,14 @@ def update_agent_file(path, data_path):
 
 
 def cmd_init(args):
+    hosting = args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS)
     if args.dir:
-        if args.path or args.local or args.agent_file:
+        if args.path or args.local or args.agent_file or hosting:
             raise Error("--dir only creates the layout; to configure a repo use `sdd init [--local] <path>`")
         root = os.path.abspath(os.path.expanduser(args.dir))
     elif args.local:
-        if args.agent_file:
-            raise Error("--agent-file only applies to shared mode")
+        if args.agent_file or hosting:
+            raise Error("--agent-file, --host, --merge-method, --auto-merge and --model-* only apply to shared mode")
         repo = toplevel()
         current = local_root(repo)
         args.path = args.path or current
@@ -1300,7 +1549,7 @@ def cmd_init(args):
         if marker_file and name != marker_file:
             raise Error(f"the `sdd:` line already lives in {marker_file}; remove its section before moving it to {name}")
         agent_file = os.path.join(repo, name)
-        update_agent_file(agent_file, args.path)
+        update_agent_file(agent_file, args.path, args)
         action = "updated" if marker else "added"
         print(f"{action} task workflow instructions and `sdd: {args.path}` in {agent_file}")
         if name == "AGENTS.md" and not os.path.isfile(os.path.join(repo, "CLAUDE.md")):
@@ -1390,7 +1639,7 @@ def cmd_new(args):
     for s in [*args.spec, *args.uses]:
         if s not in specs:
             raise Error(f"unknown spec: {s}")
-    state = "tech-debt" if args.tech_debt else "todo"
+    state = "bug" if args.bug else "tech-debt" if args.tech_debt else "todo"
     proj.ensure_dirs()
     path = os.path.join(proj.tasks_dir, state, f"{args.slug}.md")
     with open(path, "w") as f:
@@ -1935,7 +2184,7 @@ def cmd_rm(args):
     tasks = proj.tasks()
     t = proj.get(args.slug, tasks)
     if t.state not in STARTABLE:
-        raise Error(f"only todo/tech-debt tasks can be removed; {args.slug} is {t.state}")
+        raise Error(f"only todo/tech-debt/bug tasks can be removed; {args.slug} is {t.state}")
     deps = Graph.from_tasks(tasks).dependents(args.slug)
     if deps:
         raise Error(f"{args.slug} is a prerequisite of: {', '.join(deps)} (remove those dependencies first)")
@@ -1948,49 +2197,64 @@ def cmd_rm(args):
 
 def cmd_list(args):
     proj = find_project(args.dir)
+    rows = []
     for slug, t in proj.tasks().items():
         if args.state and t.state != args.state:
             continue
+        if args.json:
+            rows.append({"slug": slug, "state": t.state, "date": t.date, "title": t.meta.get("title", ""), "claimed": t.meta.get("claimed", ""),
+                         **{k: t.meta.get(k) or [] for k in ("after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", "")})
+            continue
         print("\t".join([slug, t.state if not t.date else f"done/{t.date}", t.meta.get("title", ""), t.meta.get("claimed", "")]))
+    if args.json:
+        print(json.dumps(rows))
 
 
 def cmd_ready(args):
     proj = find_project(args.dir)
-    tasks, questions = proj.tasks(), proj.questions()
+    tasks, questions, records = proj.tasks(), proj.questions(), proj.all_records()
     g = Graph.from_tasks(tasks)
-    ready = [s for s, t in tasks.items() if t.state in STARTABLE and not not_ready(g, s, tasks, questions)]
+    ready = [s for s, t in tasks.items() if t.state in STARTABLE and not not_ready(g, s, tasks, questions, records)]
     cycle = g.find_cycle()
     if cycle and args.target is not None:
         raise Error("dependency cycle: " + " -> ".join(cycle))
     if cycle:
         # Unrelated work can still go ahead, but nothing would otherwise say why these never show up.
         print(f"dependency cycle: {' -> '.join(cycle)} (these tasks can never start; fix with `sdd dep rm`)", file=sys.stderr)
+    result = {"cycle": cycle or None}
     if args.target is not None:
-        ready, behind, chain = toward(proj, g, tasks, questions, ready, args.target)
+        ready, behind, chain, closure, stuck = toward(proj, g, tasks, questions, records, ready, args.target)
+        result.update(target=args.target, done=tasks[args.target].state == "done", closure=sorted(closure), stuck=stuck)
         order = lambda s: (-chain[s], -behind[s], s)
     else:
         # The tasks waiting behind each one, transitively, so whoever picks the next task can
         # start the one that frees the most work.
         behind = {s: len(downstream(g, [s])) - 1 for s in ready}
         order = lambda s: (-behind[s], s)
+    rows = []
     for slug in sorted(ready, key=order):
         t = tasks[slug]
         row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or []), t.meta.get("worker", "")]
-        print("\t".join(row + ([str(chain[slug])] if args.target is not None else [])))
+        rows.append({"slug": slug, "state": t.state, "title": t.meta.get("title", ""), "behind": behind[slug], "needs": t.meta.get("needs") or [],
+                     "worker": t.meta.get("worker", ""), **({"chain": chain[slug]} if args.target is not None else {})})
+        if not args.json:
+            print("\t".join(row + ([str(chain[slug])] if args.target is not None else [])))
+    if args.json:
+        print(json.dumps({**result, "ready": rows}))
 
 
-def toward(proj, g, tasks, questions, ready, target):
+def toward(proj, g, tasks, questions, records, ready, target):
     """The ready tasks the target still waits on, with the work waiting behind each on the way to
     it and the unfinished tasks on its longest chain to it, target included.
 
     All of the target's unfinished prerequisites must be done before it starts, so the order that
     gets there soonest starts the longest chain first. Prints to stderr what the closure waits on
-    that finishing ready tasks won't free: open questions, `needs`, work already in progress, unknown
-    prerequisites. Assumes the graph has no cycle."""
+    that finishing ready tasks won't free: open questions, proposed records, `needs`, work already in
+    progress, unknown prerequisites, and returns them too, with the closure. Assumes the graph has no cycle."""
     t = proj.get(target, tasks)
     if t.state == "done":
         print(f"{target} is already done", file=sys.stderr)
-        return [], {}, {}
+        return [], {}, {}, set(), {}
     closure, stack = set(), [target]
     while stack:
         s = stack.pop()
@@ -2008,19 +2272,22 @@ def toward(proj, g, tasks, questions, ready, target):
     behind = {s: len(downstream(g, [s]) & closure) - 1 for s in ready}
     for s in ready:
         length(s)
-    stuck = []
+    stuck, held = [], {}
     for s in sorted(closure):
-        reasons = ([f"question {q}" for q in open_blockers(questions, s)] + [f"needs {n}" for n in tasks[s].meta.get("needs") or []]
+        reasons = ([f"question {q}" for q in open_blockers(questions, s)] + [f"proposed {r}" for r in unaccepted(records, tasks[s].meta)]
+                   + [f"needs {n}" for n in tasks[s].meta.get("needs") or []]
                    + [f"unknown prerequisite {p}" for p in g.prereqs(s) if p not in tasks])
         if tasks[s].state == "in-progress":
             reasons.append("in-progress")
+        if reasons:
+            held[s] = reasons
         if reasons and s == target:
             print(f"{target} itself: {', '.join(reasons)}", file=sys.stderr)
         elif reasons:
             stuck.append(f"{s} ({', '.join(reasons)})")
     if stuck:
         print(f"{target} also waits on: " + "; ".join(stuck), file=sys.stderr)
-    return ready, behind, chain
+    return ready, behind, chain, closure, held
 
 
 def cmd_show(args):
@@ -2056,7 +2323,7 @@ def print_show(data, slug):
     related = linked_questions(questions, slug)
     print("questions:" + "".join(f"\n  {s}\t{q.state}{' (blocks this task)' if slug in (q.meta.get('blocks') or []) else ''}\t{q.path}" for s, q in related))
     if t.state in STARTABLE:
-        blockers = not_ready(g, slug, tasks, questions)
+        blockers = not_ready(g, slug, tasks, questions, records)
         print("ready: " + ("yes" if not blockers else "no, waiting on " + ", ".join(blockers)))
 
 
@@ -2161,7 +2428,8 @@ def pr_part(title, text):
 def fix_parts(slug):
     """The PR's description and the latest review, for the worker that fixes it: the review must be of the checked-out commit."""
     repo = toplevel()
-    number, description = find_pr(repo, slug)
+    number = find_pr(repo, slug)
+    description = host("pr-body", number, cwd=repo)
     reviews = [m for m in pr_markers(repo, number) if m.kind == "sdd-review"]
     if not reviews:
         raise Error(f"PR #{number} has no sdd-review comment to fix")
@@ -2175,10 +2443,10 @@ def fix_parts(slug):
 
 def rereview_parts(slug):
     """The earlier reviews and decisions on the PR, and the commits the fixes made. A review of a branch with no PR
-    yet, or with `gh` out of reach, is the first one: it only says so on stderr."""
+    yet, or with the host out of reach, is the first one: it only says so on stderr."""
     try:
         repo = toplevel()
-        number, _ = find_pr(repo, slug)
+        number = find_pr(repo, slug)
         markers = pr_markers(repo, number)
         fixes = fixes_range(markers)
     except Error as e:
@@ -2273,7 +2541,7 @@ def cmd_questions(args):
         slug, q = item
         return (q.state != "open", -len(q.meta.get("blocks") or []), -len(q.meta.get("tasks") or []), q.meta.get("asked", ""), slug)
 
-    all_tasks = proj.tasks()
+    all_tasks, rows = proj.tasks(), []
     since = questions_added_since(proj, args.since) if args.since else None
     for slug, q in sorted(questions.items(), key=priority):
         tasks, blocks = q.meta.get("tasks") or [], q.meta.get("blocks") or []
@@ -2290,7 +2558,13 @@ def cmd_questions(args):
         if args.rule and args.rule not in (q.meta.get(RULE.link) or []):
             continue
         state = f"deferred until {','.join(q.meta['revisit'])}" if deferred(q, all_tasks) else q.state
+        if args.json:
+            rows.append({"slug": slug, "state": q.state, "deferred": bool(deferred(q, all_tasks)), "title": q.meta.get("title", ""),
+                         "tasks": tasks, "blocks": blocks, "asked": q.meta.get("asked", "")})
+            continue
         print("\t".join([slug, state, q.meta.get("title", ""), ",".join(tasks), ",".join(blocks), q.meta.get("asked", "")]))
+    if args.json:
+        print(json.dumps(rows))
 
 
 def questions_added_since(proj, rev):
@@ -2730,7 +3004,7 @@ def cmd_validate(args):
             with open(os.path.join(repo, marker_file)) as f:
                 content = f.read()
             m = re.search(rf"{re.escape(SECTION_HEADER)}.*?{re.escape(SECTION_FOOTER)}\n?", content, re.S)
-            if m and m.group(0) != format_section(marker):
+            if m and m.group(0) != format_section(marker, hosting_lines(m.group(0))):
                 warnings.append(f"{marker_file}: the task workflow section is from an older version (run `sdd init` to refresh it)")
     for name in PROJECT_DOCS:
         status, issues = doc_status(proj, name)
@@ -2758,6 +3032,7 @@ def cmd_render(args):
     styles = {
         "todo": "",
         "tech-debt": ' style=dashed',
+        "bug": ' color="#c0392b"',
         "in-progress": ' style=filled fillcolor="#ffe08a"',
         "done": ' style=filled fillcolor="#d9d9d9" fontcolor="#666666"',
     }
@@ -2785,18 +3060,24 @@ def cmd_start(args):
 
     def claim(p, repo):
         tasks = p.tasks()
-        g, questions = Graph.from_tasks(tasks), p.questions()
+        g, questions, records = Graph.from_tasks(tasks), p.questions(), p.all_records()
         for slug in slugs:
             t = p.get(slug, tasks)
             if t.state not in STARTABLE:
-                raise Error(f"{slug} is {t.state}, not todo/tech-debt (already claimed?)")
-            blockers = not_ready(g, slug, tasks, questions)
+                raise Error(f"{slug} is {t.state}, not todo/tech-debt/bug (already claimed?)")
+            blockers = not_ready(g, slug, tasks, questions, records)
             if blockers:
                 raise Error(f"{slug} is waiting on: {', '.join(blockers)}")
         stamp = claim_stamp(repo)
         for slug in slugs:
             dest = move_or_lost(p, tasks[slug].path, os.path.join(p.tasks_dir, "in-progress"), slug)
             set_meta(dest, "claimed", stamp)
+        if record:
+            os.makedirs(os.path.dirname(record), exist_ok=True)
+            with open(record, "w") as f:
+                f.write(stamp)
+
+    record = None
 
     if args.merge and args.no_pr:
         raise Error("--merge needs the claim PR; drop --no-pr")
@@ -2824,13 +3105,54 @@ def cmd_start(args):
             title = f"Claim tasks {', '.join(slugs)}"
             body = (f"Claims tasks {listed} by moving them to in-progress. Merge it before their implementation PRs start.\n\n"
                     "If it conflicts with main, someone else claimed one of the tasks first: close this PR.")
-        out = open_pr(proj, branch, title, body, claim, not args.no_pr)
-        print(out)
-        if args.merge:
-            merge_pr(out, toplevel(proj.root))
+        repo = toplevel(proj.root)
+        record = claim_record(proj, branch)
+        stamp = open(record).read().strip() if os.path.isfile(record) else None
+        where = own_claim(proj, branch, slugs, stamp) if stamp else None
+        if where == "merged":
+            out = None
+            print(f"{', '.join(slugs)}: the claim this checkout pushed earlier is on main")
+            git("push", "-q", REMOTE, "--delete", branch, cwd=repo, check=False)
+        elif where == "pushed":
+            found = [] if args.no_pr else host("pr-find", branch, cwd=repo).split()
+            out = f"pushed {branch}" if args.no_pr else found[0] if found else create_pr_for(default_branch(repo), branch, title, body, repo)
+            print(f"{out} (the claim this checkout pushed earlier)")
+        else:
+            out = open_pr(proj, branch, title, body, claim, not args.no_pr)
+            print(out)
+        if args.merge and out:
+            land(out, repo, branch=branch)
             print(f"merged {out}")
+        if args.merge or where == "merged":
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(record)
     if args.branch:
         start_branch(code_repo, slugs[0], proj if proj.mode == "shared" and toplevel(proj.root) == code_repo else None)
+
+
+def claim_record(proj, branch):
+    """Where this checkout keeps the stamp of the claim it pushed on `branch`: its own git dir, one per worktree, so
+    `sdd start` run again after a failure (the network, a merge that didn't land) picks up its own claim instead of
+    taking it for someone else's."""
+    where = try_toplevel() or toplevel(proj.root)
+    return git("rev-parse", "--path-format=absolute", "--git-path", f"sdd-claims/{branch}", cwd=where).stdout.strip()
+
+
+def own_claim(proj, branch, slugs, stamp):
+    """Where the claim stamped `stamp` got to: "merged" once main has it, "pushed" while only its branch does, else None."""
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(os.path.join(proj.tasks_dir, "in-progress"), repo)
+    base = default_branch(repo)
+    net_git("fetch", "-q", REMOTE, base, cwd=repo)
+
+    def stamped(rev):
+        return all(f"claimed: {stamp}" in git("show", f"{rev}:{rel}/{s}.md", cwd=repo, check=False).stdout for s in slugs)
+
+    if stamped(f"{REMOTE}/{base}"):
+        return "merged"
+    if net_git("fetch", "-q", REMOTE, f"refs/heads/{branch}", cwd=repo, check=False).returncode == 0 and stamped("FETCH_HEAD"):
+        return "pushed"
+    return None
 
 
 def start_branch(repo, slug, proj=None, attempts=3):
@@ -2847,7 +3169,7 @@ def start_branch(repo, slug, proj=None, attempts=3):
     for attempt in range(attempts):
         # Parallel fetches of one repo (worktrees share its refs) can fail on a ref lock; a merge that just
         # landed can take a moment to show up. Both are transient.
-        r = git("fetch", "-q", REMOTE, base, cwd=repo, check=False)
+        r = net_git("fetch", "-q", REMOTE, base, cwd=repo, check=False)
         if r.returncode == 0 and (not claim or git("cat-file", "-e", f"{start}:{claim}", cwd=repo, check=False).returncode == 0):
             break
         if attempt < attempts - 1:
@@ -2888,13 +3210,14 @@ def cmd_ship(args):
         if r.returncode != 0:
             raise Error(f"not shipped, `sdd validate` fails on the result:\n{r.stdout.strip()}{r.stderr.strip()}")
 
-    out = open_pr(proj, args.branch or f"ship/{slugify(args.title)}", args.title, args.body or "", apply, not args.no_pr)
+    branch = args.branch or f"ship/{slugify(args.title)}"
+    out = open_pr(proj, branch, args.title, args.body or "", apply, not args.no_pr)
     print(out)
     if args.merge:
-        merge_pr(out, repo)
+        land(out, repo, branch=branch)
         print(f"merged {out}")
         base = default_branch(repo)
-        git("fetch", "-q", REMOTE, base, cwd=repo)
+        net_git("fetch", "-q", REMOTE, base, cwd=repo)
         sync_with_main(repo, base, rel)
 
 
@@ -2905,7 +3228,7 @@ def cmd_release(args):
         t = p.get(args.slug)
         if t.state != "in-progress":
             raise Error(f"{args.slug} is {t.state}, not in-progress")
-        dest = move_or_lost(p, t.path, os.path.join(p.tasks_dir, "tech-debt" if args.tech_debt else "todo"), args.slug)
+        dest = move_or_lost(p, t.path, os.path.join(p.tasks_dir, "bug" if args.bug else "tech-debt" if args.tech_debt else "todo"), args.slug)
         set_meta(dest, "claimed", None)
 
     if proj.mode == "local":
@@ -2930,8 +3253,15 @@ def cmd_done(args):
     if proj.mode == "local" or toplevel(proj.root) == try_toplevel():
         print(finish(proj, None))
         return
+    if args.merge and args.no_pr:
+        raise Error("--merge needs the PR; drop --no-pr")
     body = f"Marks task `{args.slug}` done; its implementation PR (branch `{args.slug}`) has merged."
-    print(open_pr(proj, f"done/{args.slug}", f"Finish task {args.slug}", body, finish, not args.no_pr))
+    branch = f"done/{args.slug}"
+    out = open_pr(proj, branch, f"Finish task {args.slug}", body, finish, not args.no_pr)
+    print(out)
+    if args.merge:
+        land(out, toplevel(proj.root), branch=branch)
+        print(f"merged {out}")
 
 
 def cmd_escalate(args):
@@ -2965,7 +3295,7 @@ def cmd_round(args):
     proj = find_project(args.dir)
     t = proj.get(args.slug)
     repo = toplevel()
-    number = args.pr if args.pr is not None else find_pr(repo, args.slug)[0]
+    number = args.pr if args.pr is not None else find_pr(repo, args.slug)
     markers = pr_markers(repo, number)
     for m in markers:
         if m.kind == "sdd-review":
@@ -2979,9 +3309,13 @@ def cmd_round(args):
         critical, high, medium, low, outside = review_counts(review)
         above = critical + high + medium
         if last.kind == "sdd-decisions":
-            step = {"round": rnd, "next": "approve"} if not above else {"round": rnd + 1, "next": "review", "agent": "fresh"}
+            # A fix whose finding came in the prompt (a failed check, a held question's answer) changed what no review has seen.
+            reviewed = not above and last.fields.get("source") != "prompt"
+            step = {"round": rnd, "next": "approve"} if reviewed else {"round": rnd + 1, "next": "review", "agent": "fresh"}
         elif above:
-            step = {"round": rnd, "next": "fix", "agent": "fresh"} if rnd <= ROUND_CAP else {"round": rnd, "next": "stop"}
+            # The cap hands a PR that doesn't converge to the user; the user's own review is them taking it back.
+            fixing = rnd <= ROUND_CAP or last.fields.get("source") == "user"
+            step = {"round": rnd, "next": "fix", "agent": "fresh"} if fixing else {"round": rnd, "next": "stop"}
         elif low > outside:
             step = {"round": rnd, "next": "final-fix", "agent": "resume"}
         else:
@@ -2994,14 +3328,27 @@ def cmd_round(args):
         step["reviews"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-review")
         step["decisions"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-decisions")
         step["range"] = fixes_range(markers) if step["next"] == "review" else None
+    reviews = [m for m in markers if m.kind == "sdd-review"]
+    if step["next"] == "approve" and reviews[-1].fields.get("risk") in RISKS:
+        step["risk"] = reviews[-1].fields["risk"]
     here = os.path.dirname(os.path.realpath(__file__))
     installed = os.path.normpath(os.path.join(here, "..", "docs", "sdd", "dispatch.md"))
     step["rules"] = installed if os.path.isfile(installed) else "dispatch.md"
-    order = ("round", "next", "agent", "model", "escalate", "reviews", "decisions", "range", "rules")
+    if args.json:
+        print(json.dumps({"pr": number, **{k: v for k, v in step.items() if v not in (None, "")}}))
+        return
+    order = ("round", "next", "agent", "model", "escalate", "risk", "reviews", "decisions", "range", "rules")
     print(f"pr: {number}")
     for key in order:
         if step.get(key) not in (None, ""):
             print(f"{key}: {step[key]}")
+
+
+def cmd_orchestrate(args):
+    if args.dir:
+        raise Error("orchestrate runs on the repo's own data: drop --dir")
+    driver = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sdd-orchestrate")
+    os.execv(sys.executable, [sys.executable, driver, *args.rest])
 
 
 READ_ONLY = (cmd_ready, cmd_show, cmd_brief, cmd_cost, cmd_list, cmd_context, cmd_checks, cmd_records, cmd_areas,
@@ -3041,7 +3388,17 @@ def main():
     s.add_argument("path", nargs="?", help="data root: relative to the repo root, or any path with --local (default: the current one, else docs)")
     s.add_argument("--local", action="store_true", help="keep the data outside the repo, configured only in this clone's git config")
     s.add_argument("--agent-file", choices=AGENT_FILES, help="which agent file gets the instructions section (default: the one that has it, else the first that exists, else AGENTS.md)")
+    s.add_argument("--host", choices=HOSTS, help="the repo's hosting service (hosting.md; default github); kept when not given")
+    s.add_argument("--merge-method", choices=MERGE_METHODS, help="how PRs merge (default squash); kept when not given")
+    s.add_argument("--auto-merge", choices=["yes", "no"], help="yes: ask the host to merge once the PR's required checks pass, through the merge queue "
+                   "if the branch has one; kept when not given")
+    for slot, what in (("default", "workers, reviewers and the rest"), ("light", "workers of tasks marked light"), ("stronger", "workers and reviewers from round 4 on")):
+        s.add_argument(f"--model-{slot}", metavar="MODEL", help=f"the model orchestrated runs use for {what} (orchestrating.md, \"Models\"); `none` drops it; kept when not given")
     s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge and models")
+    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models}")
+    s.set_defaults(fn=cmd_config)
 
     s = sub.add_parser("root", help="print the data root and mode; fails if the project isn't initialized")
     s.set_defaults(fn=cmd_root)
@@ -3051,17 +3408,19 @@ def main():
     s.set_defaults(fn=cmd_stale)
 
     s = sub.add_parser("changes", help="what a range of commits changed, to tell which checks to run again: code (with the files), tasks (only the data root and --docs paths, "
-                       "but tasks left todo, tech-debt or in-progress: finished, deleted or renamed) or docs")
+                       "but tasks left todo, tech-debt, bug or in-progress: finished, deleted or renamed) or docs")
     s.add_argument("range", help="A..B, or A for A..HEAD: e.g. <commit the checks ran on>..HEAD, or $(git merge-base origin/main HEAD)..origin/main")
     s.add_argument("--docs", nargs="+", action="extend", default=[], metavar="PATHSPEC",
                    help="paths outside the data root that no check reads, as git pathspecs from the repo root (README.md '*/README.md'); "
                         "never Markdown that code reads, such as a prompt or a template")
     s.set_defaults(fn=cmd_changes)
 
-    s = sub.add_parser("new", help="create a task in todo (or tech-debt)")
+    s = sub.add_parser("new", help="create a task in todo (or tech-debt, or bug)")
     s.add_argument("slug")
     s.add_argument("--title", required=True)
-    s.add_argument("--tech-debt", action="store_true")
+    kind = s.add_mutually_exclusive_group()
+    kind.add_argument("--tech-debt", action="store_true")
+    kind.add_argument("--bug", action="store_true", help="something that works wrong today, as against planned work or a shortcut")
     s.add_argument("--after", nargs="+", action="extend", default=[], metavar="PREREQ", help="tasks that must be done first")
     s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="architecture decisions (file name without .md)")
     s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="business rules it must respect (file name without .md)")
@@ -3161,16 +3520,19 @@ def main():
     s.add_argument("prereqs", nargs="+")
     s.set_defaults(fn=cmd_dep)
 
-    s = sub.add_parser("rm", help="delete a todo/tech-debt task that nothing depends on")
+    s = sub.add_parser("rm", help="delete a todo/tech-debt/bug task that nothing depends on")
     s.add_argument("slug")
     s.set_defaults(fn=cmd_rm)
 
     s = sub.add_parser("list", help="list tasks: slug, state, title, claim")
     s.add_argument("state", nargs="?", choices=[*OPEN_STATES, "done"])
+    s.add_argument("--json", action="store_true", help="print [{slug, state, date, title, claimed, after, spec, uses, needs, worker}]")
     s.set_defaults(fn=cmd_list)
 
-    s = sub.add_parser("ready", help="list todo/tech-debt tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty)")
+    s = sub.add_parser("ready", help="list todo/tech-debt/bug tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty)")
     s.add_argument("--for", dest="target", metavar="SLUG", help="only SLUG and the ones it waits on, longest chain to SLUG first; adds that chain's length as a last column, counts only the work waiting on the way to SLUG, and prints to stderr what else holds it up")
+    s.add_argument("--json", action="store_true", help="print {cycle, ready: [{slug, state, title, behind, needs, worker, chain}]}, with --for also target, done, "
+                   "closure (the unfinished tasks it waits on, itself included) and stuck ({slug: [what holds it up]})")
     s.set_defaults(fn=cmd_ready)
 
     s = sub.add_parser("show", help="show a task's state, file, dependencies, architecture decisions and business rules")
@@ -3191,6 +3553,7 @@ def main():
                        "agent, model, escalate, reviews, decisions, range, rules (needs `gh`)")
     s.add_argument("slug")
     s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")
+    s.add_argument("--json", action="store_true", help="print the same fields as one object; risk is the last review's, when it says approve")
     s.set_defaults(fn=cmd_round)
 
     s = sub.add_parser("escalate", help="record that a light task's review found more than lows in a round, so its fix went to the default model: sets `escalated`, uncommitted")
@@ -3229,6 +3592,7 @@ def main():
     s.add_argument("--all", action="store_true", help="include answered questions")
     s.add_argument("--since", metavar="REV", help="only questions added since this commit (shared mode)")
     s.add_argument("--stale", action="store_true", help="only open questions whose linked tasks are all done: to close (answering.md, \"Stale questions\")")
+    s.add_argument("--json", action="store_true", help="print [{slug, state, deferred, title, tasks, blocks, asked}]")
     s.set_defaults(fn=cmd_questions)
 
     s = sub.add_parser("blockers", help="open questions that are the only thing holding up a task: slug, title, blocked tasks, work waiting behind them, asked")
@@ -3275,8 +3639,8 @@ def main():
 
     s = sub.add_parser("start", help="claim ready tasks: opens one claim PR against main (local mode: moves them directly)")
     s.add_argument("slugs", nargs="+", metavar="slug")
-    s.add_argument("--no-pr", action="store_true", help="only push the claim branch, don't run `gh pr create`")
-    s.add_argument("--merge", action="store_true", help="merge the claim PR right away (`gh pr merge --squash --delete-branch`); fails if GitHub refuses")
+    s.add_argument("--no-pr", action="store_true", help="only push the claim branch, don't open its PR")
+    s.add_argument("--merge", action="store_true", help="merge the claim PR and wait until it is on main; fails if the host refuses it or it doesn't land")
     s.add_argument("--branch", action="store_true", help="then create and switch to branch <slug> from the remote main in this checkout (single task only)")
     s.set_defaults(fn=cmd_start)
 
@@ -3284,24 +3648,41 @@ def main():
     s.add_argument("--title", required=True, help="the commit and PR title")
     s.add_argument("--body", help="the PR description")
     s.add_argument("--branch", metavar="NAME", help="branch name (default: ship/<title slug>)")
-    s.add_argument("--merge", action="store_true", help="merge it right away and drop the shipped changes from this checkout (they are on main)")
-    s.add_argument("--no-pr", action="store_true", help="only push the branch, don't run `gh pr create`")
+    s.add_argument("--merge", action="store_true", help="merge it, wait until it is on main and drop the shipped changes from this checkout")
+    s.add_argument("--no-pr", action="store_true", help="only push the branch, don't open its PR")
     s.set_defaults(fn=cmd_ship)
 
     s = sub.add_parser("release", help="un-claim an in-progress task: opens a release PR (local mode: moves it directly)")
     s.add_argument("slug")
-    s.add_argument("--tech-debt", action="store_true", help="move it to tech-debt instead of todo")
-    s.add_argument("--no-pr", action="store_true", help="only push the release branch, don't run `gh pr create`")
+    kind = s.add_mutually_exclusive_group()
+    kind.add_argument("--tech-debt", action="store_true", help="move it to tech-debt instead of todo")
+    kind.add_argument("--bug", action="store_true", help="move it to bug instead of todo")
+    s.add_argument("--no-pr", action="store_true", help="only push the release branch, don't open its PR")
     s.set_defaults(fn=cmd_release)
+
+    s = sub.add_parser("orchestrate", add_help=False, help="run ready tasks end to end with headless agents (`sdd-orchestrate`, next to this file; "
+                       "`sdd orchestrate --help` for its commands)")
+    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_orchestrate)
 
     s = sub.add_parser("done", help="move an in-progress task to done/<today> (separate data repo: opens a PR there)")
     s.add_argument("slug")
-    s.add_argument("--no-pr", action="store_true", help="only push the done branch, don't run `gh pr create`")
+    s.add_argument("--no-pr", action="store_true", help="only push the done branch, don't open its PR")
+    s.add_argument("--merge", action="store_true", help="separate data repo: merge the PR and wait until it is on main")
     s.set_defaults(fn=cmd_done)
+
+    s = sub.add_parser("host", help="one operation on the hosting service the repo's `sdd-host:` line names (hosting.md): "
+                       + "; ".join(f"{v} {' '.join(f'[{n[:-1]}]' if n.endswith('?') else f'<{n}>' for n in names)}" for v, names in HOST_VERBS.items()))
+    s.add_argument("verb", choices=HOST_VERBS)
+    s.add_argument("args", nargs="*")
+    s.set_defaults(fn=cmd_host)
 
     args = p.parse_args()
     try:
         sys.exit(run_command(args) or 0)
+    except Unreachable as e:
+        print(f"sdd: {e}", file=sys.stderr)
+        sys.exit(EXIT_UNREACHABLE)
     except Error as e:
         print(f"sdd: {e}", file=sys.stderr)
         sys.exit(1)

@@ -1,13 +1,13 @@
-# Task Workflow: Dispatching Sub-agents
+# Task Workflow: Dispatching Agents
 
-How the orchestrator starts or messages a worker or reviewer (reasons: `orchestrating.md`). Re-read this file after every compaction, which keeps what happened and drops rules like these; `sdd round` prints its path as a reminder.
+The contract between `sdd orchestrate` and the agents it starts (reasons: `orchestrating.md`): what each prompt holds and what each report must say, so the role files and the driver agree. A session that dispatches agents by hand, without the driver, follows the same rules.
 
-- **A task's first worker**: a new agent with `role-worker.md`, on the cheaper model when `sdd ready`'s `worker` column says `light`, the default otherwise.
-- **On an open PR**, run `sdd round <slug>` before every dispatch and do what it prints, not what you remember:
+- **A task's first worker**: a new agent with `role-worker.md`, on the light model when `sdd ready`'s `worker` column says `light`, the default otherwise.
+- **On an open PR**, `sdd round <slug>` decides every next step:
   - `next`: `review` gets `role-review.md` in round 1, `role-rereview.md` after; `fix` and `final-fix` get `role-fix.md`; `approve` is `orchestrating.md`, steps 4 and 5; `stop` hands the PR to the user as it is.
-  - `agent`: `fresh` is a new agent; `resume` a message to the worker that made the last commit, or a new agent where the tool can't resume one that has reported.
+  - `agent`: `fresh` is a new agent; `resume` a message to the worker that made the last commit (a headless session resumed by its ID).
   - `model`: `default` is the run's, `stronger` a more capable one; without the line, a resumed worker keeps its own.
-- **One agent per worktree**: start the next only once the last one has reported.
-- **The prompt** is one or two lines: the role file's path (next to this file, `{{AI_WORKFLOW_DOCS_DIR}}/sdd/`), the slug, the worktree (workers), the PR, the last checks' commit (reviewers) and the other lines `sdd round` printed, e.g. `Follow <docs>/sdd/role-fix.md. Task add-rate-limit, worktree ../app-worktrees/add-rate-limit, PR 41, round: 2, reviews: 101 205, decisions: 150.` Add only what no file holds: your decision on a `disputed` finding, a `hold` to apply, a held question's answer, a failed check, a task changed on main. Nothing the role file says, and no wider report than it asks for.
-- **Findings** stay on the PR: don't read, relay or summarise them. Read a comment only to decide a `disputed` finding.
-- **Reports** are the role file's `key=value` lines. Act on `hold`, `other_task`, `disputed`, `held`, `split`, `planning`, `stopped`; keep `rejected`, `proposed` and `failed` for the run's report, and `pr`, `checks` and comment IDs until the next dispatch. Don't quote a report in your replies: what you write is re-read on every later turn.
+- **One agent per worktree**: the next starts only once the last one has reported.
+- **The prompt** is one or two lines: the role file's path (next to this file, `{{AI_WORKFLOW_DOCS_DIR}}/sdd/`), the slug, the worktree (workers), the PR, the last checks' commit (reviewers) and the other lines `sdd round` printed, e.g. `Follow <docs>/sdd/role-fix.md. Task add-rate-limit, worktree ../app-worktrees/add-rate-limit, PR 41, round: 2, reviews: 101 205.` Then only what no file holds, one per line: a decision on a `disputed` finding (`decision=<finding>: fix|drop: <reason>`), a `hold=` to apply, a held question's answer, a failed check's log, a task changed on main, a conflict with main. Nothing the role file says, and no wider report than it asks for.
+- **Findings** stay on the PR: nobody relays or summarises them. Only the judgement agent for a `disputed` finding reads the review and decisions comments, by ID.
+- **Reports** are the role file's `key=value` lines, the agent's final message. The driver acts on `hold`, `other_task`, `disputed`, `held`, `split`, `planning`, `stopped`, `taken` and `unreachable`, keeps `rejected`, `proposed`, `failed` and `note` for the report, and `pr`, `checks` and the session's ID for the next step.

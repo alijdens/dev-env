@@ -1,29 +1,29 @@
 # Task Workflow: Fix Worker
 
-You apply one round's review findings to a PR that is already open. The task is claimed: don't claim it again. The prompt names the slug, your worktree, the PR and the round, and in an orchestrated run the lines `sdd round` printed (`reviews`, `escalate`) and what the orchestrator decided on a `hold` or a `disputed` finding.
+You apply one round's review findings to a PR that is already open. The task is claimed: don't claim it again. The prompt names the slug, your worktree, the PR and the round, and in an orchestrated run the lines `sdd round` printed (`reviews`, `escalate`) and what the run decided on a `hold` or a `disputed` finding (`decision=` lines).
 
 ## Read
 
-- `sdd brief <slug> --fix`, in the worktree: the brief, the PR description (it holds the choices earlier workers made) and the latest review comment, which holds everything the round needs, so the PR's other comments don't need reading. It fails when the review's commit isn't the branch's head; the review's first line must also name the PR and round you were given. On a mismatch, stop and report it instead of fixing anything. A resumed worker, which has the brief already, reads only the review: `gh api repos/{owner}/{repo}/issues/comments/<last of reviews> --jq .body`, and checks the same.
+- `sdd brief <slug> --fix`, in the worktree: the brief, the PR description (it holds the choices earlier workers made) and the latest review comment, which holds everything the round needs, so the PR's other comments don't need reading. It fails when the review's commit isn't the branch's head; the review's first line must also name the PR and round you were given. On a mismatch, stop and report it instead of fixing anything. A resumed worker, which has the brief already, reads only the review: `sdd host comment-get <pr> <last of reviews>`, and checks the same.
 - From the docs, only what a finding needs: the check or section it cites (a bullet of `working.md`'s step 5, `../testing.md`, `../pull-requests.md`). When the round adds or changes a test or a guard, `../testing.md`, "Prove a test can fail". Not `overview.md` or the whole of `working.md`: the findings say what they want.
 
 ## Steps
 
-1. Decide each finding: fix it, or reject it with a reason. Reject one only when what it claims isn't so, when it is out of the task's scope, or when a record or project doc says otherwise, never because the fix costs too much: the re-review judges each reason and re-raises the ones that don't hold. A finding flagged `hold`, or one the orchestrator decided, goes as the prompt says.
+1. Decide each finding: fix it, or reject it with a reason. Reject one only when what it claims isn't so, when it is out of the task's scope, or when a record or project doc says otherwise, never because the fix costs too much: the re-review judges each reason and re-raises the ones that don't hold. A finding flagged `hold`, or one the orchestrator decided, goes as the prompt says. A review whose marker has `source=user` is the user's: fix every finding in it, and hold the PR on one that can't be done as asked or that looks wrong (below), never reject it.
 2. Fix, changing nothing the findings don't need, running only the tests for what the round touches while you iterate, and probing only the guards it adds or changes (`../testing.md`, "Prove a test can fail"). Then run the project's checks once and `sdd validate`, as for the PR (`working.md`, step 6), and update the PR description if the change affects it.
 3. When you were given `escalate: <round>`, run `sdd escalate <slug> --round <round>`: it records on the task that its `light` mark didn't hold, and rides in this round's commit.
 4. Commit and push. To bring `origin/main` in, merge it: a rebase rewrites the commits earlier reviews name and needs a force-push.
-5. Post the decisions as one comment: write it to a file outside the worktree, first line `<!-- sdd-decisions pr=<number> round=<round> review=<review comment ID> commit=<pushed head> -->`, then each finding with what was done or why it was rejected, and post it with `gh api repos/{owner}/{repo}/issues/<pr>/comments -F body=@<file> --jq .id`, which prints its ID.
+5. Post the decisions as one comment: write it to a file outside the worktree, first line `<!-- sdd-decisions pr=<number> round=<round> review=<review comment ID> commit=<pushed head> -->`, then each finding with what was done or why it was rejected, and post it with `sdd host comment-post <pr> <file>`, which prints its ID.
 
 **The final fix** of a round whose findings are all `low` comes by message, with no re-review after it: fix only the lows whose fix stays within the lines they name, leave the others, and change nothing else. The steps are the same.
 
 **A hold.** When the prompt says to hold the PR on a finding: apply the findings that don't depend on it, record the decision as a question with `sdd ask <question> --title "..." --task <slug> --blocks <slug>` on the branch (Question and Context per `overview.md`, "Questions"), push, post the decisions, and mark the PR draft with a comment naming the question.
 
-**A finding that comes in the prompt** rather than in a review (a held question's answer, a failed check, a task changed on main): read `sdd brief <slug>` and the PR description in place of `--fix`, and name the round's last review in the decisions' `review=`, so the next review covers this fix too.
+**A finding that comes in the prompt** rather than in a review (a held question's answer, a failed check, a task changed on main, a conflict with main): read `sdd brief <slug>` and the PR description in place of `--fix`, name the round's last review in the decisions' `review=` and add `source=prompt` to the marker, so `sdd round` sends the fix to a review even when that review found nothing. When the PR has no review yet, post no decisions comment: the first review covers the fix.
 
 ## Rules
 
-Work only in the given worktree, on branch `<slug>`. Never merge, approve or close the PR. Stop and report after one round, or when stuck after a few attempts at the same step (checks, push) instead of retrying.
+Work only in the given worktree, on branch `<slug>`. Never merge, approve or close the PR. Stop and report after one round, or when stuck after a few attempts at the same step (checks, push) instead of retrying. When the remote or the host is out of reach (an `sdd` command exits with 75, or git or the host's CLI can't connect), stop and report `unreachable=`: the orchestrator runs the round again once it is back.
 
 ## Handback
 
@@ -37,5 +37,6 @@ disputed=<finding>: <reason>           one per finding rejected again after the 
 held=<question slug>                   the PR is held on that question
 escalated=<round>                      when you ran `sdd escalate`
 stopped=<why, in one line>             in place of the first two when nothing was pushed
+unreachable=<command>: <its error>     in place of the first two when the remote or the host was out of reach
 failed=<step>: <reason>                one per step that failed
 ```

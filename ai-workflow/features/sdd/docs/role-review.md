@@ -15,8 +15,8 @@ You review one PR in one round and post the review on it. The prompt names the s
 
 The report goes on the PR, so the findings reach the worker as written and stay out of the orchestrator's context:
 
-1. Write the report (`reviewing.md`, "Report") to a file outside the worktree. Its first line is `<!-- sdd-review pr=<number> round=<round> commit=<head reviewed> findings=<critical>/<high>/<medium>/<low> outside=<n> -->`: `findings` counts the findings at each severity and `outside` the lows whose fix doesn't stay within the lines they name. GitHub hides the line when rendering; the fix worker checks it before fixing anything, and `sdd round` decides from it alone what the PR gets next, so a wrong count sends the PR the wrong way.
-2. Post it with `gh api repos/{owner}/{repo}/issues/<pr>/comments -F body=@<file> --jq .id` (a PR's comments live under `issues/`), which prints the new comment's ID. With no ID the post failed: report that as `stopped=`.
+1. Write the report (`reviewing.md`, "Report") to a file outside the worktree. Its first line is `<!-- sdd-review pr=<number> round=<round> commit=<head reviewed> findings=<critical>/<high>/<medium>/<low> outside=<n> risk=<level> -->`: `findings` counts the findings at each severity, `outside` the lows whose fix doesn't stay within the lines they name, and `risk` is the risk level the report ends with, the one the merge policy is applied to. Hosts hide the line when rendering; the fix worker checks it before fixing anything, and `sdd round` decides from it alone what the PR gets next, so a wrong count sends the PR the wrong way.
+2. Post it with `sdd host comment-post <pr> <file>`, which prints the new comment's ID. With no ID the post failed: report that as `stopped=`.
 
 ## Handback
 
@@ -31,4 +31,5 @@ hold=<finding>: <what the user must decide>
 other_task=<slug>: <finding>: <what it asks for>
 note=<one line>                        one per note
 stopped=<why, in one line>             in place of the rest when no review was posted
+unreachable=<command>: <its error>     in place of the rest when the remote or the host was out of reach: the review runs again once it is back
 ```

@@ -27,6 +27,7 @@ rules/2026-10-12-calendars-in-sync.md    business rules: what the product wants,
 specs/data-model.md                      what a component (or a planned feature) is and why, above the level of the code, updated by the PRs that change it
 tasks/todo/<slug>.md                     planned
 tasks/tech-debt/<slug>.md                known shortcuts / follow-ups, startable like todo
+tasks/bug/<slug>.md                      something that works wrong today, startable like todo
 tasks/in-progress/<slug>.md              claimed by someone
 tasks/done/2026-10-14/<slug>.md          history, grouped by the date `sdd done` ran
 questions/open/<slug>.md                 open questions, linked to the tasks and ADRs they concern
@@ -53,7 +54,7 @@ A task links a spec it changes with `spec:` and gets all of it; it links a compo
 
 None of them repeats what the code says: function, file and job names, error codes, lists of call sites, current values. Those change with every PR, and a document that names them is wrong after the next one. A record or spec keeps what stays true (the intent, the choice, the contract others rely on) and names a thing in the code only when that thing is the contract.
 
-Records start `proposed` and are accepted once the user agrees to them. An accepted record is the decision as it stands, in one place: no exceptions or amendments are added to it, and a case its wording doesn't fit goes through `planning.md`, "Changing a record" (how records change: `managing.md`).
+Records start `proposed` and are accepted once the user agrees to them. A task whose brief would read a proposed record (one it links, or an amendment or successor of one) isn't ready until it's accepted: `sdd ready` leaves it out and `sdd start` refuses it, since work built on a decision nobody agreed to may be redone. An accepted record is the decision as it stands, in one place: no exceptions or amendments are added to it, and a case its wording doesn't fit goes through `planning.md`, "Changing a record" (how records change: `managing.md`).
 
 Code cites the record its shape follows from, in a one-line comment: `adr: <name>` where a reader would otherwise question the design, `rule: <name>` where the code enforces a business rule, ideally the one place every path goes through, with a test pinning it. `sdd validate` warns about citations naming a record that doesn't exist or has been superseded, so code doesn't silently keep enforcing an old rule. Local mode keeps code free of these citations (`working.md`).
 

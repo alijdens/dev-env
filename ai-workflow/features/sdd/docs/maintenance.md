@@ -63,7 +63,7 @@ A relative link in a record that doesn't resolve usually points at a task or que
 
 ## Ship
 
-In shared mode, offer in one line to open a PR for the item and merge it, with "PR only" and "later" as the alternatives, as `answering.md`'s Ship step does: `sdd ship --title "..." --body "..." [--merge]`, the body following `../pull-requests.md` and, for a restated record, giving its old and new statement, the records it took in and the tasks it relinked. A change outside the data root (code citations) doesn't go through `sdd ship`: commit it with the data on the worktree's branch and open the PR with `gh pr create`. The user's yes is the authorization to merge that PR, no other. The next item starts on a new branch from `origin/main`.
+In shared mode, offer in one line to open a PR for the item and merge it, with "PR only" and "later" as the alternatives, as `answering.md`'s Ship step does: `sdd ship --title "..." --body "..." [--merge]`, the body following `../pull-requests.md` and, for a restated record, giving its old and new statement, the records it took in and the tasks it relinked. A change outside the data root (code citations) doesn't go through `sdd ship`: commit it with the data on the worktree's branch, push it and open the PR with `sdd host pr-create origin's-main-branch <branch> <title> <body-file>`. The user's yes is the authorization to merge that PR, no other. The next item starts on a new branch from `origin/main`.
 
 ## Ending
 
