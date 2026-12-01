@@ -37,6 +37,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 SDD = os.path.join(HERE, "sdd")
 REMOTE = "origin"
 REWORK_REFS = "refs/sdd/rework/"
+# Not under refs/sdd/resume/: a ref there per task can't be pushed while an older driver's refs/sdd/resume/<slug>/<question> exists.
+OWNER_REFS = "refs/sdd/owner/"
 REFRESH_SECONDS = 120
 POLL_SECONDS = 5
 STALL_SECONDS = 30 * 60
@@ -261,6 +263,7 @@ class Driver:
         self.last_refresh = None
         self.list = {}
         self.questions = {}
+        self.closures = {}
 
     # --- setup -------------------------------------------------------------------------------
 
@@ -347,30 +350,45 @@ class Driver:
         top = os.path.realpath(self.orch)
         return os.path.relpath(root, top) if root.startswith(top + os.sep) else None
 
+    def covers(self, slug):
+        """Whether this run may take on a PR of the task that it didn't pick: the user set the run's merge
+        policy for its own tasks, not for those another run left."""
+        if self.run["targets"]:
+            for target in self.run["targets"]:
+                if target not in self.list:
+                    continue  # removed on main: `check_targets` pauses it, and `sdd ready --for` would fail
+                if target not in self.closures:
+                    self.closures[target] = set(self.closure(target))  # a reached target's is empty
+                if slug in self.closures[target]:
+                    return True
+            return False
+        return slug in (self.run["allowed"] or [])
+
     def adopt_answered_holds(self):
         """PRs a run held whose question is now answered: the task is in progress, an answered
         question blocks it and its branch has an open PR. The run that held it may still be going,
-        so the PR is taken on only through the resume lock."""
+        so the PR is taken on only through the task's lock."""
         for q in self.questions.values():
             if q["state"] != "answered":
                 continue
             for slug in q["blocks"]:
                 t = self.list.get(slug)
-                if not t or t["state"] != "in-progress" or slug in self.run["tasks"]:
+                if not t or t["state"] != "in-progress" or slug in self.run["tasks"] or not self.covers(slug):
                     continue
                 r = host(self.orch, "pr-find", slug, check=False)
                 prs = r.stdout.split() if r.returncode == 0 else []
-                if len(prs) != 1 or not self.take_resume(slug, q["slug"]):
+                why = f"held on {q['slug']}, now answered"
+                if len(prs) != 1 or not self.take_owner(slug, why):
                     continue
-                task = self.take_on_pr(slug, int(prs[0]), q["slug"], f"held on {q['slug']}, now answered")
+                task = self.take_on_pr(slug, int(prs[0]), why)
                 if task:
                     task["inbox"].append(self.answer_line(q["slug"]))
                     self.notice(f"{slug}: PR #{task['pr']} was held on {q['slug']}, now answered: resuming it", slug=slug)
 
     def take_reworks(self):
         """PRs the user sent back with a review of their own (`sdd orchestrate rework`). The request is a
-        ref any run may see, so the PR is taken on only through the resume lock; the run that takes it
-        deletes the request."""
+        ref any run may see, so the PR is taken on only through the task's lock; the run that takes it
+        deletes the request, and one no run covers stays for a run that does."""
         requests = git(self.orch, "ls-remote", REMOTE, f"{REWORK_REFS}*", check=False).stdout
         for line in requests.splitlines():
             ref = line.split()[1]
@@ -380,30 +398,30 @@ class Driver:
                 # In flight here already: its next step follows the PR's markers, the user's review included.
                 git(self.orch, "push", "-q", REMOTE, f":{ref}", check=False)
                 continue
-            if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"]:
+            if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"] or not self.covers(slug):
                 continue
             r = host(self.orch, "pr-find", slug, check=False)
             prs = r.stdout.split() if r.returncode == 0 else []
-            lock = f"rework-{rnd}"
-            if len(prs) != 1 or not self.take_resume(slug, lock):
+            if len(prs) != 1 or not self.take_owner(slug, f"your round {rnd} review"):
                 continue
-            if self.take_on_pr(slug, int(prs[0]), lock, f"sent back with your round {rnd} review"):
+            if self.take_on_pr(slug, int(prs[0]), f"sent back with your round {rnd} review"):
                 git(self.orch, "push", "-q", REMOTE, f":{ref}", check=False)
                 self.notice(f"{slug}: your round {rnd} review is on PR #{prs[0]}: a fix worker takes it on", slug=slug)
 
-    def take_on_pr(self, slug, pr, lock, why):
-        """Takes an open PR on in this run, after its lock (`take_resume`) is this run's."""
+    def take_on_pr(self, slug, pr, why):
+        """Takes an open PR on in this run, after its lock (`take_owner`) is this run's."""
         wt = self.worktree(slug)
         git(self.repo, "fetch", "-q", REMOTE, slug, check=False)
         # The run that had it may be on this machine: its worktree of the task is the one to go on in.
         r = (git(wt, "checkout", "-q", "-B", slug, f"{REMOTE}/{slug}", check=False) if os.path.isdir(wt) else
              git(self.repo, "worktree", "add", "-q", "-B", slug, wt, f"{REMOTE}/{slug}", check=False))
         if r.returncode != 0:
+            git(self.orch, "push", "-q", REMOTE, f":{self.owner_ref(slug)}", check=False)
             self.notice(f"{slug}: {why}, but its worktree couldn't be created: {r.stderr.strip()}", slug=slug)
             return None
         old = self.run["tasks"].get(slug)
         task = self.new_task(slug, wt)
-        task.update(pr=pr, seen_in_progress=True, resume_ref=self.resume_ref(slug, lock), report=old["report"] if old else [])
+        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [])
         if old:
             # Held on a question or left to the user: the wait since then was on the user, and the task goes on from where it was.
             since = old.get("held_since") or (old["final"] or {}).get("at")
@@ -412,23 +430,32 @@ class Driver:
         return task
 
     @staticmethod
-    def resume_ref(slug, q):
-        return f"refs/sdd/resume/{slug}/{q}"
+    def owner_ref(slug):
+        return f"{OWNER_REFS}{slug}"
 
-    def take_resume(self, slug, q):
-        """The lock for taking a held PR on again, like a claim for a task: a commit unique to this
-        run pushed without force to a ref named after the task and the question, so only the first
-        push of two runs lands. True when this run has it, False when another one does, None when
-        the remote couldn't tell (the next refresh tries again)."""
-        ref, mine = self.resume_ref(slug, q), f"{socket.gethostname()}:{self.name}"
+    def take_owner(self, slug, why):
+        """The lock of the task's open PR, held by the run working on it: a commit unique to this run
+        pushed without force to a ref named after the task, so of two runs taking the PR on, for
+        whatever reason, only the first push lands. True when this run has it, False when another
+        one does, None when the remote couldn't tell (the next pass tries again)."""
+        ref, mine = self.owner_ref(slug), f"{socket.gethostname()}:{self.name}"
         tree = git(self.orch, "mktree").stdout.strip()
-        commit = git(self.orch, "commit-tree", tree, "-m", f"{mine} resumes {slug} held on {q} ({uuid.uuid4().hex[:8]})").stdout.strip()
+        commit = git(self.orch, "commit-tree", tree, "-m", f"{mine} takes {slug} on: {why} ({uuid.uuid4().hex[:8]})").stdout.strip()
         if git(self.orch, "push", "-q", REMOTE, f"{commit}:{ref}", check=False).returncode == 0:
             return True
         if git(self.orch, "fetch", "-q", REMOTE, ref, check=False).returncode != 0:
             return None
         # Taken by this run already, before a restart lost that it had.
         return git(self.orch, "log", "-1", "--format=%s", "FETCH_HEAD").stdout.startswith(f"{mine} ")
+
+    def release_owner(self, t):
+        # `resume_ref`: the lock of a driver from before per-task locks, for a task in flight across the upgrade.
+        # A delete that didn't land keeps the field, and `refresh` tries again: a lock left behind blocks the PR.
+        for key in ("owner_ref", "resume_ref"):
+            if t.get(key):
+                r = git(self.orch, "push", "-q", REMOTE, f":{t[key]}", check=False)
+                if r.returncode == 0 or "remote ref does not exist" in r.stderr:
+                    t[key] = None
 
     # --- state -------------------------------------------------------------------------------
 
@@ -444,7 +471,7 @@ class Driver:
     def new_task(self, slug, wt):
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
                 "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
-                "final": None, "report": [], "seen_in_progress": False, "resume_ref": None, "started": self.clock(), "agents": [],
+                "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
                 "held_since": None, "user_seconds": 0}
         self.run["tasks"][slug] = task
         return task
@@ -565,6 +592,7 @@ class Driver:
 
     def refresh(self):
         old = self.run["main_seen"]
+        self.closures = {}
         self.fetch(self.orch)
         new = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
         changed = []
@@ -585,6 +613,9 @@ class Driver:
                 self.obstruct(slug, why)
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel)
+        for t in self.run["tasks"].values():
+            if t["final"] or t["held"]:
+                self.release_owner(t)
         self.take_reworks()
         self.check_targets()
 
@@ -608,14 +639,14 @@ class Driver:
             self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
         q = t["held"]
         if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
-            taken = self.take_resume(slug, q)
+            taken = self.take_owner(slug, f"held on {q}, now answered")
             if taken is None:
                 return
             if not taken:
                 # Its worktree stays: the run that took the PR on may be on this machine, working in it.
                 self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
                 return
-            t["held"], t["resume_ref"] = None, self.resume_ref(slug, q)
+            t["held"], t["owner_ref"] = None, self.owner_ref(slug)
             if t.get("held_since"):
                 t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
                 t["held_since"] = None
@@ -832,6 +863,27 @@ class Driver:
     def advance(self, slug, t):
         if t["held"] or t["queued"]:
             return
+        if t["pr"] and not t.get("owner_ref"):
+            # From its PR on, the task's lock keeps another run from taking the PR on while this one works on it.
+            if "owner_tried" in t and t["owner_tried"] == self.last_refresh:
+                return
+            taken = self.take_owner(slug, f"PR #{t['pr']}")
+            if taken is None:
+                return
+            if not taken:
+                # Most likely left by a run that's gone, but a run on another machine may be working on the PR:
+                # only the user can tell, so the task waits for them, trying again at each refresh.
+                t["owner_tried"] = self.last_refresh
+                if not t.get("owner_blocked"):
+                    t["owner_blocked"] = True
+                    holder = git(self.orch, "log", "-1", "--format=%s", "FETCH_HEAD", check=False).stdout.split(" ", 1)[0]
+                    ref = self.owner_ref(slug)
+                    self.notice(f"{slug}: {holder or 'another run'} holds the lock of PR #{t['pr']}, so this run waits; "
+                                f"if that run is gone, `git push {REMOTE} :{ref}` frees it", slug=slug, blocking=True)
+                return
+            t["owner_ref"] = self.owner_ref(slug)
+            t.pop("owner_tried", None)
+            t.pop("owner_blocked", None)
         redo = t.pop("redo", None)
         if redo:
             self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"])
@@ -997,6 +1049,8 @@ class Driver:
                 title = self.question_title(src) or q
                 sdd(self.orch, "ship", "--title", f"Hold {slug}: {title}", "--body", f"PR #{t['pr']} ({slug}) waits on this question.", "--merge")
         t["held"], t["held_since"] = q, self.clock()
+        # Nobody works on the PR while it's held: whichever run takes it on once it's answered takes the lock.
+        self.release_owner(t)
         self.notice(f"{slug}: PR #{t['pr']} is held on question {q}; answer it to let the run go on", slug=slug, blocking=True)
 
     @staticmethod
@@ -1073,8 +1127,7 @@ class Driver:
             self.agent_ended(t)
         t["final"] ={"state": state, "reason": reason, "at": self.clock()}
         t["queued"] = False
-        if t.get("resume_ref"):
-            git(self.orch, "push", "-q", REMOTE, f":{t['resume_ref']}", check=False)
+        self.release_owner(t)
         if os.path.isdir(t["worktree"]) and not keep_worktree:
             r = git(self.repo, "worktree", "remove", t["worktree"], check=False)
             if r.returncode != 0:
@@ -1767,11 +1820,44 @@ def cmd_rework(args):
     finally:
         os.remove(f.name)
     git(repo, "push", "-q", REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{rnd}")
-    going = [n for n, s in unfinished_states(base) if n and alive(s.get("pid"))]
-    then = (f"run {', '.join(going)} takes it on at its next refresh" if len(going) == 1 else
-            f"the first of runs {', '.join(going)} to refresh takes it on" if going else
-            f"no run is going: `sdd orchestrate start --detach {args.slug}` takes it on")
-    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {then}")
+    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {rework_taker(repo, base, args.slug, pr)}")
+
+
+def rework_taker(repo, base, slug, pr):
+    """Who takes a sent-back PR on: the run holding its lock (on another machine, or one here that's gone,
+    since a going one here is refused above), else a going run here whose tasks include it."""
+    ref = f"{OWNER_REFS}{slug}"
+    sha = git(repo, "ls-remote", REMOTE, ref, check=False).stdout.split()[:1]
+    if sha:
+        git(repo, "fetch", "-q", "--no-write-fetch-head", REMOTE, ref, check=False)
+        holder = git(repo, "log", "-1", "--format=%s", sha[0], check=False).stdout.split(" ", 1)[0]
+        host_name, _, run_name = holder.rpartition(":")
+        who = f"run {run_name} on {host_name}" if run_name else "another run"
+        return f"{who} is working on PR #{pr} and takes your review on; if that run is gone, `git push {REMOTE} :{ref}` frees it"
+    going = [(n, s) for n, s in unfinished_states(base) if n and alive(s.get("pid"))]
+    covering = [n for n, s in going if run_covers(repo, s, slug)]
+    if covering:
+        return (f"run {covering[0]} takes it on at its next refresh" if len(covering) == 1 else
+                f"the first of runs {', '.join(covering)} to refresh takes it on")
+    others = f" ({', '.join(n for n, _ in going)} {'doesn' if len(going) == 1 else 'don'}'t)" if going else ""
+    return f"no going run covers {slug}{others}: `sdd orchestrate start --detach {slug}` takes it on"
+
+
+def run_covers(repo, state, slug):
+    """`Driver.covers` from a run's saved state, with the targets' plan as main has it now."""
+    targets = state.get("targets") or {}
+    if targets:
+        return any(slug in target_closure(repo, t) for t in targets)
+    return slug in (state.get("allowed") or [])
+
+
+def target_closure(repo, target):
+    try:
+        return sdd_json(repo, "--main", "ready", "--for", target).get("closure") or []
+    except Unreachable:
+        raise
+    except Failure:
+        return []  # removed from main: the run pauses it, so it covers nothing
 
 
 def cmd_report(args):

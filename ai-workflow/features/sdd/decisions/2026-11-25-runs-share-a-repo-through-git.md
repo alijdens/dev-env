@@ -9,7 +9,8 @@ The user: "it seems we currently only support a single orchestrator run concurre
 - A run has a slug, given at start or generated. Its state and its orchestrator worktree are its own: `sdd-orchestrate/<run>/` in the git common dir, `../<repo>-worktrees/orchestrator-<run>`. Task worktrees stay per task, since a task is in one run only. The commands take `--run`, default to the only live run, and list the live runs when there are several.
 - Runs coordinate only through what is pushed, never through a local file or a process ID, so runs on different machines behave the same as runs on one.
   - A task belongs to the run whose claim pushed first; the claim's deterministic branch is the lock.
-  - Taking a held PR on again once its question is answered, by the run that held it or by another, is claimed the same way: a ref named after the task and the question, pushed without force. The first push wins.
+  - An open PR belongs to the run holding the task's lock: a ref named after the task alone, pushed without force, held while the run works on the PR and freed when the PR is held or leaves the run. Taking a PR on again (an answered hold, the user's rework), by the run that had it or by another, needs that lock, so the first push wins whatever the reason.
+- A run takes on only PRs of its own tasks: named, or one its targets wait on. Its merge policy is the user's for those tasks, and a run started for others would merge a PR under a policy nobody chose for it.
 - Before dispatching a worker, the driver checks on a fresh main that the task can still start. A claim lost to another run anyway is reported as taken by another run, not as a failure.
 - Concurrency and budget are per run.
 

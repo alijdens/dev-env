@@ -17,7 +17,7 @@ A run takes on a PR it didn't pick (an answered hold at its start, a rework requ
 - with targets: the task is in the closure of one of them (`sdd ready --for <target>`, which includes in-progress tasks);
 - without: the task is in `allowed`: the tasks named at start, or, for a run over everything, the `todo`/`tech-debt`/`bug` tasks on main at its start, plus splits.
 
-A run over everything therefore takes on no PR another run started (open question 2). A request no going run covers stays on the remote until a run that covers it refreshes.
+A run over everything therefore takes on no PR another run started (decision 2). A request no going run covers stays on the remote until a run that covers it refreshes.
 
 ### One lock per task
 
@@ -38,7 +38,7 @@ The new namespace avoids a git D/F conflict: `refs/sdd/resume/<slug>` can't be c
 
 ### Policy
 
-The run that takes a PR on applies its own `--merge` and `--approve`, as today. With the scope check, that is a policy the user gave a run for that task (open question 1).
+The run that takes a PR on applies its own `--merge` and `--approve`, as today. With the scope check, that is a policy the user gave a run for that task (decision 1).
 
 ### `rework` says who takes it on
 
@@ -77,12 +77,15 @@ def take_owner(self, slug, why):            # was take_resume(slug, q)
 
 def release_owner(self, t):
     if t.get("owner_ref"):
-        git(self.orch, "push", "-q", REMOTE, f":{t['owner_ref']}", check=False)
-        t["owner_ref"] = None
+        r = git(self.orch, "push", "-q", REMOTE, f":{t['owner_ref']}", check=False)
+        if r.returncode == 0 or "remote ref does not exist" in r.stderr:
+            t["owner_ref"] = None  # else `refresh` tries again for held and ended tasks
 ```
 
+- A target removed on main covers nothing (`covers` skips targets not in `self.list`, `run_covers` treats a failed `sdd ready --for` as an empty closure): `check_targets` pauses it, and `sdd ready --for` on it fails.
+
 - The task field `resume_ref` becomes `owner_ref`. It is set only after `take_owner` returned True: `release_owner` deletes whatever it names, and deleting another run's lock would hand that run's PR to a third.
-- `advance`, before anything else for a task with a `pr` and no `owner_ref`: `take_owner(slug, f"PR #{pr}")`. True sets the field; False finalizes the task as `taken` with `keep_worktree=True` (the other run may work in it on this machine), like `check_task_on_main` does; None waits for the next pass. Doing it in `advance` covers the first `pr=`, a retry after the remote was out of reach, and tasks of runs that were in flight when the driver was upgraded.
+- `advance`, before anything else for a task with a `pr` and no `owner_ref`: `take_owner(slug, f"PR #{pr}")`. True sets the field; False keeps the task waiting with a blocking notice naming the holder and the command that frees the lock, trying again at each refresh (the lock is most likely left by a run that's gone, which only the user can tell); None waits for the next pass. Doing it in `advance` covers the first `pr=`, a retry after the remote was out of reach, and tasks of runs that were in flight when the driver was upgraded.
 - `hold` calls `release_owner` once the question is shipped: while held, no run works on the PR, and whichever takes it on once it's answered takes the lock.
 - `finalize` calls `release_owner` instead of its inline delete. It also deletes a legacy `resume_ref` still in a task's state, so runs in flight across the upgrade leave no `refs/sdd/resume/*` behind.
 - `check_task_on_main` (own held task answered): `take_owner(slug, f"held on {q}, now answered")`.
@@ -122,8 +125,10 @@ Changed:
 - `skills/sdd-orchestrate/SKILL.md` line 23: "whichever run takes it" becomes "a run started for that task takes it on".
 - `decisions/2026-11-25-runs-share-a-repo-through-git.md` line 12: restated in place for the per-task lock and the scope rule. An accepted record is edited in place only when the user agrees (`decisions/2026-11-15-no-exceptions-records-edited-in-place.md`).
 
-## Open questions
+## Decisions
 
-1. **Policy of a PR taken on from another run.** Recommended: the taker's own policy, as planned. Alternatives: a run never merges a PR it didn't pick (in `approve`, hand it to the user instead of queueing it; small, but a run started for that task with `--merge all` then won't merge it either); or the stricter of both, which needs the earlier run's policy pushed somewhere (a driver-posted PR marker), since the earlier run may be on another machine or gone.
-2. **A run over everything and other runs' PRs.** Planned: it takes none on; the user names the task or targets it. Alternative: count the in-progress tasks on main at its start as in its set, which brings back a `--merge all` run over everything merging a PR a `--merge none` run held.
-3. **The ADR edit** above needs the user's agreement.
+The user took the recommendation on each of these.
+
+1. **Policy of a PR taken on from another run.** The taker's own policy, as planned. Alternatives: a run never merges a PR it didn't pick (in `approve`, hand it to the user instead of queueing it; small, but a run started for that task with `--merge all` then won't merge it either); or the stricter of both, which needs the earlier run's policy pushed somewhere (a driver-posted PR marker), since the earlier run may be on another machine or gone.
+2. **A run over everything and other runs' PRs.** It takes none on; the user names the task or targets it. Rejected: count the in-progress tasks on main at its start as in its set, which brings back a `--merge all` run over everything merging a PR a `--merge none` run held.
+3. **The ADR** is edited in place, with the user's agreement.

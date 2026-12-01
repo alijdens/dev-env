@@ -25,7 +25,7 @@ The driver keeps the user's checkout untouched: it works in a worktree of its ow
 
 - **Where it stands** comes from the progress page or `sdd orchestrate status` (or `--json`), read when the user asks, not polled: the driver pings the user itself for what blocks (a held PR, a task dropped or left to them, a paused target, the remote out of reach, the run ending). `sdd orchestrate wait` blocks until one of those happens, or the driver stops without ending the run, prints it with the command to run next and exits (3 needs the user, 4 the driver is gone, 0 the run ended), for a session that watches the run.
 - **Changing the run**: `sdd orchestrate stop` picks nothing new and lets running agents finish their step, then ends the run; `stop --now` also stops the agents, leaving their branches pushed. `pause <slug>` / `resume <slug>` hold a task's next step, `targets <slug>...` replaces the targets, `continue <target>` takes a paused target on from its plan as it now stands.
-- **Sending a PR back**: `sdd orchestrate rework <slug> -m "<finding>"...` (or `--file <findings>`) posts the user's review as the PR's next round, for a PR no run is working on (one left to the user, or whose run ended). It counts as `medium` findings, so a fresh fix worker applies it and a re-review follows; the fix worker can't reject them, only hold the PR on a question, and the round cap doesn't stop them. The request is `refs/sdd/rework/<slug>/<round>`: the first run going, or started, to refresh takes the PR on through the resume lock (below) and deletes it.
+- **Sending a PR back**: `sdd orchestrate rework <slug> -m "<finding>"...` (or `--file <findings>`) posts the user's review as the PR's next round, for a PR no run is working on (one left to the user, or whose run ended). It counts as `medium` findings, so a fresh fix worker applies it and a re-review follows; the fix worker can't reject them, only hold the PR on a question, and the round cap doesn't stop them. The request is `refs/sdd/rework/<slug>/<round>`: the first run going, or started, over that task (named, or one its targets wait on) to refresh takes the PR on through the task's lock (below) and deletes it, under its own merge policy. Until one does, the request waits; `rework` says which run will take it, or gives the start command when none covers the task.
 - Every command takes `--run <name>`; without it, it acts on the only run going, and with several going it lists them and asks for one. `status` without `--run` shows every run going.
 - **A scope change** the user asks for goes to main (below); the driver sees it on its next refresh and sends it to the task's next fix worker.
 - **An answer** to a held question is the user's (`sdd-answer-questions`), shipped to main; the driver takes the PR on from there.
@@ -69,7 +69,9 @@ The run applies the plan; it doesn't change it. Three things are the user's, wha
 
 1. The worker or fix worker holds the PR on a question that blocks the task (`role-fix.md`, "A hold").
 2. The driver ships the question file to main (`sdd ship --title "Hold <slug>: <question>" --merge`), so `sdd blockers` and the decisions band show it while the PR waits. The task stays `in-progress`, its slot is freed, and the user gets a ping.
-3. Once the question is answered on main (checked on every refresh, and at the start of a later run for in-progress tasks an answered question blocks), a fix worker gets the answer and the loop goes on at step 3. Taking the PR on goes through a lock, since the run that held it and a later one may both be going: `refs/sdd/resume/<slug>/<question>` pushed without force, so only the first push lands. The other run reports the task as taken.
+3. Once the question is answered on main (checked on every refresh, and at the start of a later run over that task, named or one its targets wait on), a fix worker gets the answer and the loop goes on at step 3. A run over every task doesn't take on another run's held PR: its merge policy was set for the tasks it started.
+
+Taking a PR on goes through the task's lock, since the run that held it, a later one and a rework request may all reach it: `refs/sdd/owner/<slug>`, pushed without force, so only the first push lands, whatever each run takes the PR on for. A run holds it from the PR's opening while it works on the PR, and frees it when the PR is held or the task leaves the run, trying again at each refresh while the remote refuses the delete; the run that loses reports the task as taken. A lock found on a PR the run just opened is most likely left by a run that's gone: the run waits on the task and pings the user with the command that frees it.
 
 ## Scope changes during a run
 
@@ -90,7 +92,7 @@ Agents can stall or loop, so each runs under a bound, and reaching one is a repo
 
 ## Several runs
 
-Runs can share a repo, on one machine or several. Each has its own state and orchestrator worktree, and they coordinate only through what is pushed: a task belongs to the run whose claim pushed first, a held PR to the run whose resume lock did. A worker whose claim another run won reports `taken=`, and the task ends as taken, not as a failure. Concurrency and budget are per run.
+Runs can share a repo, on one machine or several. Each has its own state and orchestrator worktree, and they coordinate only through what is pushed: a task belongs to the run whose claim pushed first, an open PR to the run holding its lock, and a run takes on only PRs of its own tasks. A worker whose claim another run won reports `taken=`, and the task ends as taken, not as a failure. Concurrency and budget are per run.
 
 ## Report
 
