@@ -1,6 +1,6 @@
 # Task Workflow: Reviewing a Task's PR
 
-A review checks that a PR delivers its task as planned, and nothing else. It is read-only: report the findings, and don't fix, comment on, approve or merge the PR unless asked (an orchestrated run asks for the report as a comment: `role-review.md`). If the PR isn't checked out, fetch its head into a detached temporary worktree (the review exception in the general guidelines), creating no branches or refs in the repo. Probes (a mutant, a build, a run) go in a worktree only the reviewer uses: that detached temporary worktree or, when someone else (the user, a worker) already has the PR checked out, another detached worktree of its head. Never probe in the worker's or the user's checkout, or in a scratch directory other agents may use: a tree mixed from two PRs builds nothing meaningful. Restore each mutant before the next probe, and remove the worktree afterwards with `git worktree remove`, not `rm -rf`.
+A review checks that a PR delivers its task as planned, and nothing else. It is read-only: report the findings, and don't fix, comment on, approve or merge the PR unless asked (an orchestrated run asks for the report as a comment: `role-review.md`). If the PR isn't checked out, fetch its head into a detached temporary worktree (the review exception in the general guidelines), creating no branches or refs in the repo. Probes (a mutant, a build, a run) go in a worktree only the reviewer uses while the review lasts: that detached temporary worktree; when someone else (the user, a worker) has the PR checked out, another detached worktree of its head, created only once a probe is needed; or, in an orchestrated run whose prompt says so, the task's own worktree (`role-review.md`). Never probe in a checkout the user or a running agent works in, or in a scratch directory other agents may use: a tree mixed from two PRs builds nothing meaningful. Restore each mutant before the next probe, and remove a worktree you created afterwards with `git worktree remove`, not `rm -rf`.
 
 The project's full check suite is the implementer's job and CI's, not the reviewer's: verify that the commit the checks ran on, given with the review request or named in the PR, is the head under review, and run only the targeted checks the findings need.
 
@@ -107,7 +107,15 @@ A task left in the wrong state blocks the workflow: a task stuck in `in-progress
 
 ### Tests test the feature
 
-For each new or changed test, ask whether it would fail if the feature were broken. For every guard, bound or branch the task or the description claims is covered, check it the way `../testing.md` ("Prove a test can fail") says: remove the guarded line in your probe worktree and run the test; a test that still passes is a finding, and a probe that hangs means the test needs a bound. In a re-review, do this only for the tests and guarded code the round changed. An earlier round's proof, yours or the worker's, holds for what the round left alone. Flag tests that wouldn't fail:
+For each new or changed test, ask whether it would fail if the feature were broken. Proving it is the implementer's job (`working.md`, step 6), and the review doesn't repeat it: for every guard, bound or branch the task or the description claims is covered, read the test and the guarded code, and probe the way `../testing.md` ("Prove a test can fail") says only where the reading can't settle it:
+
+- The guard is reached through wiring the test doesn't show: the composition root, a shared fixture, a mock between the test and the guard.
+- The guard is a filter in a query.
+- The guard is a bound whose error path leaves cached or memoized state.
+- The branch is one only a race reaches.
+- The test looks like one of those below, and the reading alone doesn't show it: probe before reporting it.
+
+A test that still passes with the guarded line removed is a finding, and a probe that hangs means the test needs a bound. In a re-review, all this goes only for the tests and guarded code the round changed. An earlier round's proof, yours or the worker's, holds for what the round left alone. Flag tests that wouldn't fail:
 
 - The unit under test is itself mocked, or the mocks are configured to return the result the test then asserts.
 - Assertions only check that a mock was called, where the actual output or effect is observable.

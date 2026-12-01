@@ -404,6 +404,7 @@ def test_findings_go_to_a_fresh_fix_worker_and_then_a_re_review_of_the_fixes(wor
     assert fix.session != worker.session and fix.resume is None
     assert "role-fix.md. Task a" in fix.prompt and "PR 1, round: 1, reviews: 501." in fix.prompt
     assert "role-rereview.md. Task a, PR 1, round: 2" in rereview.prompt and ", range: " in rereview.prompt
+    assert "probes=" not in fix.prompt and rereview.prompt.endswith("\nprobes=in-place")  # what a worker left uncommitted isn't the driver's to reset
     assert world.final(d) == {"a": "merged"}
 
 
@@ -615,6 +616,72 @@ def test_a_silent_agent_is_stopped_after_thirty_minutes_and_counts_as_a_failed_a
     assert d.run["tasks"]["a"]["attempts"] == {"worker": 1}
     world.drive(d)
     assert world.final(d) == {"a": "merged"}
+
+
+@pytest.mark.parametrize("leave, in_place", [
+    (lambda wt: None, True),
+    (lambda wt: (Path(wt) / "notes.txt").write_text("not committed\n"), False),
+    (lambda wt: git("commit", "-q", "--allow-empty", "-m", "not pushed", cwd=wt), False),
+], ids=["the PR's head and nothing else", "uncommitted work", "an unpushed commit"])
+def test_a_review_is_told_to_probe_in_place_only_in_a_worktree_that_holds_exactly_the_prs_head(world, leave, in_place):
+    world.plan(("a",))
+
+    def worker(call):
+        report = world.open_pr(call)
+        leave(call.cwd)
+        return report
+
+    world.runner.behaviours.update(worker=worker, review=lambda call: "RUNNING")
+    d = world.driver()
+    d.tick()
+    d.tick()
+    review = world.runner.calls[1]
+    assert review.role == "review" and review.prompt.endswith("\nprobes=in-place") == in_place
+
+
+def test_what_a_stopped_review_left_changed_in_the_worktree_is_restored_before_the_next_agent_starts(world):
+    world.plan(("a",))
+    found = []
+
+    def stalls_on_a_probe(call):
+        (Path(call.cwd) / "a.txt").write_text("mutant\n")
+        git("add", "a.txt", cwd=call.cwd)
+        (Path(call.cwd) / "probe.log").write_text("1 failed\n")
+        return "RUNNING"
+
+    def reviewer(call):
+        found.append(git("status", "--porcelain", cwd=call.cwd))
+        return world.review()(call)
+
+    world.runner.behaviours["review"] = [stalls_on_a_probe, reviewer]
+    d = world.driver()
+    d.tick()
+    d.tick()
+    world.clock.t += 31 * 60
+    world.drive(d)
+    assert world.runner.stopped == [1002]
+    assert found == ["?? probe.log"]  # what a test run left isn't the driver's to delete
+    assert "note=the round 1 review left 1 changed file(s) in the worktree: restored" in d.run["tasks"]["a"]["report"]
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_review_that_left_the_worktree_on_another_commit_is_a_notice_and_nothing_there_is_reset(world):
+    world.plan(("a",))
+
+    def commits(call):
+        git("commit", "-q", "--allow-empty", "-m", "a reviewer's commit", cwd=call.cwd)
+        (Path(call.cwd) / "a.txt").write_text("not committed\n")
+        return "Reviewed."
+
+    world.runner.behaviours["review"] = [commits, lambda call: "RUNNING"]
+    d = world.driver()
+    for _ in range(3):
+        d.tick()
+    wt = os.path.join(d.wt_root, "a")
+    assert (Path(wt) / "a.txt").read_text() == "not committed\n"
+    assert [n["text"] for n in d.run["notices"] if "another commit" in n["text"]] == [
+        f"a: the round 1 review left {wt} on another commit than the one it reviewed ({git('rev-parse', 'HEAD~1', cwd=wt)[:12]}), "
+        "which a review never does: nothing was restored there"]
 
 
 def test_a_restarted_driver_reads_the_report_of_an_agent_that_ended_meanwhile(world):
@@ -1117,7 +1184,7 @@ def test_a_disputed_finding_is_decided_before_the_re_review_and_both_sides_hear_
     assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview"]
     judge, rereview = world.runner.calls[3:5]
     assert "f1: the cache is per process, not shared" in judge.prompt and "comment 501" in judge.prompt
-    assert rereview.prompt.endswith("\ndecision=f1: drop: the cache is per process")
+    assert "decision=f1: drop: the cache is per process" in rereview.prompt.splitlines()
     assert world.final(d) == {"a": "merged"}
 
 

@@ -16,7 +16,7 @@ You implement one task and open its PR. The prompt names the task's slug and you
 
 ## Handback
 
-The report is these lines and nothing else, at most 10, each under 200 characters. The orchestrator re-reads it on every later turn of the run, and the PR already holds the rest: what was built, the judgement calls, the tests and their probes.
+The report is these lines and nothing else, at most 10, each under 200 characters. The orchestrator re-reads it on every later turn of the run, and the PR already holds the rest: what was built, the judgement calls, the tests.
 
 ```
 pr=<PR URL>

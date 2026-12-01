@@ -9,6 +9,7 @@ You review one PR in one round and post the review on it. The prompt names the s
 ## Rules
 
 - Read-only, as `reviewing.md` says, except for posting the review comment: no commit, approval or merge, and probes in a worktree only you use.
+- When the prompt has the line `probes=in-place`, that worktree is the one you start in: it holds exactly the PR's head, with its dependencies and build caches, and no other agent starts in it until you report. Probe there instead of creating one, restoring each mutant with `git checkout -- <file>` before the next. The driver restores the tracked files still changed when you end, so a review that is stopped leaves no mutant behind. Without the line, probe as `reviewing.md` says.
 - Stop and report after one review, or when stuck after a few attempts at the same step instead of retrying.
 
 ## Post

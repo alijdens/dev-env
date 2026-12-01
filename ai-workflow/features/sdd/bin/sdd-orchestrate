@@ -716,16 +716,45 @@ class Driver:
         key = f"{role}:{rnd}" if rnd is not None else role
         nth = t["attempts"].get(key, 0) + t["attempts"].get(f"unreachable:{key}", 0) + 1
         log = os.path.join(self.store.dir, "agents", f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")
-        pid = self.runner.start(prompt, cwd, log, model=model, session=None if resume else session, resume=resume)
+        # Decided at every start, a step run again included, so the line isn't part of the prompt a redo repeats.
+        probe_base = self.probe_base(slug, t) if role == "review" else None
+        pid = self.runner.start(prompt + ("\nprobes=in-place" if probe_base else ""), cwd, log, model=model,
+                                session=None if resume else session, resume=resume)
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
-                      "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log)}
+                      "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
+                      "probe_base": probe_base}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
 
-    def agent_ended(self, t):
+    def probe_base(self, slug, t):
+        """The commit a review may probe in place on: the task's worktree holds exactly the PR's head, so the probes
+        test what is under review, and whatever is changed in it once the review ends is the reviewer's to undo."""
+        wt = t["worktree"]
+        head = git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
+        status = git(wt, "status", "--porcelain", check=False)
+        clean = status.returncode == 0 and not status.stdout.strip()
+        return head if head and clean and head == git(wt, "rev-parse", f"{REMOTE}/{slug}", check=False).stdout.strip() else None
+
+    def agent_ended(self, slug, t):
         if t.get("agents") and t["agents"][-1]["ended"] is None:
             t["agents"][-1]["ended"] = self.clock()
+        if t["agent"] and t["agent"].get("probe_base") and os.path.isdir(t["worktree"]):
+            self.undo_probes(slug, t, t["agent"])
         t["agent"] = None
+
+    def undo_probes(self, slug, t, agent):
+        """A reviewer restores each mutant itself, but one stopped mid-probe can't, and a mutant left behind would go
+        into the next fix worker's commit: unnoticed where it survived, since the tests pass without that guard."""
+        wt = t["worktree"]
+        if git(wt, "rev-parse", "HEAD", check=False).stdout.strip() != agent["probe_base"]:
+            self.notice(f"{slug}: the round {agent['round']} review left {wt} on another commit than the one it reviewed "
+                        f"({agent['probe_base'][:12]}), which a review never does: nothing was restored there", slug=slug)
+            return
+        # Untracked files stay: a mutant is an edit to a tracked file, and what a test run leaves isn't the driver's to delete.
+        left = git(wt, "status", "--porcelain", "--untracked-files=no", check=False).stdout.splitlines()
+        if left:
+            git(wt, "reset", "-q", "--hard", "HEAD", check=False)
+            t["report"].append(f"note=the round {agent['round']} review left {len(left)} changed file(s) in the worktree: restored")
 
     def signature(self, t, log):
         parts = [str(os.path.getsize(log)) if os.path.exists(log) else "0"]
@@ -739,7 +768,7 @@ class Driver:
         if not agent:
             return
         if self.run.get("stopping_now"):
-            self.agent_ended(t)
+            self.agent_ended(slug, t)
             t["report"].append(f"stopped={agent['role']} stopped with the run")
             return
         if self.runner.alive(agent["pid"]):
@@ -748,10 +777,10 @@ class Driver:
                 agent["signature"], agent["last_change"] = sig, self.clock()
             elif self.clock() - agent["last_change"] > STALL_SECONDS:
                 self.runner.stop(agent["pid"])
-                self.agent_ended(t)
+                self.agent_ended(slug, t)
                 self.failed_attempt(slug, t, agent, "stalled: no change in its worktree or output for 30 minutes")
             return
-        self.agent_ended(t)
+        self.agent_ended(slug, t)
         report = parse_report(ClaudeRunner.result(agent["log"]))
         keys = {k for k, _ in report}
         if not keys & set(FIRST_KEY[agent["role"]]):
@@ -1124,7 +1153,7 @@ class Driver:
         t = self.run["tasks"][slug]
         if t["agent"]:
             self.runner.stop(t["agent"]["pid"])
-            self.agent_ended(t)
+            self.agent_ended(slug, t)
         t["final"] ={"state": state, "reason": reason, "at": self.clock()}
         t["queued"] = False
         self.release_owner(t)
