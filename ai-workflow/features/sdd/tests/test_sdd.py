@@ -109,8 +109,8 @@ class FakeGh:
         self.save(state)
         return cid
 
-    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review.", risk=None):
-        rated = f" risk={risk}" if risk else ""
+    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review.", risk=None, areas=None):
+        rated = (f" risk={risk}" if risk else "") + ("" if areas is None else f" areas={areas}")
         return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings} outside={outside}{rated} -->\n\n{text}")
 
     def decisions(self, number, rnd, review, commit, text="The decisions."):
@@ -2499,6 +2499,43 @@ def test_round_json_carries_the_last_reviews_risk_once_it_says_approve(repo, gh)
     gh.clear_comments()
     gh.review(number, 1, "c1", "0/0/0/0")  # a review posted before reviews rated risk in the marker
     assert "risk" not in json.loads(run("round", "a", "--json", cwd=repo).stdout)
+
+
+def test_round_json_unions_the_areas_of_all_the_reviews_once_it_says_approve(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    r1 = gh.review(number, 1, "c1", "0/0/1/0", areas="web/ui/forms,backend/api")
+    assert "areas" not in json.loads(run("round", "a", "--json", cwd=repo).stdout)  # next is fix
+    gh.decisions(number, 1, r1, "c2")
+    gh.review(number, 2, "c3", "0/0/0/0", areas="backend/api,backend")  # a re-review names the areas of its fix range only
+    assert json.loads(run("round", "a", "--json", cwd=repo).stdout)["areas"] == ["backend", "backend/api", "web/ui/forms"]
+    assert "areas: backend,backend/api,web/ui/forms\n" in run("round", "a", cwd=repo).stdout
+
+
+def test_round_has_no_areas_when_the_last_review_has_no_areas_field(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    r1 = gh.review(number, 1, "c1", "0/0/1/0", areas="web/ui")
+    gh.decisions(number, 1, r1, "c2")
+    gh.review(number, 2, "c3", "0/0/0/0")
+    assert "areas" not in json.loads(run("round", "a", "--json", cwd=repo).stdout)
+    assert "areas" not in run("round", "a", cwd=repo).stdout
+
+
+def test_round_gives_an_empty_list_when_the_reviews_diff_fits_no_area(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    gh.review(number, 1, "c1", "0/0/0/0", areas="")
+    assert json.loads(run("round", "a", "--json", cwd=repo).stdout)["areas"] == []
+    assert "areas:\n" in run("round", "a", cwd=repo).stdout
+
+
+@pytest.mark.parametrize("areas", ["web/ui, backend/api", " web/ui", "web/ui,,backend/api", "web/ui,"])
+def test_round_fails_on_areas_it_would_read_cut_short(repo, gh, areas):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    review = gh.review(number, 1, "c1", "0/0/0/0", areas=areas)
+    assert f"comment {review}: the sdd-review marker's areas={areas} must be <area>,<area>" in fails("round", "a", cwd=repo)
 
 
 def test_list_ready_and_questions_print_json_for_scripts(repo):
