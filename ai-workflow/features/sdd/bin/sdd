@@ -86,6 +86,7 @@ REMOTE = "origin"
 TASK_TEMPLATE = """\
 ---
 title: {title}
+areas: [{areas}]
 after: [{after}]
 arch: [{arch}]
 rules: [{rules}]
@@ -924,10 +925,21 @@ def stale_question(q, tasks):
 
 
 def check_areas(areas):
-    """Fails on an area that can't be written into a frontmatter list and read back as itself."""
+    """Fails on an area that can't be written into a frontmatter list or a review marker's `areas=` and read back as
+    itself: the list is split on commas, the marker's fields on whitespace."""
     for a in areas:
-        if not a.strip() or any(c in a for c in ",[]\n\r"):
-            raise Error(f"invalid area {a!r}: an area is a non-empty path without commas, brackets or newlines")
+        if not a or spaced(a) or any(c in a for c in ",[]"):
+            raise Error(f"invalid area {a!r}: an area is a non-empty path without whitespace, commas or brackets")
+
+
+def spaced(area):
+    return any(c.isspace() for c in area)
+
+
+def spaced_areas(path, name, meta):
+    """Warnings for the areas written before whitespace was refused."""
+    return [f"{path}: area {a!r} has whitespace, which a review marker's `areas=` can't carry; replace it with `sdd set {name} --areas <area>...`"
+            for a in meta.get("areas") or [] if spaced(a)]
 
 
 def retired_as(meta):
@@ -1627,6 +1639,7 @@ def cmd_changes(args):
 
 def cmd_new(args):
     check_slug(args.slug)
+    check_areas(args.areas)
     proj = find_project(args.dir)
     tasks = proj.tasks()
     if args.slug in tasks:
@@ -1643,7 +1656,7 @@ def cmd_new(args):
     proj.ensure_dirs()
     path = os.path.join(proj.tasks_dir, state, f"{args.slug}.md")
     with open(path, "w") as f:
-        f.write(TASK_TEMPLATE.format(title=args.title, after=", ".join(args.after), **link_fields(args)))
+        f.write(TASK_TEMPLATE.format(title=args.title, areas=", ".join(args.areas), after=", ".join(args.after), **link_fields(args)))
     if args.spec:
         set_meta(path, "spec", args.spec)
     if args.uses:
@@ -1804,7 +1817,7 @@ def cmd_records(args):
 def cmd_areas(args):
     proj = find_project(args.dir)
     counts = {}
-    for items in (*(proj.records(kind).values() for kind in KINDS), proj.specs().values()):
+    for items in (*(proj.records(kind).values() for kind in KINDS), proj.specs().values(), proj.tasks().values()):
         for item in items:
             for area in item.meta.get("areas") or []:
                 counts[area] = counts.get(area, 0) + 1
@@ -2012,6 +2025,7 @@ def cmd_link(args):
         if k not in allowed:
             article = "an" if kind[0] in "aeiou" else "a"
             raise Error(f"--{k} doesn't apply to {article} {kind}; {article} {kind} takes {', '.join('--' + x for x in allowed)}")
+    check_areas(args.areas)
     require_records(proj, args)
     for x in [*args.spec, *args.uses]:
         if x not in files["spec"]:
@@ -2064,8 +2078,12 @@ def cmd_unlink(args):
         print(f"{args.slug} no longer amends {old}")
 
 
+SET_KINDS = {"adr": "an architecture decision", "rule": "a business rule", "spec": "a spec", "task": "a task"}
+
+
 def cmd_set(args):
-    """Sets the title or areas of an ADR, business rule or spec: frontmatter nobody is meant to edit by hand."""
+    """Sets the title or areas of an ADR, business rule or spec, or the areas of a task: frontmatter nobody is meant
+    to edit by hand."""
     proj = find_project(args.dir)
     if args.title is None and args.areas is None:
         raise Error("nothing to set: give --title or --areas")
@@ -2075,14 +2093,19 @@ def cmd_set(args):
     if title and ("\n" in title or "\r" in title):
         raise Error("--title can't contain a newline")
     check_areas(args.areas or [])
-    records, specs = proj.all_records(), proj.specs()
-    found = [x for x in (records.get(args.name), specs.get(args.name)) if x]
+    record = proj.all_records().get(args.name)
+    found = {kind: x for kind, x in ((record and record.kind.name, record), ("spec", proj.specs().get(args.name)),
+                                     ("task", proj.tasks().get(args.name))) if x}
+    if args.as_ and args.as_ not in found:
+        raise Error(f"unknown {args.as_}: {args.name}")
     if not found:
-        raise Error(f"unknown architecture decision, business rule or spec: {args.name}")
-    if len(found) > 1:
-        label = found[0].kind.label
-        raise Error(f"{args.name} is both {'an' if label[0] in 'aeiou' else 'a'} {label} and a spec")
-    item = found[0]
+        raise Error(f"unknown architecture decision, business rule, spec or task: {args.name}")
+    if len(found) > 1 and not args.as_:
+        raise Error(f"{args.name} is both {' and '.join(SET_KINDS[k] for k in found)}; pass --as {'|'.join(found)}")
+    kind = args.as_ or next(iter(found))
+    item = found[kind]
+    if kind == "task" and title is not None:
+        raise Error("--title doesn't apply to a task; a task takes --areas")
     if getattr(item, "legacy", False):
         raise Error(f"{item.path} has no frontmatter to record it in")
     note = ""
@@ -2203,7 +2226,7 @@ def cmd_list(args):
             continue
         if args.json:
             rows.append({"slug": slug, "state": t.state, "date": t.date, "title": t.meta.get("title", ""), "claimed": t.meta.get("claimed", ""),
-                         **{k: t.meta.get(k) or [] for k in ("after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", "")})
+                         **{k: t.meta.get(k) or [] for k in ("areas", "after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", "")})
             continue
         print("\t".join([slug, t.state if not t.date else f"done/{t.date}", t.meta.get("title", ""), t.meta.get("claimed", "")]))
     if args.json:
@@ -2303,6 +2326,7 @@ def print_show(data, slug):
     tasks, questions, g = data.tasks, data.questions, data.graph
     t = data.proj.get(slug, tasks)
     print(f"slug: {slug}\nstate: {t.state}\ntitle: {t.meta.get('title', '')}\nfile: {t.path}")
+    print(f"areas: {', '.join(t.meta.get('areas') or [])}".rstrip())
     if t.meta.get("claimed"):
         print(f"claimed: {t.meta['claimed']}")
     if t.meta.get("needs"):
@@ -2660,6 +2684,7 @@ def idea_state(idea, tasks):
 
 def cmd_idea(args):
     check_slug(args.slug)
+    check_areas(args.areas)
     proj = find_project(args.dir)
     tasks = proj.tasks()
     if args.slug in proj.ideas():
@@ -2828,6 +2853,7 @@ def cmd_validate(args):
                 errors.append(f"{a.path}: status must be one of {', '.join(RECORD_STATUSES)}, got {status!r}")
             if not a.meta.get("areas"):
                 warnings.append(f"{a.path}: no areas, so `sdd context` can't find it by area")
+            warnings += spaced_areas(a.path, name, a.meta)
             for key in ("supersedes", "amends", "superseded-by", "amended-by"):
                 for ref in a.meta.get(key) or []:
                     if ref not in of_kind:
@@ -2877,6 +2903,7 @@ def cmd_validate(args):
             errors.append(f"{s.path}: missing title")
         if not s.meta.get("areas"):
             warnings.append(f"{s.path}: no areas, so `sdd context` can't find it by area")
+        warnings += spaced_areas(s.path, name, s.meta)
         check_records(s.path, s.meta)
         body = sections(s.path)
         linking = [t for t in tasks.values() if name in task_specs(t.meta)]
@@ -2893,6 +2920,7 @@ def cmd_validate(args):
                 warnings.append(f"{s.path}: empty `## {name}` section; a feature spec is what workers settle open details from")
         warnings += check_review_checks(s.path)
     for slug, t in sorted(tasks.items()):
+        warnings += spaced_areas(t.path, slug, t.meta)
         check_records(t.path, t.meta, t.state == "done")
         for s in task_specs(t.meta):
             # A feature spec is deleted once its last task is done: done tasks keep naming it as history.
@@ -3434,6 +3462,7 @@ def main():
     kind = s.add_mutually_exclusive_group()
     kind.add_argument("--tech-debt", action="store_true")
     kind.add_argument("--bug", action="store_true", help="something that works wrong today, as against planned work or a shortcut")
+    s.add_argument("--areas", nargs="+", action="extend", default=[], metavar="AREA", help="the narrowest areas its change falls in, as for ADRs (`sdd areas`)")
     s.add_argument("--after", nargs="+", action="extend", default=[], metavar="PREREQ", help="tasks that must be done first")
     s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="architecture decisions (file name without .md)")
     s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="business rules it must respect (file name without .md)")
@@ -3487,7 +3516,7 @@ def main():
     s.add_argument("--feature", action="store_true", help="a planned feature's description: Goal, How it works and Shape sections")
     s.set_defaults(fn=cmd_spec)
 
-    s = sub.add_parser("areas", help="list the areas in use by ADRs, business rules and specs, with counts")
+    s = sub.add_parser("areas", help="list the areas in use by ADRs, business rules, specs and tasks in any state, with counts")
     s.set_defaults(fn=cmd_areas)
 
     s = sub.add_parser("context", help="reading list for planning: foundation ADRs, ADRs, business rules and specs matching areas, keywords or cited in code, the other business rules, and the tasks, questions and ideas on them")
@@ -3521,9 +3550,10 @@ def main():
     s.add_argument("--amends", nargs="+", action="extend", required=True, metavar="OLD", help="the records it no longer amends")
     s.set_defaults(fn=cmd_unlink)
 
-    s = sub.add_parser("set", help="set the title (and the matching `# ` heading) or replace the areas of an ADR, business rule or spec")
-    s.add_argument("name", help="an architecture decision, business rule or spec")
-    s.add_argument("--title")
+    s = sub.add_parser("set", help="set the title (and the matching `# ` heading) or replace the areas of an ADR, business rule or spec, or replace the areas of a task in any state")
+    s.add_argument("name", help="an architecture decision, business rule, spec or task")
+    s.add_argument("--as", dest="as_", choices=list(SET_KINDS), help="what the name is, when several kinds share it")
+    s.add_argument("--title", help="not for a task")
     s.add_argument("--areas", nargs="*", action="extend", metavar="AREA", help="the new areas, replacing the current ones; none clears them")
     s.set_defaults(fn=cmd_set)
 
