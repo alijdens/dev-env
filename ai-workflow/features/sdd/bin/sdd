@@ -3331,17 +3331,21 @@ def cmd_round(args):
     reviews = [m for m in markers if m.kind == "sdd-review"]
     if step["next"] == "approve" and reviews[-1].fields.get("risk") in RISKS:
         step["risk"] = reviews[-1].fields["risk"]
-    here = os.path.dirname(os.path.realpath(__file__))
+    if step["next"] == "approve" and "areas" in reviews[-1].fields:
+        # A re-review reports the areas of its fix range only, so the PR's are those of all its reviews.
+        step["areas"] = sorted({a for m in reviews for a in m.fields.get("areas", "").split(",") if a})
+    here =os.path.dirname(os.path.realpath(__file__))
     installed = os.path.normpath(os.path.join(here, "..", "docs", "sdd", "dispatch.md"))
     step["rules"] = installed if os.path.isfile(installed) else "dispatch.md"
     if args.json:
         print(json.dumps({"pr": number, **{k: v for k, v in step.items() if v not in (None, "")}}))
         return
-    order = ("round", "next", "agent", "model", "escalate", "risk", "reviews", "decisions", "range", "rules")
+    order = ("round", "next", "agent", "model", "escalate", "risk", "areas", "reviews", "decisions", "range", "rules")
     print(f"pr: {number}")
     for key in order:
         if step.get(key) not in (None, ""):
-            print(f"{key}: {step[key]}")
+            value = ",".join(step[key]) if key == "areas" else step[key]
+            print(f"{key}: {value}".rstrip())
 
 
 def cmd_orchestrate(args):
@@ -3550,10 +3554,11 @@ def main():
     s.set_defaults(fn=cmd_brief)
 
     s = sub.add_parser("round", help="what to do next on a task's PR, from its sdd-review and sdd-decisions comments: pr, round, next (review, fix, final-fix, approve, stop), "
-                       "agent, model, escalate, reviews, decisions, range, rules (needs `gh`)")
+                       "agent, model, escalate, risk, areas, reviews, decisions, range, rules (needs `gh`)")
     s.add_argument("slug")
     s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")
-    s.add_argument("--json", action="store_true", help="print the same fields as one object; risk is the last review's, when it says approve")
+    s.add_argument("--json", action="store_true", help="print the same fields as one object; at approve, risk is the last review's and areas the ones all the PR's reviews named, "
+                   "left out when the last one has no areas=")
     s.set_defaults(fn=cmd_round)
 
     s = sub.add_parser("escalate", help="record that a light task's review found more than lows in a round, so its fix went to the default model: sets `escalated`, uncommitted")
