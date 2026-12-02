@@ -469,9 +469,21 @@ def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with
     assert run("a") == (["web/ui"], "user", "run a finished: done; merge=all, review=web/ui, concurrency 1")
     assert run("b", "--review-area", "backend", "ios") == (["backend", "ios"], "merged", "run b finished: done; merge=all, review=backend,ios, concurrency 1")
     assert run("c", "--review-area", "none") == ([], "merged", "run c finished: done; merge=all, review=none, concurrency 1")
-    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--review-area", "none", "ios"])
-    with pytest.raises(SystemExit, match="`none` alone"):
-        so.main()
+    for bad in (["none", "ios"], ["web/ui/"], ["/web"], ["web//ui"], ["[x]"]):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--review-area", *bad])
+        with pytest.raises(SystemExit, match="invalid review area"):
+            so.main()
+
+
+def test_a_run_started_before_runs_recorded_review_areas_resumes_with_none_and_merges_by_risk(world):
+    world.plan(("a", "--areas", "web/ui"))
+    d = world.driver()
+    del d.run["settings"]["review_areas"]
+    d.save()
+    again = world.make_driver()
+    again.resume()
+    world.drive(again)
+    assert world.final(again) == {"a": "merged"}
 
 
 def review_after_main_moved(world, path, text):

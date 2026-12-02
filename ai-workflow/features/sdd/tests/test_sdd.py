@@ -2126,6 +2126,9 @@ def test_init_records_the_areas_the_user_reviews_and_config_reads_them(repo, tmp
     assert json.loads(run("config", "--json", cwd=repo).stdout)["review_areas"] == ["backend"]
     assert "`none` alone" in fails("init", "--review-area", "none", "ios", cwd=repo)
     assert "invalid area 'web ui'" in fails("init", "--review-area", "web ui", cwd=repo)
+    for slashed in ("web/ui/", "/web", "web//ui"):
+        assert f"invalid review area '{slashed}'" in fails("init", "--review-area", slashed, cwd=repo)
+    assert json.loads(run("config", "--json", cwd=repo).stdout)["review_areas"] == ["backend"]
     run("init", "--review-area", "none", cwd=repo)
     assert "sdd-review-areas" not in (repo / "AGENTS.md").read_text()
     assert "review areas" not in run("config", cwd=repo).stdout

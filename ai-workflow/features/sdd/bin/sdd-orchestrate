@@ -1739,8 +1739,11 @@ def cmd_start(args):
         review_areas = config["review_areas"]
         if args.review_area:
             review_areas = [] if args.review_area == ["none"] else args.review_area
-            if any(a == "none" or a.split() != [a] or "," in a for a in review_areas):
-                raise Error("--review-area takes areas (paths without whitespace or commas), or `none` alone")
+        # An area with an empty segment (`web/ui/`) would cover nothing, and the run would merge what it reads as reviewed.
+        bad = [a for a in review_areas if a == "none" or a.split() != [a] or any(c in a for c in ",[]") or "" in a.split("/")]
+        if bad:
+            raise Error(f"invalid review area {bad[0]!r}: `--review-area` and the repo's `sdd-review-areas:` take paths like web/ui, without whitespace, "
+                        "commas, brackets or a leading, trailing or doubled `/`; the flag also takes `none` alone")
         driver.start({"targets": args.target, "slugs": args.slugs, "concurrency": args.concurrency, "merge": args.merge, "approve": args.approve == "yes",
                       "budget": parse_budget(args.budget), "replan_limit": args.replan_limit, "models": models, "review_areas": review_areas})
     port = free_port(args.ui_port) if args.ui_port else None

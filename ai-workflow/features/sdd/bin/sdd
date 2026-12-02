@@ -1555,6 +1555,9 @@ def cmd_init(args):
         if "none" in args.review_area:
             raise Error("--review-area takes areas, or `none` alone to drop the line")
         check_areas(args.review_area)
+        slashed = [a for a in args.review_area if "" in a.split("/")]
+        if slashed:
+            raise Error(f"invalid review area {slashed[0]!r}: with a leading, trailing or doubled `/` it would cover nothing")
     if args.dir:
         if args.path or args.local or args.agent_file or hosting:
             raise Error("--dir only creates the layout; to configure a repo use `sdd init [--local] <path>`")
