@@ -296,12 +296,14 @@ class World:
         head = git("rev-parse", "HEAD", cwd=wt)
         return f"pr=https://github.com/o/r/pull/{number}\nchecks={head}" + (f"\nheld={held}" if held else "")
 
-    def review(self, findings="0/0/0/0", outside=0, risk="low", extra=""):
+    def review(self, findings="0/0/0/0", outside=0, risk="low", extra="", areas=""):
+        """A reviewer; `areas=None` leaves the field out of its marker, as a review from before markers had it."""
         def reviewer(call):
             number = int(call.prompt.split("PR ", 1)[1].split(",", 1)[0])
             rnd = int(call.prompt.split("round: ", 1)[1].split(",", 1)[0].rstrip("."))
             head = git("rev-parse", "HEAD", cwd=call.cwd)
-            cid = self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={head} findings={findings} outside={outside} risk={risk} -->\n\nReview.")
+            named = "" if areas is None else f" areas={areas}"
+            cid = self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={head} findings={findings} outside={outside} risk={risk}{named} -->\n\nReview.")
             return f"review={cid}\nrisk={risk} floor=low residual={risk}\nfindings={findings} outside={outside}" + extra
         return reviewer
 
@@ -328,7 +330,7 @@ class World:
     def driver(self, run="state", **settings):
         d = self.make_driver(run)
         defaults = {"targets": [], "slugs": [], "concurrency": 1, "merge": "all", "approve": True, "budget": None, "replan_limit": 3,
-                    "models": dict(so.DEFAULT_MODELS)}
+                    "models": dict(so.DEFAULT_MODELS), "review_areas": []}
         d.start({**defaults, **settings})
         return d
 
@@ -427,6 +429,49 @@ def test_a_pr_rated_above_the_merge_policy_is_approved_and_left_to_the_user(worl
     assert world.host_calls("pr-merge") == []
     assert world.host_calls("pr-approve") == [["pr-approve", "1"]]
     assert d.run["tasks"]["a"]["final"]["reason"] == "approved; risk high is above merge=medium"
+
+
+@pytest.mark.parametrize("task_areas, review_names, reason", [
+    (["web/ui/forms"], "backend", "approved; touches web/ui/forms, which you review (web/ui)"),
+    ([], "backend/api,ios", "approved; touches ios, which you review (ios)"),
+    ([], None, "approved; the review named no areas, and you review web/ui ios"),
+    (["web/uikit"], "web", None),  # a sibling sharing the prefix, and the parent
+    ([], "", None),
+])
+def test_a_pr_in_an_area_the_user_reviews_or_whose_review_names_none_is_approved_and_left_to_them(world, task_areas, review_names, reason):
+    world.plan(("a", *(["--areas", *task_areas] if task_areas else [])))
+    world.runner.behaviours["review"] = world.review(areas=review_names)
+    d = world.driver(review_areas=["web/ui", "ios"])
+    world.drive(d)
+    assert world.host_calls("pr-approve") == [["pr-approve", "1"]]
+    assert world.host_state()["merged"] == ([] if reason else [1])
+    assert d.run["tasks"]["a"]["final"]["reason"] == (reason or "PR #1 merged at risk low")
+
+
+def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with_none(world, monkeypatch, capsys):
+    world.plan(("a", "--areas", "web/ui"), ("b", "--areas", "web/ui"), ("c", "--areas", "web/ui"))
+    sdd("init", "--review-area", "web/ui", cwd=world.repo)
+    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.chdir(world.repo)
+    world.runner.behaviours["review"] = world.review(areas="web/ui")
+
+    def run(slug, *flags):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", slug, "--detach", "--run", slug, "--merge", "all", "--ui-port", "0", *flags])
+        so.main()
+        d = so.Driver(str(world.repo), so.Store(str(world.repo / ".git/sdd-orchestrate" / slug)), runner=world.runner, notifier=world.pings,
+                      clock=world.clock, sleep=world.sleep)
+        d.resume()
+        world.drive(d)
+        capsys.readouterr()
+        so.print_status(d.store, False)
+        return d.settings["review_areas"], d.run["tasks"][slug]["final"]["state"], capsys.readouterr().out.splitlines()[0]
+
+    assert run("a") == (["web/ui"], "user", "run a finished: done; merge=all, review=web/ui, concurrency 1")
+    assert run("b", "--review-area", "backend", "ios") == (["backend", "ios"], "merged", "run b finished: done; merge=all, review=backend,ios, concurrency 1")
+    assert run("c", "--review-area", "none") == ([], "merged", "run c finished: done; merge=all, review=none, concurrency 1")
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--review-area", "none", "ios"])
+    with pytest.raises(SystemExit, match="`none` alone"):
+        so.main()
 
 
 def review_after_main_moved(world, path, text):

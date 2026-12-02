@@ -145,6 +145,16 @@ def risk_allowed(policy, risk):
     return RISKS.index(risk) <= RISKS.index(policy)
 
 
+def user_reviews(areas, review_areas):
+    """The first (area, review area) where the area is the review area or under it: `web/ui` covers `web/ui/forms`,
+    not `web` or `web/uikit`."""
+    for area in areas:
+        for wanted in review_areas:
+            if area == wanted or area.startswith(wanted + "/"):
+                return area, wanted
+    return None
+
+
 class Store:
     """`run.json` (the driver's, written only by it) and `control.json` (what the commands ask of it)."""
 
@@ -993,13 +1003,19 @@ class Driver:
                 if a.returncode != 0:
                     t["report"].append(f"failed=approve: {last_line(a)}")
             t["approved"] = True
-        risk = r.get("risk")
-        if risk_allowed(self.settings["merge"], risk):
-            t["queued"] = True
-            t["risk"] = risk
-        else:
-            t["risk"] = risk
+        risk = t["risk"] = r.get("risk")
+        review_areas = self.settings.get("review_areas") or []
+        if not risk_allowed(self.settings["merge"], risk):
             self.hand_to_user(slug, f"approved; risk {risk or 'unrated'} is above merge={self.settings['merge']}")
+            return
+        # A PR's areas are its task's and the ones its reviews say the diff touches; a review that names none leaves it unknown.
+        mine = user_reviews(self.list.get(slug, {}).get("areas", []) + r.get("areas", []), review_areas)
+        if mine:
+            self.hand_to_user(slug, f"approved; touches {mine[0]}, which you review ({mine[1]})")
+        elif review_areas and "areas" not in r:
+            self.hand_to_user(slug, f"approved; the review named no areas, and you review {' '.join(review_areas)}")
+        else:
+            t["queued"] = True
 
     # --- merging -----------------------------------------------------------------------------
 
@@ -1540,7 +1556,7 @@ async function load() {
   const cmd = text => esc(text).replace(/`([^`]*)`/g, "<code>$1</code>");
   // A target paused before pauses carried their reason has `paused: true`.
   const why = (t, i) => typeof i.paused === "string" ? i.paused : "is paused: `sdd orchestrate continue --run " + s.run + " " + t + "` takes it on";
-  document.getElementById("head").textContent = "run " + s.run + " · " + st + " · merge=" + s.settings.merge + " · concurrency " + s.settings.concurrency + (targets ? " · targets: " + targets : "");
+  document.getElementById("head").textContent = "run " + s.run + " · " + st + " · merge=" + s.settings.merge + " · review=" + ((s.settings.review_areas || []).join(",") || "none") + " · concurrency " + s.settings.concurrency + (targets ? " · targets: " + targets : "");
   const alerts = [...s.held.map(h => "<b>" + esc(h.slug) + "</b> (#" + h.pr + ") is held on question <b>" + esc(h.question) + "</b>"),
     ...s.blocking_questions.filter(b => !s.held.some(h => h.question === b.slug)).map(b => "question <b>" + esc(b.slug) + "</b> blocks " + esc(b.blocks.join(", ")) + ": " + esc(b.title)),
     ...Object.entries(s.targets || {}).filter(([, i]) => i.paused && !i.reached).map(([t, i]) => "target <b>" + esc(t) + "</b> " + cmd(why(t, i))),
@@ -1715,11 +1731,18 @@ def cmd_start(args):
         for stale in ("status.json", "report.md"):
             with contextlib.suppress(FileNotFoundError):
                 os.remove(store.file(stale))
-        # The flags, else the repo's `sdd-models:` line as the checkout the run starts from has it, else the built-in defaults.
-        models = {**DEFAULT_MODELS, **sdd_json(repo, "config")["models"],
+        # The flags, else the repo's lines as the checkout the run starts from has them, else the built-in defaults
+        # (adr: 2026-12-01-run-settings-default-per-repo-chosen-per-run).
+        config = sdd_json(repo, "config")
+        models = {**DEFAULT_MODELS, **config["models"],
                   **{k: v for k, v in (("light", args.model_light), ("default", args.model_default), ("stronger", args.model_stronger)) if v}}
+        review_areas = config["review_areas"]
+        if args.review_area:
+            review_areas = [] if args.review_area == ["none"] else args.review_area
+            if any(a == "none" or a.split() != [a] or "," in a for a in review_areas):
+                raise Error("--review-area takes areas (paths without whitespace or commas), or `none` alone")
         driver.start({"targets": args.target, "slugs": args.slugs, "concurrency": args.concurrency, "merge": args.merge, "approve": args.approve == "yes",
-                      "budget": parse_budget(args.budget), "replan_limit": args.replan_limit, "models": models})
+                      "budget": parse_budget(args.budget), "replan_limit": args.replan_limit, "models": models, "review_areas": review_areas})
     port = free_port(args.ui_port) if args.ui_port else None
     if args.ui_port and not port:
         print(f"progress page not served (ports {args.ui_port} to {args.ui_port + 19} are taken); `sdd orchestrate ui --run {name} --port N` serves it", file=sys.stderr)
@@ -1764,7 +1787,8 @@ def print_status(store, as_json):
         return
     state = ("finished: " + status["finished"]["how"] if status["finished"] else "stopping" if status["stopping"] else
              "running" if alive(status["pid"]) else f"not running (`start --run {name}` resumes it)")
-    print(f"run {name} {state}; merge={status['settings']['merge']}, concurrency {status['settings']['concurrency']}"
+    print(f"run {name} {state}; merge={status['settings']['merge']}, review={','.join(status['settings'].get('review_areas') or []) or 'none'}, "
+          f"concurrency {status['settings']['concurrency']}"
           + (f"; progress page {status['ui']}" if status.get("ui") and not status["finished"] else ""))
     for f in status["in_flight"]:
         print(f"  {f['slug']}\t{f['step']}{' r' + str(f['round']) if f['round'] else ''}\t{'#' + str(f['pr']) if f['pr'] else ''}{'  (paused)' if f['paused'] else ''}")
@@ -1994,6 +2018,8 @@ def main():
     s.add_argument("--concurrency", type=int, default=1, help="tasks in flight at once (default 1)")
     s.add_argument("--merge", default="none", help=f"merge PRs rated up to this risk: {', '.join(MERGE_POLICIES)} (default none)")
     s.add_argument("--approve", choices=["yes", "no"], default="yes", help="approve PRs once their reviews pass (default yes)")
+    s.add_argument("--review-area", nargs="+", action="extend", metavar="AREA", help="approve but never merge a PR in these areas or under them, in place of the "
+                   "repo's `sdd-review-areas:` (default: that line, else none); `none`: no area waits for the user")
     s.add_argument("--budget", help="stop picking after this many tasks, or after a duration (90m, 3h)")
     s.add_argument("--replan-limit", type=int, default=REPLAN_LIMIT, help=f"tasks a target may gain during the run before it pauses (default {REPLAN_LIMIT})")
     s.add_argument("--model-light", help=f"model for workers of tasks marked light (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['light']})")

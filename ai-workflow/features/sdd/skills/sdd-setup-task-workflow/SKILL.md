@@ -40,6 +40,10 @@ Re-running `sdd init` keeps what was recorded unless a flag changes it.
 
 Orchestrated runs use a model per slot ([orchestrating.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/orchestrating.md), "Models"). Ask whether the repo should use others than the built-in defaults, and record them with `sdd init --model-default|--model-light|--model-stronger <model>` (`none` drops one); `sdd config` shows what is recorded.
 
+## Review areas
+
+In shared mode, ask whether there are areas whose PRs the user reviews themselves ("UI changes need my review"): orchestrated runs approve those PRs and never merge one, whatever the run's merge policy ([orchestrating.md]({{AI_WORKFLOW_DOCS_DIR}}/sdd/orchestrating.md), "Merge"). Record the ones they name with `sdd init --review-area <area>...`, each covering what's under it, using the areas the project already has (`sdd areas`) where they fit; it replaces the ones recorded, and `none` drops them. No answer, or none, leaves the line out: merges then go by risk only, and a run can still name its own.
+
 ## CI
 
 In shared mode, once the layout is in place, suggest a CI step running `sdd validate` on pull requests and on pushes to main. Each branch's own checks can't catch everything: two branches can each add a valid dependency that only forms a cycle once both are merged, and a cycle means the tasks in it can never start. It also catches hand edits and broken links between tasks, ADRs, rules and specs. The job needs Python 3, git, and the `sdd` script (a single file); ask the user how CI should get it. Have it fetch the main branch too (e.g. `fetch-depth: 0`): without `origin/main`, the check that accepted ADRs and rules weren't rewritten is skipped. Add the step only if the user agrees.

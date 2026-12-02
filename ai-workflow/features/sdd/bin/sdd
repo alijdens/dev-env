@@ -1137,6 +1137,7 @@ MERGE_RE = re.compile(r"^sdd-merge:\s*(\S+)((?:[ \t]+\S+)*)[ \t]*$", re.M)
 MERGE_METHODS = ("squash", "merge", "rebase")
 MODELS_RE = re.compile(r"^sdd-models:[ \t]*(.*?)[ \t]*$", re.M)
 MODEL_SLOTS = ("default", "light", "stronger")
+REVIEW_AREAS_RE = re.compile(r"^sdd-review-areas:[ \t]*(.*?)[ \t]*$", re.M)
 # The first word `pr-state` prints (hosting.md).
 PR_STATES = ("open", "waiting", "merged", "closed", "conflict", "behind", "failed")
 MERGE_WAIT_SECONDS = 30 * 60
@@ -1191,6 +1192,18 @@ def models_config(repo=None):
     """The models the repo's orchestrated runs use per slot (orchestrating.md, "Models"), from its `sdd-models:` line."""
     m = MODELS_RE.search(agent_files_text(repo))
     return parse_models(m.group(1)) if m else {}
+
+
+def parse_review_areas(value):
+    areas = value.split()
+    check_areas(areas)
+    return areas
+
+
+def review_areas_config(repo=None):
+    """The areas whose PRs the repo's orchestrated runs leave to the user (orchestrating.md, "Merge"), from its `sdd-review-areas:` line."""
+    m = REVIEW_AREAS_RE.search(agent_files_text(repo))
+    return parse_review_areas(m.group(1)) if m else []
 
 
 def host_config(repo=None):
@@ -1293,13 +1306,15 @@ HOSTS = {"github": GITHUB}
 
 def cmd_config(args):
     host_name, method, auto = host_config()
-    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config()}
+    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config(), "review_areas": review_areas_config()}
     if args.json:
         print(json.dumps(data))
         return
     print(f"host: {host_name}\nmerge: {method}{' auto' if auto else ''}")
     for slot, model in data["models"].items():
         print(f"model {slot}: {model}")
+    if data["review_areas"]:
+        print(f"review areas: {' '.join(data['review_areas'])}")
 
 
 def cmd_host(args):
@@ -1487,8 +1502,12 @@ def format_section(path, host_lines=()):
 
 
 def hosting_lines(content, args=None):
-    """The `sdd-host:`, `sdd-merge:` and `sdd-models:` lines of the section: what `sdd init`'s flags say, else what it has now."""
-    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge")}
+    """The `sdd-host:`, `sdd-merge:`, `sdd-models:` and `sdd-review-areas:` lines of the section: what `sdd init`'s flags say, else what it has now."""
+    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge", "review_area")}
+    current = REVIEW_AREAS_RE.search(content)
+    review_areas = parse_review_areas(current.group(1)) if current else []
+    if given["review_area"]:
+        review_areas = [] if given["review_area"] == ["none"] else given["review_area"]
     current = MODELS_RE.search(content)
     models = parse_models(current.group(1)) if current else {}
     for slot in MODEL_SLOTS:
@@ -1507,6 +1526,8 @@ def hosting_lines(content, args=None):
         lines.append(f"sdd-merge: {method or 'squash'}{' auto' if auto else ''}")
     if models:
         lines.append("sdd-models: " + " ".join(f"{s}={models[s]}" for s in MODEL_SLOTS if s in models))
+    if review_areas:
+        lines.append("sdd-review-areas: " + " ".join(review_areas))
     return lines
 
 
@@ -1529,14 +1550,18 @@ def update_agent_file(path, data_path, args):
 
 
 def cmd_init(args):
-    hosting = args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS)
+    hosting = args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS) or args.review_area
+    if args.review_area and args.review_area != ["none"]:
+        if "none" in args.review_area:
+            raise Error("--review-area takes areas, or `none` alone to drop the line")
+        check_areas(args.review_area)
     if args.dir:
         if args.path or args.local or args.agent_file or hosting:
             raise Error("--dir only creates the layout; to configure a repo use `sdd init [--local] <path>`")
         root = os.path.abspath(os.path.expanduser(args.dir))
     elif args.local:
         if args.agent_file or hosting:
-            raise Error("--agent-file, --host, --merge-method, --auto-merge and --model-* only apply to shared mode")
+            raise Error("--agent-file, --host, --merge-method, --auto-merge, --model-* and --review-area only apply to shared mode")
         repo = toplevel()
         current = local_root(repo)
         args.path = args.path or current
@@ -3438,10 +3463,12 @@ def main():
                    "if the branch has one; kept when not given")
     for slot, what in (("default", "workers, reviewers and the rest"), ("light", "workers of tasks marked light"), ("stronger", "workers and reviewers from round 4 on")):
         s.add_argument(f"--model-{slot}", metavar="MODEL", help=f"the model orchestrated runs use for {what} (orchestrating.md, \"Models\"); `none` drops it; kept when not given")
+    s.add_argument("--review-area", nargs="+", action="extend", metavar="AREA", help="the areas whose PRs orchestrated runs approve and leave to the user, each with what's under it "
+                   "(orchestrating.md, \"Merge\"); replaces the ones set; `none` drops them; kept when not given")
     s.set_defaults(fn=cmd_init)
 
-    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge and models")
-    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models}")
+    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge, models and review areas")
+    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models, review_areas}")
     s.set_defaults(fn=cmd_config)
 
     s = sub.add_parser("root", help="print the data root and mode; fails if the project isn't initialized")
