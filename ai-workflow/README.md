@@ -1,12 +1,13 @@
 # ai-workflow
 
-Centralized, tool-agnostic instructions for AI coding assistants (Claude Code, Codex, ...). Edit once here, `git pull` on any machine, and every configured tool picks up the change.
+Centralized, tool-agnostic instructions for AI coding assistants (Claude Code, Codex, Antigravity, ...). Edit once here, `git pull` on any machine, and every configured tool picks up the change.
 
 ## Layout
 
 Everything installable lives in a feature under `features/`, one directory holding all its parts, so it's clear what belongs together and a feature is installed or removed as a whole:
 
 - [`features/core/`](features/core) — always installed. `AGENTS.md`, the general instructions installed as each tool's global config file; `docs/`, the docs it loads conditionally (`pull-requests.md`, `planning.md`, ...); `bin/pull-pr-description` and `bin/secrets`; `shell/git-push-reminder.sh`, which reminds to update the PR description after a `git push`; and the [`pending-items`](features/core/plugins/claude-code/pending-items/README.md) and [`redact-secrets`](features/core/plugins/claude-code/redact-secrets/README.md) Claude Code plugins.
+- [`features/sdd/`](features/sdd/README.md) — the spec-driven development task workflow: its skills, docs, `sdd` CLI, `sdd-decisions` plugin and tests.
 
 A feature's parts are found by name, and all are optional:
 
@@ -32,7 +33,7 @@ The rest:
 
 ```sh
 ./install.sh                     # all tools; the features installed last time, or all on a first install
-./install.sh claude              # only for Claude Code (also codex, agents)
+./install.sh claude              # only for Claude Code (also codex, agents, agy)
 ./install.sh --features a,b      # core + features a and b; replaces the installed selection
 ./install.sh --features none     # core only: unlinks everything the other features installed
 ./install.sh --list              # features, and which ones are installed
@@ -45,6 +46,7 @@ This creates:
 | Claude Code      | `~/.claude/CLAUDE.md`, `~/.claude/docs`, `~/.claude/skills/<skill>`, `~/.claude/skills/<plugin>` |
 | Codex            | `~/.codex/AGENTS.md`, `~/.codex/docs`, `~/.codex/skills/<skill>`    |
 | Agents (generic) | `~/.agents/AGENTS.md`, `~/.agents/docs`, `~/.agents/skills/<skill>` |
+| Antigravity CLI (`agy`) | `~/.gemini/AGENTS.md`, `~/.gemini/docs`, `~/.gemini/skills/<skill>` |
 
 Re-running is safe: existing correct symlinks are left alone, and any pre-existing real file/dir is backed up (`*.bak.<timestamp>`) before being replaced. Skills and plugins are linked one by one, so ones installed from elsewhere stay in the same `skills/` dir; links to ones removed from this repo or from the selection are cleaned up, for every tool.
 

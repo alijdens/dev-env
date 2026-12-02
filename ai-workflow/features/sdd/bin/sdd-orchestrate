@@ -1,0 +1,2071 @@
+#!/usr/bin/env python3
+"""Runs ready tasks of the task workflow end to end with headless agents, without a model in the loop.
+
+The loop of `orchestrating.md` is rules over state that git and the hosting service already hold
+(task files, PR comment markers, `sdd round`), so a script runs it, and models run only for the
+work (worker, reviewer, fix worker) and for the steps that need judgement (a disputed finding, a
+failure the script can't classify). Each agent is a fresh headless session that reads its role
+file, so no context grows across the run.
+
+State: whatever git and the host hold is derived again on every refresh; `run.json`, in the run's
+directory under the git common dir, keeps only what nothing else does (the settings, the agents
+running, what a handback said that the next dispatch or the report needs). Killing the driver and
+starting it again loses nothing: agents whose process is gone are read from their logs, or count
+as a failed attempt. Several runs can share a repo: they coordinate only through what is pushed.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import http.server
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SDD = os.path.join(HERE, "sdd")
+REMOTE = "origin"
+REWORK_REFS = "refs/sdd/rework/"
+# Not under refs/sdd/resume/: a ref there per task can't be pushed while an older driver's refs/sdd/resume/<slug>/<question> exists.
+OWNER_REFS = "refs/sdd/owner/"
+REFRESH_SECONDS = 120
+POLL_SECONDS = 5
+STALL_SECONDS = 30 * 60
+ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
+MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
+REPLAN_LIMIT = 3
+FETCH_RETRY_SECONDS = (10, 30, 90)  # a network or GitHub blip passes within these; past them it's an outage
+UNREACHABLE_REDOS = 5  # an agent's step that stopped on the network runs again this often, after a fetch gets through, before it counts as failed
+RISKS = ("low", "medium", "high", "critical")
+MERGE_POLICIES = ("none", "low", "medium", "high", "all")
+# The key a role's report must start with to be usable (role files, "Handback").
+FIRST_KEY = {"worker": ("pr", "stopped", "taken", "unreachable"), "review": ("review", "stopped", "unreachable"),
+             "fix": ("checks", "stopped", "unreachable"), "final-fix": ("checks", "stopped", "unreachable"),
+             "judge": ("decision",), "triage": ("retry", "drop", "user")}
+# What git and gh print when the network failed, not the request. Same as bin/sdd's.
+NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error connecting to|connection (refused|reset|timed out|closed)|"
+                        r"network is unreachable|no route to host|temporary failure in name resolution|operation timed out|i/o timeout|"
+                        r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")
+EXIT_UNREACHABLE = 75  # what `sdd` exits with once the remote or the host stayed out of reach through its retries
+UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
+ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
+DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
+UI_PORT = 8765
+
+
+class Error(Exception):
+    pass
+
+
+class Failure(Error):
+    """A command the run depends on failed: what triage gets."""
+
+    def __init__(self, cmd, output):
+        super().__init__(f"`{' '.join(cmd)}` failed:\n{output.strip()}")
+        self.cmd, self.output = cmd, output
+
+
+class Unreachable(Failure):
+    """The remote or the host is out of reach (a fetch failed through every retry, a command failed on the network):
+    no task's step is to blame, and the step runs again once a fetch gets through."""
+
+
+def run(cmd, cwd, check=True, env=None):
+    r = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0:
+        offline(r)
+        raise Failure(cmd, r.stdout + r.stderr)
+    return r
+
+
+def offline(r):
+    """`r` as it is, unless the command failed on the network: then the step waits for the remote, as for a failed fetch."""
+    output = r.stdout + r.stderr
+    if r.returncode != 0 and (r.returncode == EXIT_UNREACHABLE or NETWORK_RE.search(output)):
+        raise Unreachable(r.args, output)
+    return r
+
+
+def git(cwd, *args, check=True):
+    return run(["git", *args], cwd, check=check)
+
+
+def sdd(cwd, *args, check=True):
+    return run([sys.executable, SDD, *args], cwd, check=check)
+
+
+def sdd_json(cwd, *args):
+    return json.loads(sdd(cwd, *args, "--json").stdout)
+
+
+def host(cwd, verb, *args, check=True):
+    """The hosting service, through `sdd host` (hosting.md)."""
+    return sdd(cwd, "host", verb, *map(str, args), check=check)
+
+
+def last_line(r):
+    return ((r.stderr or r.stdout).strip().splitlines() or ["no output"])[-1]
+
+
+def docs_dir():
+    installed = os.path.normpath(os.path.join(HERE, "..", "docs", "sdd"))
+    return installed if os.path.isdir(installed) else os.path.normpath(os.path.join(HERE, "..", "docs"))
+
+
+def parse_report(text):
+    """The `key=value` lines of a handback, in order; anything else in the message is ignored."""
+    return [(m.group(1), m.group(2).strip()) for m in re.finditer(r"^([a-z_]+)=(.*)$", text or "", re.M)]
+
+
+def values(report, key):
+    return [v for k, v in report if k == key]
+
+
+def first(report, key):
+    found = values(report, key)
+    return found[0] if found else None
+
+
+def risk_allowed(policy, risk):
+    if policy == "all":
+        return True
+    if policy == "none" or risk not in RISKS:
+        return False
+    return RISKS.index(risk) <= RISKS.index(policy)
+
+
+class Store:
+    """`run.json` (the driver's, written only by it) and `control.json` (what the commands ask of it)."""
+
+    def __init__(self, path):
+        self.dir = path
+        os.makedirs(os.path.join(path, "agents"), exist_ok=True)
+
+    def file(self, name):
+        return os.path.join(self.dir, name)
+
+    @contextlib.contextmanager
+    def locked(self):
+        with open(self.file("lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def read(self, name, default=None):
+        try:
+            with open(self.file(name)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+
+    def write(self, name, data):
+        tmp = self.file(name + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, self.file(name))
+
+    def control(self):
+        with self.locked():
+            return self.read("control.json", {}) or {}
+
+    def update_control(self, fn):
+        with self.locked():
+            data = self.read("control.json", {}) or {}
+            fn(data)
+            self.write("control.json", data)
+
+
+class ClaudeRunner:
+    """Starts each agent as a headless `claude -p` with a session ID chosen up front, so a later
+    message can resume it and a restarted driver can find its log."""
+
+    def __init__(self, command="claude"):
+        self.command = shlex.split(command)
+        self.procs = {}
+
+    def start(self, prompt, cwd, log, model=None, session=None, resume=None):
+        cmd = [*self.command, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+        cmd += ["--resume", resume] if resume else ["--session-id", session]
+        if model:
+            cmd += ["--model", model]
+        out = open(log, "a")
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        out.close()
+        self.procs[p.pid] = p
+        return p.pid
+
+    def alive(self, pid):
+        if pid in self.procs:
+            return self.procs[pid].poll() is None
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def stop(self, pid):
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGTERM)
+
+    @staticmethod
+    def result(log):
+        """The final message of a stream-json log, or None when the session ended without one."""
+        text = None
+        with contextlib.suppress(FileNotFoundError), open(log) as f:
+            for line in f:
+                with contextlib.suppress(ValueError):
+                    event = json.loads(line)
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        text = event.get("result")
+        return text
+
+
+class Notifier:
+    """Desktop notifications and, with `SDD_NOTIFY_URL` set (an ntfy topic, say), a POST to it."""
+
+    def __init__(self, run_name=None):
+        self.title = f"sdd orchestrate {run_name}" if run_name else "sdd orchestrate"
+
+    def ping(self, text):
+        if shutil.which("notify-send"):
+            subprocess.run(["notify-send", self.title, text], stdin=subprocess.DEVNULL, capture_output=True)
+        url = os.environ.get("SDD_NOTIFY_URL")
+        if url:
+            with contextlib.suppress(OSError):
+                urllib.request.urlopen(urllib.request.Request(url, data=text.encode(), method="POST"), timeout=10)
+
+
+class Driver:
+    def __init__(self, repo, store, runner=None, notifier=None, clock=time.time, sleep=time.sleep):
+        self.repo = repo
+        self.store = store
+        self.runner = runner or ClaudeRunner()
+        self.notifier = notifier or Notifier()
+        self.clock = clock
+        self.sleep = sleep
+        self.run = store.read("run.json")
+        self.docs = docs_dir()
+        self.name = os.path.basename(store.dir.rstrip(os.sep))
+        parent, name = os.path.split(repo.rstrip(os.sep))
+        self.wt_root = os.path.join(parent, f"{name}-worktrees")
+        # Task worktrees are per task, which is in one run only; the orchestrator's is per run.
+        self.orch = os.path.join(self.wt_root, f"orchestrator-{self.name}")
+        self.last_refresh = None
+        self.list = {}
+        self.questions = {}
+        self.closures = {}
+
+    # --- setup -------------------------------------------------------------------------------
+
+    def start(self, settings):
+        """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set."""
+        self.ensure_orchestrator_worktree()
+        main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
+        self.run = {"started": {"at": self.clock(), "main": main}, "settings": settings, "main_seen": main, "pid": os.getpid(),
+                    "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0}
+        self.load_data()
+        unknown = [s for s in settings["targets"] + settings["slugs"] if s not in self.list]
+        if unknown:
+            raise Error(f"not tasks on main: {', '.join(unknown)}")
+        if settings["targets"]:
+            for target in settings["targets"]:
+                self.run["targets"][target] = {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
+        elif settings["slugs"]:
+            self.run["allowed"] = list(settings["slugs"])
+        else:
+            self.run["allowed"] = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
+        self.adopt_answered_holds()
+        self.save()
+
+    def resume(self):
+        self.run["pid"] = os.getpid()
+        try:
+            self.ensure_orchestrator_worktree()
+        except Unreachable as e:
+            if not os.path.isdir(self.orch):
+                raise
+            self.unreachable(e)
+        self.save()
+
+    def ensure_orchestrator_worktree(self):
+        self.fetch(self.repo)
+        if not os.path.isdir(self.orch):
+            os.makedirs(self.wt_root, exist_ok=True)
+            git(self.repo, "worktree", "add", "--detach", "-q", self.orch, f"{REMOTE}/{self.default_branch()}")
+        git(self.orch, "reset", "-q", "--hard", f"{REMOTE}/{self.default_branch()}")
+
+    def fetch(self, cwd):
+        for delay in (*FETCH_RETRY_SECONDS, None):
+            r = git(cwd, "fetch", "-q", REMOTE, check=False)
+            if r.returncode == 0:
+                self.reachable()
+                return
+            if delay is None:
+                raise Unreachable(r.args, r.stdout + r.stderr)
+            self.sleep(delay)
+
+    def unreachable(self, e):
+        """While the remote is out of reach the run starts nothing, since every agent needs it; the
+        next refresh tries again. Only the first failure pings."""
+        if self.run.get("unreachable"):
+            return
+        self.run["unreachable"] = self.clock()
+        text = (f"{REMOTE} is out of reach ({(e.output.strip().splitlines() or ['no output'])[0]}): the run starts nothing "
+                f"until a refresh can fetch again")
+        print(f"sdd orchestrate: {text}", file=sys.stderr)
+        pinged = self.run.get("unreachable_pinged")
+        ping = pinged is None or self.clock() - pinged >= UNREACHABLE_PING_SECONDS
+        if ping:
+            self.run["unreachable_pinged"] = self.clock()
+        self.notice(text, blocking=ping)
+
+    def reachable(self):
+        since = (self.run or {}).get("unreachable")
+        if since:
+            self.run["unreachable"] = None
+            self.notice(f"{REMOTE} is reachable again after {round((self.clock() - since) / 60)} min: the run goes on")
+
+    def default_branch(self):
+        r = git(self.repo, "symbolic-ref", "-q", "--short", f"refs/remotes/{REMOTE}/HEAD", check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().split("/", 1)[1]
+        for name in ("main", "master"):
+            if git(self.repo, "rev-parse", "-q", "--verify", f"refs/remotes/{REMOTE}/{name}", check=False).returncode == 0:
+                return name
+        raise Error(f"can't tell {REMOTE}'s default branch")
+
+    def data_rel(self):
+        """The data root relative to the repo, or None when it lives elsewhere (a separate data repo, local mode)."""
+        root = os.path.realpath(sdd(self.orch, "root").stdout.splitlines()[0])
+        top = os.path.realpath(self.orch)
+        return os.path.relpath(root, top) if root.startswith(top + os.sep) else None
+
+    def covers(self, slug):
+        """Whether this run may take on a PR of the task that it didn't pick: the user set the run's merge
+        policy for its own tasks, not for those another run left."""
+        if self.run["targets"]:
+            for target in self.run["targets"]:
+                if target not in self.list:
+                    continue  # removed on main: `check_targets` pauses it, and `sdd ready --for` would fail
+                if target not in self.closures:
+                    self.closures[target] = set(self.closure(target))  # a reached target's is empty
+                if slug in self.closures[target]:
+                    return True
+            return False
+        return slug in (self.run["allowed"] or [])
+
+    def adopt_answered_holds(self):
+        """PRs a run held whose question is now answered: the task is in progress, an answered
+        question blocks it and its branch has an open PR. The run that held it may still be going,
+        so the PR is taken on only through the task's lock."""
+        for q in self.questions.values():
+            if q["state"] != "answered":
+                continue
+            for slug in q["blocks"]:
+                t = self.list.get(slug)
+                if not t or t["state"] != "in-progress" or slug in self.run["tasks"] or not self.covers(slug):
+                    continue
+                r = host(self.orch, "pr-find", slug, check=False)
+                prs = r.stdout.split() if r.returncode == 0 else []
+                why = f"held on {q['slug']}, now answered"
+                if len(prs) != 1 or not self.take_owner(slug, why):
+                    continue
+                task = self.take_on_pr(slug, int(prs[0]), why)
+                if task:
+                    task["inbox"].append(self.answer_line(q["slug"]))
+                    self.notice(f"{slug}: PR #{task['pr']} was held on {q['slug']}, now answered: resuming it", slug=slug)
+
+    def take_reworks(self):
+        """PRs the user sent back with a review of their own (`sdd orchestrate rework`). The request is a
+        ref any run may see, so the PR is taken on only through the task's lock; the run that takes it
+        deletes the request, and one no run covers stays for a run that does."""
+        requests = git(self.orch, "ls-remote", REMOTE, f"{REWORK_REFS}*", check=False).stdout
+        for line in requests.splitlines():
+            ref = line.split()[1]
+            slug, rnd = ref[len(REWORK_REFS):].rsplit("/", 1)
+            t = self.run["tasks"].get(slug)
+            if t and not t["final"]:
+                # In flight here already: its next step follows the PR's markers, the user's review included.
+                git(self.orch, "push", "-q", REMOTE, f":{ref}", check=False)
+                continue
+            if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"] or not self.covers(slug):
+                continue
+            r = host(self.orch, "pr-find", slug, check=False)
+            prs = r.stdout.split() if r.returncode == 0 else []
+            if len(prs) != 1 or not self.take_owner(slug, f"your round {rnd} review"):
+                continue
+            if self.take_on_pr(slug, int(prs[0]), f"sent back with your round {rnd} review"):
+                git(self.orch, "push", "-q", REMOTE, f":{ref}", check=False)
+                self.notice(f"{slug}: your round {rnd} review is on PR #{prs[0]}: a fix worker takes it on", slug=slug)
+
+    def take_on_pr(self, slug, pr, why):
+        """Takes an open PR on in this run, after its lock (`take_owner`) is this run's."""
+        wt = self.worktree(slug)
+        git(self.repo, "fetch", "-q", REMOTE, slug, check=False)
+        # The run that had it may be on this machine: its worktree of the task is the one to go on in.
+        r = (git(wt, "checkout", "-q", "-B", slug, f"{REMOTE}/{slug}", check=False) if os.path.isdir(wt) else
+             git(self.repo, "worktree", "add", "-q", "-B", slug, wt, f"{REMOTE}/{slug}", check=False))
+        if r.returncode != 0:
+            git(self.orch, "push", "-q", REMOTE, f":{self.owner_ref(slug)}", check=False)
+            self.notice(f"{slug}: {why}, but its worktree couldn't be created: {r.stderr.strip()}", slug=slug)
+            return None
+        old = self.run["tasks"].get(slug)
+        task = self.new_task(slug, wt)
+        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [])
+        if old:
+            # Held on a question or left to the user: the wait since then was on the user, and the task goes on from where it was.
+            since = old.get("held_since") or (old["final"] or {}).get("at")
+            task.update(started=old["started"], agents=old.get("agents", []),
+                        user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
+        return task
+
+    @staticmethod
+    def owner_ref(slug):
+        return f"{OWNER_REFS}{slug}"
+
+    def take_owner(self, slug, why):
+        """The lock of the task's open PR, held by the run working on it: a commit unique to this run
+        pushed without force to a ref named after the task, so of two runs taking the PR on, for
+        whatever reason, only the first push lands. True when this run has it, False when another
+        one does, None when the remote couldn't tell (the next pass tries again)."""
+        ref, mine = self.owner_ref(slug), f"{socket.gethostname()}:{self.name}"
+        tree = git(self.orch, "mktree").stdout.strip()
+        commit = git(self.orch, "commit-tree", tree, "-m", f"{mine} takes {slug} on: {why} ({uuid.uuid4().hex[:8]})").stdout.strip()
+        if git(self.orch, "push", "-q", REMOTE, f"{commit}:{ref}", check=False).returncode == 0:
+            return True
+        if git(self.orch, "fetch", "-q", REMOTE, ref, check=False).returncode != 0:
+            return None
+        # Taken by this run already, before a restart lost that it had.
+        return git(self.orch, "log", "-1", "--format=%s", "FETCH_HEAD").stdout.startswith(f"{mine} ")
+
+    def release_owner(self, t):
+        # `resume_ref`: the lock of a driver from before per-task locks, for a task in flight across the upgrade.
+        # A delete that didn't land keeps the field, and `refresh` tries again: a lock left behind blocks the PR.
+        for key in ("owner_ref", "resume_ref"):
+            if t.get(key):
+                r = git(self.orch, "push", "-q", REMOTE, f":{t[key]}", check=False)
+                if r.returncode == 0 or "remote ref does not exist" in r.stderr:
+                    t[key] = None
+
+    # --- state -------------------------------------------------------------------------------
+
+    def save(self):
+        self.store.write("run.json", self.run)
+
+    def notice(self, text, slug=None, blocking=False):
+        self.run["notices"].append({"at": self.clock(), "text": text, "slug": slug, "blocking": blocking})
+        del self.run["notices"][:-200]
+        if blocking:
+            self.notifier.ping(text)
+
+    def new_task(self, slug, wt):
+        task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
+                "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
+                "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
+                "held_since": None, "user_seconds": 0}
+        self.run["tasks"][slug] = task
+        return task
+
+    def worktree(self, slug):
+        return os.path.join(self.wt_root, slug)
+
+    def tasks(self, *, active=None):
+        for slug, t in self.run["tasks"].items():
+            if t["final"]:
+                continue
+            if active is True and t["held"]:
+                continue
+            yield slug, t
+
+    def in_flight(self):
+        return [slug for slug, _ in self.tasks(active=True)]
+
+    def load_data(self):
+        self.list = {t["slug"]: t for t in sdd_json(self.orch, "list")}
+        self.questions = {q["slug"]: q for q in sdd_json(self.orch, "questions", "--all")}
+
+    def closure(self, target):
+        return sorted(sdd_json(self.orch, "ready", "--for", target).get("closure") or [])
+
+    # --- the loop ----------------------------------------------------------------------------
+
+    def tick(self):
+        """One pass: refresh what main says when due, read agents that ended, move every task one
+        step, fill free slots. Returns True once the run is over."""
+        self.apply_control()
+        control = self.store.control()
+        if control.get("stop_now") and not self.run.get("stopping_now"):
+            self.run["stopping_now"] = True
+            for slug, t in self.tasks():
+                if t["agent"]:
+                    self.runner.stop(t["agent"]["pid"])
+        now = self.clock()
+        if self.last_refresh is None or now - self.last_refresh >= REFRESH_SECONDS:
+            try:
+                self.refresh()
+                self.last_refresh = now
+            except Unreachable as e:
+                self.unreachable(e)
+        for slug, t in list(self.tasks()):
+            self.guard(slug, self.reap, slug, t)
+        for slug, t in list(self.tasks()):
+            if t.get("merging"):
+                self.guard(slug, self.check_merge, slug, t)
+        if not self.stopping() and not self.run.get("unreachable"):
+            for slug, t in list(self.tasks()):
+                if not t["agent"] and slug not in control.get("paused", []):
+                    self.guard(slug, self.advance, slug, t)
+            for slug, t in list(self.tasks()):
+                if t["queued"] and not t.get("merging"):
+                    self.guard(slug, self.request_merge, slug, t)
+            self.fill_slots()
+        self.write_status()
+        self.save()
+        return self.finish_if_done()
+
+    def stopping(self):
+        control = self.store.control()
+        return bool(control.get("stop") or control.get("stop_now"))
+
+    def apply_control(self):
+        """Target changes the commands asked for; they are taken off `control.json` once applied."""
+        taken = {}
+
+        def take(c):
+            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []))
+
+        self.store.update_control(take)
+        if taken["targets"] is None and not taken["resumed"]:
+            return
+        if self.list == {}:
+            self.load_data()
+        if taken["targets"] is not None:
+            old, new = self.run["targets"], {}
+            for target in taken["targets"]:
+                try:
+                    new[target] = old.get(target) or {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
+                except Failure:
+                    self.notice(f"target {target} isn't a task on main: left out")
+            self.run["targets"], self.settings["targets"] = new, list(new)
+            if new:
+                self.run["allowed"] = None
+            self.notice(f"targets now: {', '.join(new) or 'none'}")
+        for target in taken["resumed"]:
+            info = self.run["targets"].get(target)
+            if not info:
+                self.notice(f"continue {target}: not a target of this run")
+                continue
+            try:
+                info.update(baseline=self.closure(target), paused=False, seen=None)
+                self.notice(f"target {target} continues from its plan as it now stands")
+            except Failure:
+                self.notice(f"continue {target}: it isn't a task on main")
+        self.last_refresh = None
+
+    def guard(self, slug, fn, *args):
+        """Runs one step of a task; a command failing in it goes to triage instead of stopping the run."""
+        try:
+            fn(*args)
+        except Unreachable as e:
+            self.unreachable(e)  # the step runs again once the remote is back
+        except Failure as e:
+            t = self.run["tasks"][slug]
+            key = f"triage:{fn.__name__}"
+            t["attempts"][key] = t["attempts"].get(key, 0) + 1
+            if t["attempts"][key] > 1:
+                self.drop(slug, f"{fn.__name__} failed again after triage: {str(e).splitlines()[0]}")
+                return
+            log = os.path.join(self.store.dir, "agents", f"{slug}-failure-{len(t['attempts'])}.log")
+            with open(log, "w") as f:
+                f.write(f"$ {' '.join(e.cmd)}\n{e.output}")
+            self.dispatch(slug, "triage", self.triage_prompt(slug, fn.__name__, e.cmd, log), cwd=t["worktree"] if os.path.isdir(t["worktree"]) else self.orch)
+
+    def refresh(self):
+        old = self.run["main_seen"]
+        self.closures = {}
+        self.fetch(self.orch)
+        new = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
+        changed = []
+        rel = self.data_rel()
+        if new != old and rel:
+            # Modified only: a claim adds the task's file to in-progress, which isn't a change to the task.
+            changed = git(self.orch, "diff", "--name-only", "--no-renames", "--diff-filter=M", old, new, "--",
+                          f"{rel}/tasks/in-progress/", f"{rel}/specs/").stdout.split()
+        git(self.orch, "reset", "-q", "--hard", new)
+        self.run["main_seen"] = new
+        self.load_data()
+        obstructed = self.run.get("obstructed", {})
+        for slug, old in list(obstructed.items()):
+            why = self.in_the_way(slug)
+            if not why:
+                del obstructed[slug]
+            elif why != old:
+                self.obstruct(slug, why)
+        for slug, t in list(self.tasks()):
+            self.check_task_on_main(slug, t, changed, rel)
+        for t in self.run["tasks"].values():
+            if t["final"] or t["held"]:
+                self.release_owner(t)
+        self.take_reworks()
+        self.check_targets()
+
+    def check_task_on_main(self, slug, t, changed, rel):
+        info = self.list.get(slug)
+        if info and info["state"] == "in-progress":
+            t["seen_in_progress"] = True
+        if t["seen_in_progress"] and (not info or info["state"] != "in-progress") and not t["queued"]:
+            self.drop(slug, "the task was moved out of in-progress or removed on main by someone else")
+            return
+        if not info:
+            return
+        unmet = [p for p in info["after"] if self.list.get(p, {}).get("state") != "done"]
+        if unmet and t["seen_in_progress"]:
+            self.drop(slug, f"it gained unfinished prerequisites on main ({', '.join(unmet)}): that is re-planning")
+            return
+        mine = {f"{rel}/tasks/in-progress/{slug}.md"} | {f"{rel}/specs/{s}.md" for s in info["spec"]}
+        touched = sorted(mine & set(changed))
+        if touched:
+            t["inbox"].append(f"task changed on main ({', '.join(touched)}): fetch and implement against it")
+            self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
+        q = t["held"]
+        if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
+            taken = self.take_owner(slug, f"held on {q}, now answered")
+            if taken is None:
+                return
+            if not taken:
+                # Its worktree stays: the run that took the PR on may be on this machine, working in it.
+                self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
+                return
+            t["held"], t["owner_ref"] = None, self.owner_ref(slug)
+            if t.get("held_since"):
+                t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
+                t["held_since"] = None
+            t["inbox"].append(self.answer_line(q))
+            self.notice(f"{slug}: question {q} is answered; a fix worker takes the PR on", slug=slug)
+
+    def answer_line(self, q):
+        return f"held question {q} is answered on main: its Answer section (`sdd show {q}` names the file) is the decision to apply"
+
+    def check_targets(self):
+        for target, info in self.run["targets"].items():
+            if info["reached"]:
+                continue
+            task = self.list.get(target)
+            if task and task["state"] == "done":
+                info["reached"] = True
+                self.notice(f"target {target} reached")
+                continue
+            if not task:
+                if not info["paused"]:
+                    info["paused"] = "isn't a task on main any more (removed or renamed): `sdd orchestrate targets` sets the run's targets"
+                    self.notice(f"target {target} {info['paused']}", blocking=True)
+                continue
+            if task["state"] not in ("todo", "tech-debt", "bug") and target not in self.run["tasks"]:
+                outside = self.held_outside(target, task)
+                if outside != info.get("outside"):
+                    info["outside"] = outside
+                    self.notice(f"target {target} {outside['text']}", blocking=outside["blocking"])
+                continue
+            info["outside"] = None
+            closure = self.closure(target)
+            done = {s for s, t in self.list.items() if t["state"] == "done"}
+            added = sorted(set(closure) - set(info["baseline"]))
+            removed = sorted(set(info["baseline"]) - set(closure) - done - set(self.run["tasks"]))
+            if (added, removed) != tuple(info["seen"] or ([], [])):
+                info["seen"] = [added, removed]
+                if added or removed:
+                    self.notice(f"target {target}'s plan changed since the start: added {', '.join(added) or 'none'}; removed {', '.join(removed) or 'none'}")
+            if len(added) > self.settings["replan_limit"] and not info["paused"]:
+                info["paused"] = f"grew by {len(added)} tasks since the start: paused until `sdd orchestrate continue --run {self.name} {target}`"
+                self.notice(f"target {target} {info['paused']}", blocking=True)
+
+    def held_outside(self, target, task):
+        """Who has a target that is in progress outside this run, and how it goes on; blocking when only the
+        user can get it going again."""
+        base = os.path.dirname(self.store.dir)
+        for name, state in unfinished_states(base):
+            t = (state.get("tasks") or {}).get(target)
+            if not t or t.get("final"):
+                continue
+            where = (f"run {name}" if name else "an unnamed run") + (f" (PR #{t['pr']})" if t.get("pr") else "")
+            if alive(state.get("pid")):
+                return {"text": f"belongs to {where}, which is going: this run leaves it to that one", "blocking": False}
+            return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(base, name, state)}", "blocking": True}
+        claimed = f", claimed {task['claimed']}" if task.get("claimed") else ""
+        return {"text": f"is {task['state']} outside any run on this machine{claimed}: this run leaves it to whoever has it", "blocking": False}
+
+    @property
+    def settings(self):
+        return self.run["settings"]
+
+    # --- agents ------------------------------------------------------------------------------
+
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None):
+        t = self.run["tasks"][slug]
+        session = resume or str(uuid.uuid4())
+        key = f"{role}:{rnd}" if rnd is not None else role
+        nth = t["attempts"].get(key, 0) + t["attempts"].get(f"unreachable:{key}", 0) + 1
+        log = os.path.join(self.store.dir, "agents", f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")
+        # Decided at every start, a step run again included, so the line isn't part of the prompt a redo repeats.
+        probe_base = self.probe_base(slug, t) if role == "review" else None
+        pid = self.runner.start(prompt + ("\nprobes=in-place" if probe_base else ""), cwd, log, model=model,
+                                session=None if resume else session, resume=resume)
+        t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
+                      "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
+                      "probe_base": probe_base}
+        t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
+                                           "started": self.clock(), "ended": None})
+
+    def probe_base(self, slug, t):
+        """The commit a review may probe in place on: the task's worktree holds exactly the PR's head, so the probes
+        test what is under review, and whatever is changed in it once the review ends is the reviewer's to undo."""
+        wt = t["worktree"]
+        head = git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
+        status = git(wt, "status", "--porcelain", check=False)
+        clean = status.returncode == 0 and not status.stdout.strip()
+        return head if head and clean and head == git(wt, "rev-parse", f"{REMOTE}/{slug}", check=False).stdout.strip() else None
+
+    def agent_ended(self, slug, t):
+        if t.get("agents") and t["agents"][-1]["ended"] is None:
+            t["agents"][-1]["ended"] = self.clock()
+        if t["agent"] and t["agent"].get("probe_base") and os.path.isdir(t["worktree"]):
+            self.undo_probes(slug, t, t["agent"])
+        t["agent"] = None
+
+    def undo_probes(self, slug, t, agent):
+        """A reviewer restores each mutant itself, but one stopped mid-probe can't, and a mutant left behind would go
+        into the next fix worker's commit: unnoticed where it survived, since the tests pass without that guard."""
+        wt = t["worktree"]
+        if git(wt, "rev-parse", "HEAD", check=False).stdout.strip() != agent["probe_base"]:
+            self.notice(f"{slug}: the round {agent['round']} review left {wt} on another commit than the one it reviewed "
+                        f"({agent['probe_base'][:12]}), which a review never does: nothing was restored there", slug=slug)
+            return
+        # Untracked files stay: a mutant is an edit to a tracked file, and what a test run leaves isn't the driver's to delete.
+        left = git(wt, "status", "--porcelain", "--untracked-files=no", check=False).stdout.splitlines()
+        if left:
+            git(wt, "reset", "-q", "--hard", "HEAD", check=False)
+            t["report"].append(f"note=the round {agent['round']} review left {len(left)} changed file(s) in the worktree: restored")
+
+    def signature(self, t, log):
+        parts = [str(os.path.getsize(log)) if os.path.exists(log) else "0"]
+        if os.path.isdir(t["worktree"]):
+            parts.append(git(t["worktree"], "rev-parse", "HEAD", check=False).stdout)
+            parts.append(git(t["worktree"], "status", "--porcelain", check=False).stdout)
+        return hashlib.sha1("\0".join(parts).encode()).hexdigest()
+
+    def reap(self, slug, t):
+        agent = t["agent"]
+        if not agent:
+            return
+        if self.run.get("stopping_now"):
+            self.agent_ended(slug, t)
+            t["report"].append(f"stopped={agent['role']} stopped with the run")
+            return
+        if self.runner.alive(agent["pid"]):
+            sig = self.signature(t, agent["log"])
+            if sig != agent["signature"]:
+                agent["signature"], agent["last_change"] = sig, self.clock()
+            elif self.clock() - agent["last_change"] > STALL_SECONDS:
+                self.runner.stop(agent["pid"])
+                self.agent_ended(slug, t)
+                self.failed_attempt(slug, t, agent, "stalled: no change in its worktree or output for 30 minutes")
+            return
+        self.agent_ended(slug, t)
+        report = parse_report(ClaudeRunner.result(agent["log"]))
+        keys = {k for k, _ in report}
+        if not keys & set(FIRST_KEY[agent["role"]]):
+            self.failed_attempt(slug, t, agent, "ended without a usable report")
+            return
+        if not keys & (set(FIRST_KEY[agent["role"]]) - {"stopped", "unreachable"}):
+            stopped = first(report, "stopped") or ""
+            why = first(report, "unreachable") or (stopped if NETWORK_RE.search(stopped) else None)
+            if why:
+                self.agent_unreachable(slug, t, agent, why)
+                return
+        getattr(self, "handle_" + agent["role"].replace("-", "_"))(slug, t, agent, report)
+
+    def agent_unreachable(self, slug, t, agent, why):
+        """An agent stopped because the remote or the host was out of reach: the same step, with the same prompt,
+        runs again once a fetch gets through, without counting as a failed attempt."""
+        key = f"unreachable:{agent['key']}"
+        t["attempts"][key] = t["attempts"].get(key, 0) + 1
+        if t["attempts"][key] > UNREACHABLE_REDOS:
+            self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
+            return
+        t["redo"] = {k: agent[k] for k in ("role", "prompt", "cwd", "model", "round", "resume")}
+        self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
+        self.unreachable(Unreachable([agent["role"]], why))
+        self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
+
+    def failed_attempt(self, slug, t, agent, why):
+        key = agent["key"]
+        t["attempts"][key] = t["attempts"].get(key, 0) + 1
+        self.notice(f"{slug}: the {agent['role']} agent {why}", slug=slug)
+        if agent["role"] == "triage":
+            self.drop(slug, f"triage {why}")
+        elif t["attempts"][key] >= ATTEMPTS:
+            self.drop(slug, f"the {agent['role']} agent {why}, twice")
+
+    def keep_for_report(self, t, report):
+        t["report"] += [f"{k}={v}" for k, v in report if k in ("rejected", "proposed", "failed", "note", "escalated")]
+
+    def handle_worker(self, slug, t, agent, report):
+        self.keep_for_report(t, report)
+        taken = first(report, "taken")
+        if taken is not None and not first(report, "pr"):
+            self.finalize(slug, "taken", f"claimed by another run or session: {taken}")
+            self.notice(f"{slug}: claimed by another run or session first", slug=slug)
+            return
+        stopped = first(report, "stopped")
+        if stopped and not first(report, "pr"):
+            self.drop(slug, f"worker stopped: {stopped}")
+            return
+        t["pr"] = int(re.search(r"(\d+)\s*$", first(report, "pr")).group(1))
+        t["checks"] = first(report, "checks")
+        t["session"] = agent["session"]
+        self.after_work(slug, t, report)
+
+    def after_work(self, slug, t, report):
+        for new in values(report, "split"):
+            if self.run["allowed"] is not None:
+                self.run["allowed"].append(new)
+            self.notice(f"{slug}: split, the rest is task {new}", slug=slug)
+        for url in values(report, "planning"):
+            number = re.search(r"(\d+)\D*$", url)
+            r = host(self.orch, "pr-merge", number.group(1), check=False) if number else None
+            self.notice(f"{slug}: planning PR {url} " + ("handed to the host to merge" if r and r.returncode == 0 else f"not merged: {last_line(r) if r else 'no PR number'}"),
+                        slug=slug)
+        held = first(report, "held")
+        if held:
+            self.hold(slug, t, held)
+
+    def handle_review(self, slug, t, agent, report):
+        if first(report, "stopped") and not first(report, "review"):
+            self.failed_attempt(slug, t, agent, f"stopped: {first(report, 'stopped')}")
+            return
+        t["report"] += [f"note={v}" for v in values(report, "note")]
+        t["for_fix"] += [f"hold={v}" for v in values(report, "hold")]
+        for line in values(report, "other_task"):
+            other = line.split(":", 1)[0].strip()
+            target = self.run["tasks"].get(other)
+            if target and not target["final"]:
+                target["inbox"].append(f"from {slug}'s review (comment {first(report, 'review')}): {line}")
+            else:
+                t["report"].append(f"other_task={line}")
+
+    def handle_fix(self, slug, t, agent, report):
+        self.keep_for_report(t, report)
+        if first(report, "stopped") and not first(report, "checks"):
+            self.failed_attempt(slug, t, agent, f"stopped: {first(report, 'stopped')}")
+            return
+        t["checks"] = first(report, "checks")
+        t["session"] = agent["session"]
+        t["disputed"] = values(report, "disputed")
+        self.after_work(slug, t, report)
+
+    handle_final_fix = handle_fix
+
+    def handle_judge(self, slug, t, agent, report):
+        decisions = values(report, "decision")
+        t["for_review"] += [f"decision={d}" for d in decisions]
+        t["for_fix"] += [f"decision={d}" for d in decisions if re.search(r":\s*fix\s*:", d)]
+        t["disputed"] = []
+
+    def handle_triage(self, slug, t, agent, report):
+        if first(report, "drop") is not None:
+            self.drop(slug, f"triage: {first(report, 'drop')}")
+        elif first(report, "user") is not None:
+            self.hand_to_user(slug, f"triage: {first(report, 'user')}")
+
+    # --- moving a task on --------------------------------------------------------------------
+
+    def advance(self, slug, t):
+        if t["held"] or t["queued"]:
+            return
+        if t["pr"] and not t.get("owner_ref"):
+            # From its PR on, the task's lock keeps another run from taking the PR on while this one works on it.
+            if "owner_tried" in t and t["owner_tried"] == self.last_refresh:
+                return
+            taken = self.take_owner(slug, f"PR #{t['pr']}")
+            if taken is None:
+                return
+            if not taken:
+                # Most likely left by a run that's gone, but a run on another machine may be working on the PR:
+                # only the user can tell, so the task waits for them, trying again at each refresh.
+                t["owner_tried"] = self.last_refresh
+                if not t.get("owner_blocked"):
+                    t["owner_blocked"] = True
+                    holder = git(self.orch, "log", "-1", "--format=%s", "FETCH_HEAD", check=False).stdout.split(" ", 1)[0]
+                    ref = self.owner_ref(slug)
+                    self.notice(f"{slug}: {holder or 'another run'} holds the lock of PR #{t['pr']}, so this run waits; "
+                                f"if that run is gone, `git push {REMOTE} :{ref}` frees it", slug=slug, blocking=True)
+                return
+            t["owner_ref"] = self.owner_ref(slug)
+            t.pop("owner_tried", None)
+            t.pop("owner_blocked", None)
+        redo = t.pop("redo", None)
+        if redo:
+            self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"])
+            return
+        cwd = t["worktree"]
+        if not t["pr"]:
+            claimed = " The task is already claimed by this run: don't claim it again." if t["seen_in_progress"] else ""
+            light = self.list.get(slug, {}).get("worker") == "light"
+            model = self.model("light" if light else "default")
+            self.dispatch(slug, "worker", f"Follow {self.docs}/role-worker.md. Task {slug}, worktree {cwd}.{claimed}", cwd, model=model)
+            return
+        r = sdd_json(self.orch, "round", slug, "--pr", str(t["pr"]))
+        if t["disputed"]:
+            reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
+            self.dispatch(slug, "judge", self.judge_prompt(slug, t, reviews[-1] if reviews else "?", decisions[-1] if decisions else "?"), cwd,
+                          model=self.model("default"))
+            return
+        if t["inbox"]:
+            lines = t["inbox"] + t["for_fix"]
+            if not r.get("reviews"):
+                lines.append("The PR has no review yet: post no decisions comment, the first review covers this fix.")
+            prompt = (f"Follow {self.docs}/role-fix.md (\"A finding that comes in the prompt\"). Task {slug}, worktree {cwd}, PR {t['pr']}, "
+                      f"round: {r['round']}, reviews: {r.get('reviews', '')}.\n" + "\n".join(lines))
+            t["inbox"], t["for_fix"] = [], []
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+            return
+        nxt = r["next"]
+        if nxt == "review":
+            role = ROLE_FILE["review" if r["round"] == 1 else "rereview"]
+            prompt = f"Follow {self.docs}/{role}. Task {slug}, PR {t['pr']}, round: {r['round']}, checks: {t['checks'] or 'unknown'}"
+            prompt += "".join(f", {k}: {r[k]}" for k in ("reviews", "decisions", "range") if r.get(k)) + "."
+            if t["for_review"]:
+                prompt += "\n" + "\n".join(t["for_review"])
+                t["for_review"] = []
+            self.dispatch(slug, "review", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+        elif nxt == "fix":
+            prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}"
+            prompt += (f", escalate: {r['escalate']}" if r.get("escalate") else "") + "."
+            if t["for_fix"]:
+                prompt += "\n" + "\n".join(t["for_fix"])
+                t["for_fix"] = []
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+        elif nxt == "final-fix":
+            message = f"Final fix: follow {self.docs}/role-fix.md, \"The final fix\". PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}."
+            if t["session"] and not t["attempts"].get(f"final-fix:{r['round']}"):
+                self.dispatch(slug, "final-fix", message, cwd, resume=t["session"], rnd=r["round"])
+            else:
+                prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}.\n{message}"
+                self.dispatch(slug, "final-fix", prompt, cwd, model=self.model("default"), rnd=r["round"])
+            t["report"].append(f"final_fix=round {r['round']}, review comment {r.get('reviews', '').split()[-1]}: landed without a re-review")
+        elif nxt == "approve":
+            self.approve(slug, t, r)
+        elif nxt == "stop":
+            self.hand_to_user(slug, f"{r['round']} rounds with findings still open")
+
+    def model(self, name):
+        return self.settings["models"].get(name, self.settings["models"].get("default"))
+
+    def judge_prompt(self, slug, t, review, decisions):
+        return (f"You decide the disputed findings of an orchestrated run's PR {t['pr']} (task {slug}). Read the latest review (comment {review}) and "
+                f"the worker's decisions (comment {decisions}) with `sdd host comment-get {t['pr']} <id>`, and the task "
+                f"with `sdd brief {slug}`. The worker rejected these findings again after the re-review re-raised them:\n" + "\n".join(t["disputed"]) +
+                "\nFor each, decide whether it stands (the next fix worker applies it) or is dropped (the next re-review doesn't raise it again), "
+                "by whether the finding or the reason holds, never by which costs less. Change nothing. Reply with only one line per finding: "
+                "decision=<finding>: fix|drop: <reason in one line>")
+
+    def triage_prompt(self, slug, step, cmd, log):
+        return (f"A step of an orchestrated run failed and the driver can't tell why. Task {slug}, step {step}, command `{' '.join(cmd)}`; "
+                f"its output is in {log}. Look at the repository's state if you need to, change nothing, and reply with only one line: "
+                "retry (transient: running the step again will work), drop=<reason> (the task can't go on in this run), or "
+                "user=<what the user must do or decide>.")
+
+    def approve(self, slug, t, r):
+        if not t["approved"]:
+            host(self.orch, "pr-ready", t["pr"], check=False)
+            if self.settings["approve"]:
+                a = host(self.orch, "pr-approve", t["pr"], check=False)
+                if a.returncode != 0:
+                    t["report"].append(f"failed=approve: {last_line(a)}")
+            t["approved"] = True
+        risk = r.get("risk")
+        if risk_allowed(self.settings["merge"], risk):
+            t["queued"] = True
+            t["risk"] = risk
+        else:
+            t["risk"] = risk
+            self.hand_to_user(slug, f"approved; risk {risk or 'unrated'} is above merge={self.settings['merge']}")
+
+    # --- merging -----------------------------------------------------------------------------
+
+    def request_merge(self, slug, t):
+        """Asks the host to merge the approved head. What has to pass first, the merge method and
+        whether PRs land at once or through a queue are the repo's (hosting.md); the driver reads
+        what came of it from the PR's state."""
+        self.fetch(t["worktree"])
+        head = git(t["worktree"], "rev-parse", f"{REMOTE}/{slug}").stdout.strip()
+        r = offline(host(self.orch, "pr-merge", t["pr"], head, check=False))
+        if r.returncode != 0:
+            state = host(self.orch, "pr-state", t["pr"]).stdout.strip()
+            if state.split()[:1] in (["conflict"], ["behind"], ["failed"]):
+                self.merge_returned(slug, t, state)
+            else:
+                self.hand_to_user(slug, f"the host refused the merge: {last_line(r)}")
+            return
+        t["merging"] = head
+        self.check_merge(slug, t)
+
+    def check_merge(self, slug, t):
+        state = host(self.orch, "pr-state", t["pr"]).stdout.strip()
+        kind = state.split()[0] if state else ""
+        if kind == "merged":
+            self.merged(slug, t)
+        elif kind == "closed":
+            self.hand_to_user(slug, f"PR #{t['pr']} was closed without merging")
+        elif kind in ("conflict", "behind", "failed"):
+            offline(host(self.orch, "pr-cancel-merge", t["pr"], check=False))  # a fix pushed meanwhile mustn't land unreviewed
+            self.merge_returned(slug, t, state)
+        elif kind not in ("open", "waiting"):
+            raise Failure(["sdd", "host", "pr-state", str(t["pr"])], f"not a PR state: {state or 'no output'}")
+
+    def merge_returned(self, slug, t, state):
+        """The host can't land the PR as it is: the next fix worker makes it landable, and a review follows."""
+        t["merging"], t["queued"] = None, False
+        t["merge_returns"] = t.get("merge_returns", 0) + 1
+        if t["merge_returns"] > MERGE_RETURN_CAP:
+            self.hand_to_user(slug, f"the host turned the merge back {t['merge_returns']} times, last: {state}")
+            return
+        kind, _, detail = state.partition(" ")
+        main = f"{REMOTE}/{self.default_branch()}"
+        if kind == "conflict":
+            files = self.conflicting_files(slug)
+            t["inbox"].append(f"merge {main} into the branch: it conflicts in {', '.join(files) or 'some files'}")
+        elif kind == "behind":
+            t["inbox"].append(f"merge {main} into the branch: the repo lands only branches up to date with it")
+        else:
+            t["inbox"].append(f"a check the repo requires failed ({detail or 'unnamed'}): read its output on the PR and fix the cause")
+        self.notice(f"{slug}: the host turned the merge of PR #{t['pr']} back ({state}); a fix worker takes it", slug=slug)
+
+    def conflicting_files(self, slug):
+        self.fetch(self.orch)
+        r = git(self.orch, "merge-tree", "--write-tree", "--name-only", f"{REMOTE}/{self.default_branch()}", f"{REMOTE}/{slug}", check=False)
+        return [line for line in r.stdout.splitlines()[1:] if line and not line.startswith(("Auto-merging", "CONFLICT"))] if r.returncode == 1 else []
+
+    def merged(self, slug, t):
+        if self.data_rel() is None:
+            sdd(self.orch, "done", slug, "--merge")
+        self.finalize(slug, "merged", f"PR #{t['pr']} merged at risk {t.get('risk')}")
+        self.run["picked_merged"] = self.run.get("picked_merged", 0) + 1
+        self.last_refresh = None  # dependents may be ready now
+
+    # --- ending a task -----------------------------------------------------------------------
+
+    def hold(self, slug, t, q):
+        """The PR waits on a question only the user answers: the question goes to main so the
+        decisions band shows it, and the slot is freed."""
+        rel = self.data_rel()
+        if rel:
+            src = os.path.join(t["worktree"], rel, "questions", "open", f"{q}.md")
+            dst = os.path.join(self.orch, rel, "questions", "open", f"{q}.md")
+            if os.path.exists(src) and (not os.path.exists(dst) or open(src).read() != open(dst).read()):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                title = self.question_title(src) or q
+                sdd(self.orch, "ship", "--title", f"Hold {slug}: {title}", "--body", f"PR #{t['pr']} ({slug}) waits on this question.", "--merge")
+        t["held"], t["held_since"] = q, self.clock()
+        # Nobody works on the PR while it's held: whichever run takes it on once it's answered takes the lock.
+        self.release_owner(t)
+        self.notice(f"{slug}: PR #{t['pr']} is held on question {q}; answer it to let the run go on", slug=slug, blocking=True)
+
+    @staticmethod
+    def question_title(path):
+        with open(path) as f:
+            m = re.search(r'^title:\s*"?(.*?)"?\s*$', f.read(), re.M)
+        return m.group(1) if m else None
+
+    # Both leave the task claimed on main, often with an open PR, until the user decides: so both ping.
+    def hand_to_user(self, slug, reason):
+        self.finalize(slug, "user", reason)
+        self.notice(f"{slug}: left to you: {reason}", slug=slug, blocking=True)
+
+    def drop(self, slug, reason):
+        self.finalize(slug, "dropped", reason)
+        t = self.run["tasks"][slug]
+        t["dropped_on"] = None
+        try:
+            t["dropped_on"] = self.main_snapshot(slug)
+            self.drop_branch(slug)
+        except Error:
+            pass  # a drop runs from guard's failure handler too, where a failure here would stop the driver; without a snapshot the task stays dropped
+        hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
+                if (t["dropped_on"] or {}).get("claimed") else "")
+        self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
+
+    def main_snapshot(self, slug):
+        """The task as main has it when the run drops it: the run takes it again only once someone changed it there
+        (released it, or changed its prerequisites), so a drop nobody acted on stays final."""
+        rel = self.data_rel()
+        info = self.list.get(slug)
+        if rel:
+            claimed, sha = self.claimed_on_main(slug, rel)
+        else:
+            claimed, sha = (info or {}).get("state") == "in-progress", None
+        # None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
+        return {"main": sha, "claimed": claimed, "after": sorted(info["after"]) if info else None}
+
+    def drop_branch(self, slug):
+        """The dropped attempt's local branch, when everything on it is on the remote: a new worker creates the branch
+        afresh. It stays while a kept worktree has it checked out, or with commits only here."""
+        if git(self.repo, "rev-parse", "-q", "--verify", f"refs/heads/{slug}", check=False).returncode != 0:
+            return
+        git(self.orch, "fetch", "-q", REMOTE, slug, check=False)  # the worker may have pushed since the last refresh
+        on_remote = git(self.repo, "branch", "-r", "--contains", f"refs/heads/{slug}", check=False).stdout.split()
+        if {f"{REMOTE}/{slug}", f"{REMOTE}/{self.default_branch()}"} & set(on_remote):
+            git(self.repo, "branch", "-D", slug, check=False)
+
+    def in_the_way(self, slug):
+        """What an earlier attempt left that a fresh worker can't start next to, or None."""
+        wt = self.worktree(slug)
+        if os.path.exists(wt):
+            return f"the worktree of an earlier attempt is still at {wt}: save what you need from it, then `git worktree remove --force {wt}`"
+        if git(self.repo, "rev-parse", "-q", "--verify", f"refs/heads/{slug}", check=False).returncode == 0:
+            return f"the local branch {slug} of an earlier attempt is still there: save what you need from it, then `git branch -D {slug}`"
+        if git(self.orch, "ls-remote", REMOTE, f"refs/heads/{slug}", check=False).stdout.strip():
+            return f"the branch {slug} of an earlier attempt is still on {REMOTE}: close its PR if it has one, then `git push {REMOTE} --delete {slug}`"
+        return None
+
+    def retakeable(self, slug, t):
+        snap = t.get("dropped_on")
+        if not snap:
+            return False
+        # Until a refresh has seen the main of the drop, the run's view of the task predates it (a worker's claim, say).
+        if snap["main"] and git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0:
+            return False
+        # Ready now, so a task claimed at the drop has been released since.
+        return snap["claimed"] or (snap["after"] is not None and snap["after"] != sorted(self.list.get(slug, {}).get("after", [])))
+
+    def finalize(self, slug, state, reason, keep_worktree=False):
+        t = self.run["tasks"][slug]
+        if t["agent"]:
+            self.runner.stop(t["agent"]["pid"])
+            self.agent_ended(slug, t)
+        t["final"] ={"state": state, "reason": reason, "at": self.clock()}
+        t["queued"] = False
+        self.release_owner(t)
+        if os.path.isdir(t["worktree"]) and not keep_worktree:
+            r = git(self.repo, "worktree", "remove", t["worktree"], check=False)
+            if r.returncode != 0:
+                t["report"].append(f"worktree={t['worktree']} kept: it has uncommitted changes")
+            elif state == "merged":
+                git(self.repo, "branch", "-D", slug, check=False)
+
+    # --- picking -----------------------------------------------------------------------------
+
+    def fill_slots(self):
+        while len(self.in_flight()) < self.settings["concurrency"]:
+            slug = self.pick()
+            if not slug:
+                return
+            if self.claimed_elsewhere(slug):
+                self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
+                self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
+                continue
+            why = self.in_the_way(slug)
+            if why:
+                self.obstruct(slug, why)
+                continue
+            wt = self.worktree(slug)
+            os.makedirs(self.wt_root, exist_ok=True)
+            r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
+            if r.returncode != 0:
+                self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
+                self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
+                continue
+            old = self.run["tasks"].get(slug)
+            task = self.new_task(slug, wt)
+            if old:
+                # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
+                task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
+                            user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
+                self.notice(f"{slug}: re-planned on main and ready again: the run takes it again", slug=slug)
+            else:
+                self.run["picked"] += 1
+            self.guard(slug, self.advance, slug, task)
+
+    def obstruct(self, slug, why):
+        # Not skipped for good: each refresh looks again, and the run takes the task once the user cleared it.
+        self.run.setdefault("obstructed", {})[slug] = why
+        self.notice(f"{slug}: waits for you: {why}; this run takes it then, if it is still going", slug=slug, blocking=True)
+
+    def over_budget(self):
+        budget = self.settings.get("budget")
+        if not budget:
+            return False
+        if budget.get("tasks") is not None:
+            return self.run["picked"] >= budget["tasks"]
+        return self.clock() - self.run["started"]["at"] >= budget["seconds"]
+
+    def claimed_elsewhere(self, slug):
+        """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
+        It narrows the window in which two runs pick the same task; the claim itself is the lock."""
+        rel = self.data_rel()
+        if rel is None:
+            return False
+        if git(self.orch, "ls-remote", REMOTE, f"refs/heads/claim/{slug}", check=False).stdout.strip():
+            return True
+        return self.claimed_on_main(slug, rel)[0]
+
+    def claimed_on_main(self, slug, rel):
+        """Whether the remote's main has the task in progress, and that main's commit; the run's own view of main
+        is as old as its last refresh."""
+        main = self.default_branch()
+        git(self.orch, "fetch", "-q", REMOTE, main, check=False)
+        sha = git(self.orch, "rev-parse", f"{REMOTE}/{main}").stdout.strip()
+        return git(self.orch, "cat-file", "-e", f"{sha}:{rel}/tasks/in-progress/{slug}.md", check=False).returncode == 0, sha
+
+    def candidates(self):
+        """(slug, why it can't start or None), in pick order."""
+        named = set(self.settings["slugs"])
+        rows = []
+        if self.run["targets"]:
+            for target, info in self.run["targets"].items():
+                if info["paused"] or info["reached"] or info.get("outside"):
+                    continue
+                rows += [(r, target) for r in sdd_json(self.orch, "ready", "--for", target)["ready"]]
+        else:
+            allowed = set(self.run["allowed"] or [])
+            rows = [(r, None) for r in sdd_json(self.orch, "ready")["ready"] if r["slug"] in allowed]
+        # Sharing a spec doesn't hold a task back: the plan orders overlapping tasks with `after:`.
+        seen = set()
+        for r, target in rows:
+            slug = r["slug"]
+            if slug in seen:
+                continue
+            seen.add(slug)
+            old = self.run["tasks"].get(slug)
+            if (old and not self.retakeable(slug, old)) or slug in self.run.get("skipped", {}):
+                continue
+            if slug in self.run.get("obstructed", {}):
+                yield slug, target, f"waits for you: {self.run['obstructed'][slug]}"
+                continue
+            if r["needs"] and slug not in named:
+                yield slug, target, f"needs {', '.join(r['needs'])}"
+                continue
+            yield slug, target, None
+
+    def pick(self):
+        if self.stopping():
+            return None
+        over = self.over_budget()
+        for slug, _, why in self.candidates():
+            # A retake goes on with a task the budget already counted.
+            if why is None and (not over or slug in self.run["tasks"]):
+                return slug
+        return None
+
+    # --- status, report, end -----------------------------------------------------------------
+
+    def conflicts(self):
+        """Pairs of pushed in-flight branches git can't merge cleanly with each other."""
+        pairs = []
+        heads = {}
+        for slug, t in self.tasks():
+            if t["pr"]:
+                r = git(self.orch, "rev-parse", "-q", "--verify", f"refs/remotes/{REMOTE}/{slug}", check=False)
+                if r.returncode == 0:
+                    heads[slug] = r.stdout.strip()
+        names = sorted(heads)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                r = git(self.orch, "merge-tree", "--write-tree", "--name-only", heads[a], heads[b], check=False)
+                if r.returncode == 1:
+                    files = [line for line in r.stdout.splitlines()[1:] if line and not line.startswith(("Auto-merging", "CONFLICT"))]
+                    pairs.append({"a": a, "b": b, "files": files})
+        return pairs
+
+    def status(self):
+        control = self.store.control()
+        queue = []
+        with contextlib.suppress(Failure):
+            for slug, target, why in self.candidates():
+                queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": why or "next free slot"})
+            for target, info in self.run["targets"].items():
+                if info["reached"]:
+                    continue
+                r = sdd_json(self.orch, "ready", "--for", target)
+                listed = {q["slug"] for q in queue} | {x["slug"] for x in r["ready"]} | set(self.run["tasks"])
+                for slug in r.get("closure", []):
+                    if slug in listed:
+                        continue
+                    why = r["stuck"].get(slug) or [f"prerequisite {p}" for p in self.list.get(slug, {}).get("after", [])
+                                                   if self.list.get(p, {}).get("state") != "done"]
+                    queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": "; ".join(why)})
+        new_on_main = []
+        if self.run["allowed"] is not None and not self.settings["slugs"]:
+            new_on_main = sorted(s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug") and s not in self.run["allowed"])
+        conflicts = []
+        with contextlib.suppress(Failure):
+            conflicts = self.conflicts()
+        known = {(c["a"], c["b"]) for c in self.run.get("conflicts", [])}
+        for c in conflicts:
+            if (c["a"], c["b"]) not in known:
+                self.notice(f"{c['a']} and {c['b']} conflict in {', '.join(c['files']) or 'some files'}: the one that lands second comes back from the host for a fix")
+        self.run["conflicts"] = conflicts
+        blockers = {"blockers": []}
+        with contextlib.suppress(Failure, ValueError):
+            blockers = json.loads(sdd(self.orch, "blockers", "--json").stdout)
+        raised = []
+        with contextlib.suppress(Failure, ValueError):
+            raised = sdd_json(self.orch, "questions", "--since", self.run["started"]["main"])
+        flight, held, done = [], [], []
+        for slug, t in self.run["tasks"].items():
+            row = {"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "pr": t["pr"], "risk": t.get("risk"), "report": t["report"],
+                   "picked": t["started"], "time": self.timing(t), "agents": t.get("agents", []), "earlier": t.get("earlier", [])}
+            if t["final"]:
+                done.append({**row, **t["final"]})
+            elif t["held"]:
+                held.append({**row, "question": t["held"]})
+            else:
+                agent = t["agent"] or {}
+                step = agent.get("role") or ("merging" if t.get("merging") else "to merge" if t["queued"] else "waiting")
+                flight.append({**row, "step": step, "round": agent.get("round"), "since": agent.get("started", t["started"]), "model": agent.get("model"),
+                               "paused": slug in control.get("paused", [])})
+        return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
+                "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
+                "conflicts": conflicts, "new_on_main": new_on_main, "blocking_questions": blockers["blockers"], "raised_questions": [q for q in raised if q["state"] == "open"],
+                "notices": self.run["notices"][-50:]}
+
+    def timing(self, t):
+        """Seconds since the run picked the task up: its agents' by role, those it waited on the user (held, or left to them
+        before a rework), and the rest waiting (checks, merge, a free slot, the remote). `now` names the one still growing."""
+        end = t["final"]["at"] if t["final"] else self.clock()
+        agents = {}
+        for a in t.get("agents", []):
+            agents[a["role"]] = agents.get(a["role"], 0) + (a["ended"] or end) - a["started"]
+        user = t.get("user_seconds", 0) + (end - t["held_since"] if t.get("held_since") else 0)
+        total = end - t["started"]
+        now = None if t["final"] else t["agent"]["role"] if t["agent"] else "user" if t["held"] else "waiting"
+        return {"total": total, "agents": agents, "user": user, "waiting": max(0, total - sum(agents.values()) - user), "now": now}
+
+    def graph(self, queue, flight, held, done):
+        """The run's tasks and what they wait on, for the progress page: one node per task, an edge from each
+        prerequisite to the task that needs it."""
+        nodes = {}
+        for kind, items in (("done", done), ("flight", flight), ("held", held), ("queue", queue)):
+            for i in items:
+                state = i.get("state") if kind == "done" else i.get("step") if kind == "flight" else "held" if kind == "held" else i["waits"]
+                nodes[i["slug"]] = {"slug": i["slug"], "title": i["title"], "kind": kind, "state": state}
+        for slug in self.run["allowed"] or []:  # the queue lists only what could start now; the rest of the run waits behind it
+            info = self.list.get(slug)
+            if slug in nodes or not info or info["state"] not in ("todo", "tech-debt", "bug"):
+                continue
+            unmet = [p for p in info["after"] if self.list.get(p, {}).get("state") != "done"]
+            nodes[slug] = {"slug": slug, "title": info.get("title", ""), "kind": "queue", "state": "; ".join(f"prerequisite {p}" for p in unmet) or "waiting"}
+        edges = [[p, slug] for slug in nodes for p in self.list.get(slug, {}).get("after", []) if p in nodes]
+        return {"nodes": list(nodes.values()), "edges": edges}
+
+    def write_status(self):
+        self.store.write("status.json", self.status())
+
+    def finish_if_done(self):
+        if any(t["agent"] for _, t in self.tasks()):
+            return False
+        movable = [s for s, t in self.tasks() if not t["held"]]
+        if self.stopping():
+            for slug in movable:
+                t = self.run["tasks"][slug]
+                self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}" if t.get("merging")
+                              else "the run stopped before this task's next step")
+            return self.end("stopped")
+        if self.last_refresh is None:
+            return False  # a merge just made more ready, which only the next refresh sees
+        answered = [s for s, t in self.tasks() if t["held"] and self.questions.get(t["held"], {}).get("state") == "answered"]
+        if answered:
+            self.last_refresh = None  # takes them on at the next refresh
+            return False
+        if movable or self.pick():
+            return False
+        return self.end("done")
+
+    def end(self, how):
+        self.run["finished"] = {"at": self.clock(), "how": how}
+        escalations = sdd(self.orch, "escalations", check=False).stdout.strip().splitlines()
+        status = self.status()
+        with open(self.store.file("report.md"), "w") as f:
+            f.write(report(status, escalations[:1]))
+        self.store.write("status.json", status)
+        self.save()
+        git(self.repo, "worktree", "remove", "--force", self.orch, check=False)
+        self.notifier.ping(f"run {how}: {sum(1 for d in status['done'] if d['state'] == 'merged')} merged, {len(status['held'])} held")
+        return True
+
+    def loop(self):
+        while True:
+            if self.tick():
+                return
+            deadline = self.clock() + REFRESH_SECONDS
+            stamp = os.path.getmtime(self.store.file("control.json")) if os.path.exists(self.store.file("control.json")) else 0
+            while self.clock() < deadline:
+                time.sleep(POLL_SECONDS)
+                ended = [t for _, t in self.tasks() if t["agent"] and not self.runner.alive(t["agent"]["pid"])]
+                control = self.store.file("control.json")
+                if ended or (os.path.exists(control) and os.path.getmtime(control) != stamp):
+                    break
+
+
+def report(status, escalations):
+    lines = ["# Orchestrated run", ""]
+    lines += ["| Task | PR | Risk | State | Notes |", "|---|---|---|---|---|"]
+    for d in status["done"]:
+        lines.append(f"| {d['slug']} | {d['pr'] and '#' + str(d['pr']) or ''} | {d['risk'] or ''} | {d['state']}: {d['reason']} | {'; '.join(d['report'])} |")
+    for h in status["held"]:
+        lines.append(f"| {h['slug']} | #{h['pr']} | {h['risk'] or ''} | held on {h['question']} | {'; '.join(h['report'])} |")
+    for f in status["in_flight"]:
+        lines.append(f"| {f['slug']} | {f['pr'] and '#' + str(f['pr']) or ''} | {f['risk'] or ''} | in flight: {f['step']} | {'; '.join(f['report'])} |")
+    proposed = [line for d in status["done"] if d["state"] == "merged" for line in d["report"] if line.startswith("proposed=")]
+    if proposed:
+        lines += ["", "## Decisions awaiting acceptance", *[f"- {p.split('=', 1)[1]}" for p in proposed]]
+    skipped = [q for q in status["queue"] if q["waits"].startswith("needs")]
+    if skipped:
+        lines += ["", "## Skipped for their needs", *[f"- {q['slug']}: {q['waits']}" for q in skipped]]
+    if status.get("new_on_main"):
+        lines += ["", "## Added to main during the run (for the next one)", *[f"- {s}" for s in status["new_on_main"]]]
+    for target, info in status["targets"].items():
+        state = ("reached" if info["reached"] else f"paused, it {info['paused']}" if isinstance(info["paused"], str) else "paused" if info["paused"]
+                 else f"not reached, it {info['outside']['text']}" if info.get("outside") else "not reached")
+        holding = [f"{q['slug']} ({q['waits']})" for q in status["queue"] if q["target"] == target and q["waits"] != "next free slot"]
+        lines += ["", f"Target {target}: {state}." + (f" Held up by: {'; '.join(holding)}." if holding and not info["reached"] else "")]
+    if escalations:
+        lines += ["", f"Escalations: {escalations[0]}"]
+    if status["blocking_questions"]:
+        lines += ["", "## Questions holding up work"]
+        lines += [f"- {b['slug']}: {b['title']} (blocks {', '.join(b['blocks'])}; {b['downstream']} tasks behind)" for b in status["blocking_questions"]]
+    if status["raised_questions"]:
+        lines += ["", "## Questions raised during the run"]
+        lines += [f"- {q['slug']}: {q['title']} (blocks {', '.join(q['blocks']) or 'nothing'})" for q in status["raised_questions"]]
+    return "\n".join(lines) + "\n"
+
+
+# The progress page only reads `status.json`: changing the run goes through the commands.
+UI_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sdd orchestrate</title>
+<style>
+:root { --bg: #fafaf9; --fg: #1c1917; --muted: #78716c; --line: #e7e5e4; --card: #fff; --warn: #b45309; --ok: #15803d; --bad: #b91c1c; --run: #2563eb; }
+@media (prefers-color-scheme: dark) { :root { --bg: #1c1917; --fg: #f5f5f4; --muted: #a8a29e; --line: #44403c; --card: #292524; --warn: #f59e0b; --ok: #4ade80; --bad: #f87171; --run: #60a5fa; } }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; }
+h1 { font-size: 18px; margin: 0 0 4px; } h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 20px 0 6px; }
+.meta { color: var(--muted); } .blocking { border-left: 3px solid var(--warn); }
+table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
+td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; } th { border-top: 0; color: var(--muted); font-weight: 500; }
+.merged { color: var(--ok); } .dropped, .user { color: var(--bad); } code { font-size: 12px; }
+.wrap { overflow-x: auto; } ul { margin: 0; padding-left: 18px; }
+#graph { background: var(--card); border: 1px solid var(--line); padding: 8px; } #graph svg { display: block; }
+.node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; } .node text { fill: var(--fg); font-size: 12px; } .node .sub { fill: var(--muted); font-size: 11px; }
+.node.ready rect { stroke: var(--muted); } .node.flight rect { stroke: var(--run); stroke-width: 2.5; } .node.held rect { stroke: var(--warn); stroke-width: 2.5; }
+.node.merged rect { stroke: var(--ok); } .node.ended rect { stroke: var(--bad); } .node.blocked { opacity: .65; }
+.edge { fill: none; stroke: var(--muted); stroke-width: 1.2; opacity: .7; } #arrow path { fill: var(--muted); }
+.legend span { margin-right: 12px; } .legend i { display: inline-block; width: 10px; height: 10px; border: 2px solid; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+</style></head><body><main>
+<h1>sdd orchestrate</h1><div class="meta" id="head">loading…</div>
+<div id="alerts"></div>
+<h2>In flight</h2><div class="wrap"><table id="flight"></table></div>
+<h2>Graph</h2><div class="meta legend"><span><i style="border-color: var(--run)"></i>in flight</span><span><i style="border-color: var(--warn)"></i>held</span>
+<span><i style="border-color: var(--muted)"></i>next to start</span><span><i style="border-color: var(--line)"></i>waiting</span><span><i style="border-color: var(--ok)"></i>merged</span>
+<span><i style="border-color: var(--bad)"></i>ended otherwise</span></div><div class="wrap" id="graph"></div>
+<h2>Queue</h2><div class="wrap"><table id="queue"></table></div>
+<h2>Questions raised during the run</h2><ul id="raised"></ul>
+<h2>Done</h2><div class="wrap"><table id="done"></table></div>
+<h2>Agents</h2><div class="wrap"><table id="agents"></table></div>
+<h2>Notices</h2><ul id="notices"></ul>
+</main><script>
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const dur = s => { const m = Math.round(s / 60); return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + (m % 60) + " min"; };
+const ago = t => dur(Date.now() / 1000 - t);
+const when = t => new Date(t * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+// status.json is as old as the driver's last pass: the time since then goes to what is still going.
+const times = (x, at) => { const t = x.time; if (!t) return "";
+  const late = t.now ? Math.max(0, Date.now() / 1000 - at) : 0, agents = {...t.agents};
+  if (t.now && t.now !== "user" && t.now !== "waiting") agents[t.now] = (agents[t.now] || 0) + late;
+  const parts = Object.entries(agents).map(([r, s]) => r + " " + dur(s));
+  const user = t.user + (t.now === "user" ? late : 0), waiting = t.waiting + (t.now === "waiting" ? late : 0);
+  if (user) parts.push("on you " + dur(user));
+  parts.push("waiting " + dur(waiting));
+  return dur(t.total + late) + "<div class=meta>" + esc(parts.join(" · ")) + "</div>"; };
+const rows = (el, head, items, fn) => { el.innerHTML = "<tr>" + head.map(h => "<th>" + h + "</th>").join("") + "</tr>" +
+  (items.length ? items.map(fn).join("") : "<tr><td colspan=" + head.length + " class=meta>none</td></tr>"); };
+// Columns by depth (a task sits right of everything it waits on), each column ordered by its parents' rows to keep edges short.
+function drawGraph(el, g) {
+  if (!g || !g.nodes.length) { el.innerHTML = "<span class=meta>none</span>"; return; }
+  const parents = Object.fromEntries(g.nodes.map(n => [n.slug, []]));
+  g.edges.forEach(([a, b]) => parents[b].push(a));
+  const depth = {};
+  const deep = s => { if (!(s in depth)) { depth[s] = 0; depth[s] = parents[s].length ? 1 + Math.max(...parents[s].map(deep)) : 0; } return depth[s]; };
+  const cols = [];
+  g.nodes.forEach(n => (cols[deep(n.slug)] ||= []).push(n));
+  const pos = {}, W = 180, H = 42, GX = 56, GY = 12;
+  const mean = s => parents[s].length ? parents[s].reduce((t, p) => t + pos[p].y, 0) / parents[s].length : 0;
+  cols.forEach((col, x) => {
+    if (x) col.sort((a, b) => mean(a.slug) - mean(b.slug));
+    col.forEach((n, y) => pos[n.slug] = {x, y});
+  });
+  const px = p => p.x * (W + GX), py = p => p.y * (H + GY);
+  const width = cols.length * (W + GX) - GX + 2, height = Math.max(...cols.map(c => c.length)) * (H + GY) - GY + 2;
+  const cut = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
+  const sub = n => { const w = (n.state || "").split("; ");  // the arrows already say which prerequisites
+    return w.every(x => x.startsWith("prerequisite ")) ? "waits on " + w.length + (w.length > 1 ? " tasks" : " task") : n.state || ""; };
+  const kind = n => n.kind === "done" ? (n.state === "merged" ? "merged" : "ended") : n.kind === "queue" ? (n.state === "next free slot" ? "ready" : "blocked") : n.kind;
+  const edges = g.edges.map(([a, b]) => {
+    const x1 = px(pos[a]) + W + 1, y1 = py(pos[a]) + H / 2 + 1, x2 = px(pos[b]) - 1, y2 = py(pos[b]) + H / 2 + 1, m = (x1 + x2) / 2;
+    return "<path class=edge marker-end='url(#arrow)' d='M" + x1 + "," + y1 + " C" + m + "," + y1 + " " + m + "," + y2 + " " + x2 + "," + y2 + "'/>";
+  }).join("");
+  const nodes = g.nodes.map(n => { const p = pos[n.slug], x = px(p) + 1, y = py(p) + 1;
+    return "<g class='node " + kind(n) + "'><title>" + esc(n.slug + ": " + n.title + " (" + n.state + ")") + "</title><rect x=" + x + " y=" + y + " width=" + W +
+      " height=" + H + " rx=6 /><text x=" + (x + 8) + " y=" + (y + 17) + ">" + esc(cut(n.slug, 26)) + "</text><text class=sub x=" + (x + 8) + " y=" + (y + 33) + ">" +
+      esc(cut(sub(n), 30)) + "</text></g>"; }).join("");
+  el.innerHTML = "<svg width=" + width + " height=" + height + " viewBox='0 0 " + width + " " + height + "'><defs><marker id=arrow viewBox='0 0 8 8' refX=8 refY=4 " +
+    "markerWidth=7 markerHeight=7 orient=auto><path d='M0,0 L8,4 L0,8 z'/></marker></defs>" + edges + nodes + "</svg>";
+}
+async function load() {
+  let s; try { s = await (await fetch("/status.json")).json(); } catch { return; }
+  if (!s.settings) { document.getElementById("head").textContent = "no run yet"; return; }
+  const st = s.finished ? "finished (" + s.finished.how + ")" : s.stopping ? "stopping" : "running";
+  const targets = Object.entries(s.targets || {}).map(([t, i]) => t + (i.reached ? " ✓" : i.paused ? " (paused)" : i.outside ? " (outside the run)" : "")).join(", ");
+  const cmd = text => esc(text).replace(/`([^`]*)`/g, "<code>$1</code>");
+  // A target paused before pauses carried their reason has `paused: true`.
+  const why = (t, i) => typeof i.paused === "string" ? i.paused : "is paused: `sdd orchestrate continue --run " + s.run + " " + t + "` takes it on";
+  document.getElementById("head").textContent = "run " + s.run + " · " + st + " · merge=" + s.settings.merge + " · concurrency " + s.settings.concurrency + (targets ? " · targets: " + targets : "");
+  const alerts = [...s.held.map(h => "<b>" + esc(h.slug) + "</b> (#" + h.pr + ") is held on question <b>" + esc(h.question) + "</b>"),
+    ...s.blocking_questions.filter(b => !s.held.some(h => h.question === b.slug)).map(b => "question <b>" + esc(b.slug) + "</b> blocks " + esc(b.blocks.join(", ")) + ": " + esc(b.title)),
+    ...Object.entries(s.targets || {}).filter(([, i]) => i.paused && !i.reached).map(([t, i]) => "target <b>" + esc(t) + "</b> " + cmd(why(t, i))),
+    ...Object.entries(s.targets || {}).filter(([, i]) => i.outside && i.outside.blocking && !i.reached).map(([t, i]) => "target <b>" + esc(t) + "</b> " + cmd(i.outside.text))];
+  document.getElementById("alerts").innerHTML = alerts.length ? "<h2>Needs you</h2><table class=blocking>" + alerts.map(a => "<tr><td>" + a + "</td></tr>").join("") + "</table>" : "";
+  rows(document.getElementById("flight"), ["Task", "Step", "For", "Picked up", "In progress", "PR", "Model"], [...s.in_flight, ...s.held], f =>
+    "<tr><td>" + esc(f.slug) + "<div class=meta>" + esc(f.title) + "</div></td><td>" + (f.question ? "held on " + esc(f.question) : esc(f.step) + (f.round ? " r" + f.round : "") +
+    (f.paused ? " (paused)" : "")) + "</td><td>" + (f.since ? ago(f.since) : "") + "</td><td>" + when(f.picked) + "</td><td>" + times(f, s.at) + "</td><td>" +
+    (f.pr ? "#" + f.pr : "") + "</td><td>" + esc(f.question ? "" : f.model || "default") + "</td></tr>");
+  drawGraph(document.getElementById("graph"), s.graph);
+  rows(document.getElementById("queue"), ["Task", "Target", "Waits on"], s.queue, q =>
+    "<tr><td>" + esc(q.slug) + "<div class=meta>" + esc(q.title) + "</div></td><td>" + esc(q.target || "") + "</td><td>" + esc(q.waits) + "</td></tr>");
+  document.getElementById("raised").innerHTML = s.raised_questions.map(q => "<li><b>" + esc(q.slug) + "</b>: " + esc(q.title) + "</li>").join("") || "<li class=meta>none</li>";
+  rows(document.getElementById("done"), ["Task", "PR", "Risk", "Outcome", "Picked up", "Took"], s.done, d =>
+    "<tr><td>" + esc(d.slug) + "</td><td>" + (d.pr ? "#" + d.pr : "") + "</td><td>" + esc(d.risk || "") + "</td><td class=" + esc(d.state) + ">" + esc(d.state) + ": " + esc(d.reason) +
+    "</td><td>" + when(d.picked) + "</td><td>" + times(d, s.at) + "</td></tr>");
+  const agents = [...s.in_flight, ...s.held, ...s.done].flatMap(x => (x.agents || []).map(a => ({...a, slug: x.slug}))).sort((a, b) => b.started - a.started);
+  rows(document.getElementById("agents"), ["Task", "Agent", "Started", "Took", "Model", "Session"], agents, a =>
+    "<tr><td>" + esc(a.slug) + "</td><td>" + esc(a.role) + (a.round ? " r" + a.round : "") + "</td><td>" + when(a.started) + "</td><td>" +
+    (a.ended ? dur(a.ended - a.started) : "running " + ago(a.started)) + "</td><td>" + esc(a.model || "default") + "</td><td><code>" + esc(a.session) + "</code>" + (a.resumed ? " <span class=meta>(resumed)</span>" : "") + "</td></tr>");
+  document.getElementById("notices").innerHTML = s.notices.slice().reverse().map(n => "<li" + (n.blocking ? " class=blocking" : "") + ">" +
+    "<span class=meta>" + ago(n.at) + " ago</span> " + esc(n.text) + "</li>").join("") || "<li class=meta>none</li>";
+}
+load(); setInterval(load, 3000);
+</script></body></html>
+"""
+
+
+# --- the commands --------------------------------------------------------------------------------
+
+
+RUN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def repo_and_runs():
+    """The user's checkout and the directory with each run's state, one subdirectory per run."""
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel", "--git-common-dir"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Error("not in a git repository")
+    top, common = r.stdout.splitlines()
+    common = os.path.realpath(os.path.join(top, common))
+    # The user's checkout, not a worktree of it: the run's worktrees sit next to it.
+    repo = os.path.dirname(common) if os.path.basename(common) == ".git" else top
+    return repo, os.path.join(common, "sdd-orchestrate")
+
+
+def runs(base):
+    """The runs' names, the one started or resumed last at the end."""
+    found = []
+    with contextlib.suppress(FileNotFoundError):
+        for name in os.listdir(base):
+            path = os.path.join(base, name, "run.json")
+            if os.path.isfile(path):
+                found.append((os.path.getmtime(path), name))
+    return [name for _, name in sorted(found)]
+
+
+def run_state(base, name):
+    with open(os.path.join(base, name, "run.json")) as f:
+        return json.load(f) or {}
+
+
+def unfinished(base):
+    return [name for name in runs(base) if not run_state(base, name).get("finished")]
+
+
+def unfinished_states(base):
+    """(name, run.json) of each run that didn't end. A run started before runs had names keeps its state
+    directly in `base`, so no command reaches it; its name is None."""
+    found = []
+    for name in [None, *runs(base)]:
+        with contextlib.suppress(FileNotFoundError, ValueError):
+            with open(os.path.join(base, name or "", "run.json")) as f:
+                state = json.load(f) or {}
+            if not state.get("finished"):
+                found.append((name, state))
+    return found
+
+
+def resume_hint(base, name, state):
+    if name:
+        return f"`sdd orchestrate start --detach --run {name}` resumes it"
+    settings = state.get("settings") or {}
+    new = free_name(base, (settings.get("targets") or settings.get("slugs") or ["all"])[0])
+    files = " ".join(sorted(n for n in os.listdir(base) if n == "agents" or os.path.isfile(os.path.join(base, n))))
+    return (f"its state is directly in {base}, from before runs had names: `cd {base} && mkdir {new} && mv {files} {new}/`, "
+            f"then `sdd orchestrate start --detach --run {new}` resumes it")
+
+
+def pick_run(base, name):
+    """The run a command is about: the one named, else the only unfinished one, else the last one."""
+    known = runs(base)
+    if name:
+        if name not in known:
+            raise Error(f"no run {name}" + (f"; the runs are {', '.join(known)}" if known else ""))
+        return Store(os.path.join(base, name))
+    going = unfinished(base)
+    if len(going) > 1:
+        raise Error(f"several runs are going ({', '.join(going)}): name one with --run")
+    if not (going or known):
+        raise Error("no run yet: `sdd orchestrate start`")
+    return Store(os.path.join(base, (going or known)[-1]))
+
+
+def new_run_name(base, args):
+    if args.run:
+        if not RUN_NAME_RE.match(args.run):
+            raise Error(f"--run {args.run}: use lowercase kebab-case")
+        return args.run
+    return free_name(base, (args.target or args.slugs or ["all"])[0])
+
+
+def free_name(base, stem):
+    taken = set(os.listdir(base)) if os.path.isdir(base) else set()
+    name, n = stem, 2
+    while name in taken:
+        name, n = f"{stem}-{n}", n + 1
+    return name
+
+
+def free_port(start):
+    """The first port from `start` nothing listens on: each run serves its own page."""
+    for port in range(start, start + 20):
+        with contextlib.suppress(OSError), socket.socket() as s:
+            s.bind(("127.0.0.1", port))
+            return port
+    return None
+
+
+def parse_budget(text):
+    if text is None:
+        return None
+    m = re.fullmatch(r"(\d+)([hm]?)", text)
+    if not m:
+        raise Error(f"--budget {text}: give a number of tasks or a duration like 90m or 3h")
+    n, unit = int(m.group(1)), m.group(2)
+    return {"tasks": n} if not unit else {"seconds": n * (3600 if unit == "h" else 60)}
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def detach(cmd, cwd, log):
+    with open(log, "a") as out:
+        return subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True).pid
+
+
+def cmd_start(args):
+    repo, base = repo_and_runs()
+    name = new_run_name(base, args)
+    store = Store(os.path.join(base, name))
+    previous = store.read("run.json")
+    driver = Driver(repo, store, runner=ClaudeRunner(args.agent_command), notifier=Notifier(name))
+    if previous and not previous.get("finished"):
+        if alive(previous.get("pid")) and previous.get("pid") != os.getpid():
+            raise Error(f"run {name} is already going (pid {previous['pid']}); `sdd orchestrate status --run {name}` shows it")
+        print(f"resuming run {name} (its settings stand; `sdd orchestrate stop --run {name}` ends it)", file=sys.stderr)
+        driver.resume()
+    else:
+        if args.merge not in MERGE_POLICIES:
+            raise Error(f"--merge must be one of {', '.join(MERGE_POLICIES)}")
+        for other, state in unfinished_states(base):
+            if other != name and not alive(state.get("pid")):
+                print(f"run {other or '(unnamed)'} didn't end and its driver isn't running; this run leaves its tasks to it: {resume_hint(base, other, state)}",
+                      file=sys.stderr)
+        store.write("control.json", {})
+        for stale in ("status.json", "report.md"):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(store.file(stale))
+        # The flags, else the repo's `sdd-models:` line as the checkout the run starts from has it, else the built-in defaults.
+        models = {**DEFAULT_MODELS, **sdd_json(repo, "config")["models"],
+                  **{k: v for k, v in (("light", args.model_light), ("default", args.model_default), ("stronger", args.model_stronger)) if v}}
+        driver.start({"targets": args.target, "slugs": args.slugs, "concurrency": args.concurrency, "merge": args.merge, "approve": args.approve == "yes",
+                      "budget": parse_budget(args.budget), "replan_limit": args.replan_limit, "models": models})
+    port = free_port(args.ui_port) if args.ui_port else None
+    if args.ui_port and not port:
+        print(f"progress page not served (ports {args.ui_port} to {args.ui_port + 19} are taken); `sdd orchestrate ui --run {name} --port N` serves it", file=sys.stderr)
+    url = f"http://127.0.0.1:{port}/" if port else None
+    if args.detach:
+        # The run is set up and checked here, so a bad input fails in the caller's terminal; the
+        # detached child resumes it and outlives the session that launched it.
+        driver.run["pid"] = None
+        driver.save()
+        log = store.file("driver.log")
+        pid = detach([sys.executable, os.path.realpath(__file__), "start", "--run", name, "--ui-port", str(port or 0), "--agent-command", args.agent_command], repo, log)
+        print(f"run {name} started (pid {pid}); log {log}" + (f"; progress page {url}" if url else ""))
+        return
+    if url:
+        try:
+            server = serve(store, port)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        except OSError as e:
+            url = None
+            print(f"progress page not served (port {port}: {e.strerror}); `sdd orchestrate ui --run {name} --port N` serves it", file=sys.stderr)
+    driver.run["ui"] = url
+    print(f"run {name}: state in {store.dir}" + (f"; progress page {url}" if url else ""), file=sys.stderr)
+    driver.loop()
+    print(open(store.file("report.md")).read())
+
+
+def cmd_status(args):
+    _, base = repo_and_runs()
+    going = unfinished(base)
+    stores = [pick_run(base, args.run)] if args.run or args.json or len(going) <= 1 else [Store(os.path.join(base, n)) for n in going]
+    for store in stores:
+        print_status(store, args.json)
+
+
+def print_status(store, as_json):
+    name = os.path.basename(store.dir)
+    status = store.read("status.json")
+    if not status:
+        raise Error(f"run {name} has no status yet")
+    if as_json:
+        print(json.dumps(status))
+        return
+    state = ("finished: " + status["finished"]["how"] if status["finished"] else "stopping" if status["stopping"] else
+             "running" if alive(status["pid"]) else f"not running (`start --run {name}` resumes it)")
+    print(f"run {name} {state}; merge={status['settings']['merge']}, concurrency {status['settings']['concurrency']}"
+          + (f"; progress page {status['ui']}" if status.get("ui") and not status["finished"] else ""))
+    for f in status["in_flight"]:
+        print(f"  {f['slug']}\t{f['step']}{' r' + str(f['round']) if f['round'] else ''}\t{'#' + str(f['pr']) if f['pr'] else ''}{'  (paused)' if f['paused'] else ''}")
+    for h in status["held"]:
+        print(f"  {h['slug']}\theld on {h['question']}\t#{h['pr']}")
+    for q in status["queue"][:10]:
+        print(f"  next: {q['slug']}\t{q['waits']}")
+    for d in status["done"]:
+        print(f"  {d['slug']}\t{d['state']}: {d['reason']}")
+    for n in status["notices"][-5:]:
+        print(f"  {'!' if n['blocking'] else '-'} {n['text']}")
+
+
+def going_run(args):
+    _, base = repo_and_runs()
+    store = pick_run(base, args.run)
+    if (store.read("run.json") or {}).get("finished"):
+        raise Error(f"run {os.path.basename(store.dir)} is finished")
+    return store
+
+
+def control_cmd(fn):
+    def cmd(args):
+        going_run(args).update_control(lambda c: fn(c, args))
+    return cmd
+
+
+def set_stop(c, args):
+    c["stop"] = True
+    c["stop_now"] = c.get("stop_now") or args.now
+
+
+def set_pause(c, args):
+    c["paused"] = sorted(set(c.get("paused", [])) | {args.slug})
+
+
+def set_resume(c, args):
+    c["paused"] = [s for s in c.get("paused", []) if s != args.slug]
+
+
+def set_targets(c, args):
+    c["targets"] = args.slugs
+
+
+def set_continue(c, args):
+    c.setdefault("continue", []).append(args.target)
+
+
+def cmd_rework(args):
+    """Posts the user's review as the PR's next review round and asks for a run to take the PR on."""
+    repo, base = repo_and_runs()
+    for name, state in unfinished_states(base):
+        t = (state.get("tasks") or {}).get(args.slug)
+        if t and not t.get("final"):
+            hint = "" if alive(state.get("pid")) else f" (its driver isn't running: {resume_hint(base, name, state)})"
+            raise Error(f"{args.slug} is in flight in run {name or '(unnamed)'}{hint}: rework is for a PR no run is working on")
+    prs = host(repo, "pr-find", args.slug).stdout.split()
+    if len(prs) != 1:
+        raise Error(f"{args.slug}: {'no open PR' if not prs else 'several open PRs: ' + ', '.join(prs)}")
+    pr = prs[0]
+    r = sdd_json(repo, "--main", "round", args.slug, "--pr", pr)  # the user's checkout may be behind the task's claim
+    if r["next"] in ("fix", "final-fix"):
+        raise Error(f"PR #{pr} has a review no fix answered yet (round {r['round']}): rework it once that round is fixed")
+    rnd = r["round"] if r["next"] == "review" else r["round"] + 1
+    head = git(repo, "ls-remote", REMOTE, f"refs/heads/{args.slug}").stdout.split()
+    if not head:
+        raise Error(f"{args.slug}: no branch {args.slug} on {REMOTE}")
+    if args.file:
+        with open(args.file) as f:
+            text = f.read().strip()
+        count = max(1, len(re.findall(r"^(?:[-*]|\d+[.)])\s", text, re.M)))
+    else:
+        text, count = "\n".join(f"{i}. {m}" for i, m in enumerate(args.message, 1)), len(args.message)
+    body = (f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 outside=0 source=user -->\n"
+            f"## Review: {args.slug}, round {rnd}, by the user\n\n"
+            "Each finding is to be fixed: one that can't be done as asked, or looks wrong, is a hold, not a rejection (`role-fix.md`).\n\n"
+            f"{text}\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(body)
+    try:
+        cid = host(repo, "comment-post", pr, f.name).stdout.strip()
+    finally:
+        os.remove(f.name)
+    git(repo, "push", "-q", REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{rnd}")
+    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {rework_taker(repo, base, args.slug, pr)}")
+
+
+def rework_taker(repo, base, slug, pr):
+    """Who takes a sent-back PR on: the run holding its lock (on another machine, or one here that's gone,
+    since a going one here is refused above), else a going run here whose tasks include it."""
+    ref = f"{OWNER_REFS}{slug}"
+    sha = git(repo, "ls-remote", REMOTE, ref, check=False).stdout.split()[:1]
+    if sha:
+        git(repo, "fetch", "-q", "--no-write-fetch-head", REMOTE, ref, check=False)
+        holder = git(repo, "log", "-1", "--format=%s", sha[0], check=False).stdout.split(" ", 1)[0]
+        host_name, _, run_name = holder.rpartition(":")
+        who = f"run {run_name} on {host_name}" if run_name else "another run"
+        return f"{who} is working on PR #{pr} and takes your review on; if that run is gone, `git push {REMOTE} :{ref}` frees it"
+    going = [(n, s) for n, s in unfinished_states(base) if n and alive(s.get("pid"))]
+    covering = [n for n, s in going if run_covers(repo, s, slug)]
+    if covering:
+        return (f"run {covering[0]} takes it on at its next refresh" if len(covering) == 1 else
+                f"the first of runs {', '.join(covering)} to refresh takes it on")
+    others = f" ({', '.join(n for n, _ in going)} {'doesn' if len(going) == 1 else 'don'}'t)" if going else ""
+    return f"no going run covers {slug}{others}: `sdd orchestrate start --detach {slug}` takes it on"
+
+
+def run_covers(repo, state, slug):
+    """`Driver.covers` from a run's saved state, with the targets' plan as main has it now."""
+    targets = state.get("targets") or {}
+    if targets:
+        return any(slug in target_closure(repo, t) for t in targets)
+    return slug in (state.get("allowed") or [])
+
+
+def target_closure(repo, target):
+    try:
+        return sdd_json(repo, "--main", "ready", "--for", target).get("closure") or []
+    except Unreachable:
+        raise
+    except Failure:
+        return []  # removed from main: the run pauses it, so it covers nothing
+
+
+def cmd_report(args):
+    _, base = repo_and_runs()
+    store = pick_run(base, args.run)
+    if os.path.exists(store.file("report.md")):
+        print(open(store.file("report.md")).read())
+        return
+    status = store.read("status.json")
+    if not status:
+        raise Error("no run yet")
+    print(report(status, []))
+
+
+WAIT_ENDED, WAIT_NEEDS_YOU, WAIT_DRIVER_GONE = 0, 3, 4
+STARTING_SECONDS = 60  # a detached start leaves the run without a pid until its child resumes it
+
+
+def watch(store, since, sleep=time.sleep, clock=time.time, is_alive=alive):
+    """Waits until the run needs someone: a blocking notice after `since`, the run's end, or its driver gone
+    without ending it. Returns (exit code, lines to print), the lines ending with what to run next."""
+    name = os.path.basename(store.dir.rstrip(os.sep))
+    without_pid = None
+    while True:
+        run = store.read("run.json") or {}
+        notices = [n for n in run.get("notices", []) if n.get("blocking") and n["at"] > since]
+        lines = [f"- {describe_notice(run, n)}" for n in notices]
+        last = max([since] + [n["at"] for n in run.get("notices", [])])
+        rearm = f"next: sdd orchestrate wait --run {name} --since {last}"
+        if run.get("finished"):
+            return WAIT_ENDED, [f"run {name} {run['finished']['how']}", *lines, f"report: sdd orchestrate report --run {name}"]
+        if notices:
+            return WAIT_NEEDS_YOU, [f"run {name} needs you:", *lines, rearm]
+        pid = run.get("pid")
+        if pid is None:
+            without_pid = clock() if without_pid is None else without_pid
+            gone = clock() - without_pid > STARTING_SECONDS
+        else:
+            without_pid, gone = None, not is_alive(pid)
+        # The driver writes the run's end before it exits: read once more, so an ending isn't taken for a crash.
+        if gone and not (store.read("run.json") or {}).get("finished"):
+            log = store.file("driver.log")
+            tail = open(log, errors="replace").read().splitlines()[-20:] if os.path.exists(log) else ["(no driver.log)"]
+            return WAIT_DRIVER_GONE, [f"run {name}: its driver isn't running and the run didn't end. Last lines of {log}:",
+                                      *[f"  {t}" for t in tail], f"resume: sdd orchestrate start --detach --run {name}", rearm]
+        if not gone:
+            sleep(POLL_SECONDS)
+
+
+def describe_notice(run, n):
+    t = run.get("tasks", {}).get(n.get("slug") or "", {})
+    pr = t.get("pr")
+    return n["text"] + (f" (PR #{pr})" if pr and f"#{pr}" not in n["text"] else "")
+
+
+def cmd_wait(args):
+    _, base = repo_and_runs()
+    code, lines = watch(pick_run(base, args.run), time.time() if args.since is None else args.since)
+    print("\n".join(lines))
+    return code
+
+
+def cmd_ui(args):
+    _, base = repo_and_runs()
+    server = serve(pick_run(base, args.run), args.port)
+    print(f"http://127.0.0.1:{args.port}/", file=sys.stderr)
+    with contextlib.suppress(KeyboardInterrupt):
+        server.serve_forever()
+
+
+def serve(store, port):
+    page = UI_PAGE.encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/status.json":
+                body, kind = json.dumps(store.read("status.json") or {}).encode(), "application/json"
+            elif self.path == "/":
+                body, kind = page, "text/html; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="sdd orchestrate", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    run_help = "the run (default: the only one going, else the last one)"
+    s = sub.add_parser("start", help="start a run, or resume an unfinished one with --run; runs in the foreground until the run ends")
+    s.add_argument("slugs", nargs="*", metavar="SLUG", help="limit the run to these tasks (their `needs` don't skip them)")
+    s.add_argument("--run", metavar="NAME", help="the run's name: an unfinished run of that name resumes with its settings (default: a new run, "
+                   "named after the first target or task)")
+    s.add_argument("--target", nargs="+", action="extend", default=[], metavar="SLUG", help="targets in priority order: each with the tasks it waits on")
+    s.add_argument("--concurrency", type=int, default=1, help="tasks in flight at once (default 1)")
+    s.add_argument("--merge", default="none", help=f"merge PRs rated up to this risk: {', '.join(MERGE_POLICIES)} (default none)")
+    s.add_argument("--approve", choices=["yes", "no"], default="yes", help="approve PRs once their reviews pass (default yes)")
+    s.add_argument("--budget", help="stop picking after this many tasks, or after a duration (90m, 3h)")
+    s.add_argument("--replan-limit", type=int, default=REPLAN_LIMIT, help=f"tasks a target may gain during the run before it pauses (default {REPLAN_LIMIT})")
+    s.add_argument("--model-light", help=f"model for workers of tasks marked light (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['light']})")
+    s.add_argument("--model-default", help="model for the rest (default: the repo's `sdd-models:`, else the agent tool's own default)")
+    s.add_argument("--model-stronger", help=f"model from round 4 on (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['stronger']})")
+    s.add_argument("--agent-command", default=os.environ.get("SDD_AGENT_COMMAND", "claude"), help="the headless agent CLI (default claude)")
+    s.add_argument("--detach", action="store_true", help="set the run up, then leave it running in the background and return; output goes to driver.log in the run's state")
+    s.add_argument("--ui-port", type=int, default=UI_PORT, help=f"port of the progress page the run serves, or the next free one after it (default {UI_PORT}; 0: none)")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("status", help="where the run stands: in flight, held, next, done, recent notices (every run going, unless --run names one)")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("stop", help="pick nothing new and let in-flight agents finish their step; --now also stops them")
+    s.add_argument("--now", action="store_true")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=control_cmd(set_stop))
+
+    s = sub.add_parser("pause", help="start no further agent on this task")
+    s.add_argument("slug")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=control_cmd(set_pause))
+
+    s = sub.add_parser("resume", help="undo pause")
+    s.add_argument("slug")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=control_cmd(set_resume))
+
+    s = sub.add_parser("targets", help="replace the targets and their order")
+    s.add_argument("slugs", nargs="+")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=control_cmd(set_targets))
+
+    s = sub.add_parser("continue", help="resume a target paused on a significant re-plan, from its plan as it now stands")
+    s.add_argument("target")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=control_cmd(set_continue))
+
+    s = sub.add_parser("ui", help="serve a run's progress page on its own (a run serves it too, unless started with --ui-port 0)")
+    s.add_argument("--port", type=int, default=UI_PORT)
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=cmd_ui)
+
+    s = sub.add_parser("rework", help="send a PR no run is working on back to a fix worker with your review as its next round: "
+                       "every finding must be fixed, and a re-review follows")
+    s.add_argument("slug")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("-m", "--message", action="append", help="one finding; repeat for more")
+    g.add_argument("--file", help="the findings, one list item each")
+    s.set_defaults(fn=cmd_rework)
+
+    s = sub.add_parser("report", help="the end-of-run report (while running: as things stand)")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("wait", help=f"block until the run needs someone, print what and the command to run next; exits {WAIT_NEEDS_YOU} when "
+                       f"something needs you, {WAIT_DRIVER_GONE} when the driver stopped without ending the run, {WAIT_ENDED} when the run ended")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.add_argument("--since", type=float, metavar="TIME", help="report what happened after this time (default: now); "
+                   "each wait prints the value for the next one")
+    s.set_defaults(fn=cmd_wait)
+
+    args = p.parse_args()
+    try:
+        code = args.fn(args)
+        if code:
+            sys.exit(code)
+    except Error as e:
+        sys.exit(f"sdd orchestrate: {e}")
+
+
+if __name__ == "__main__":
+    main()

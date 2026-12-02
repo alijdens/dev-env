@@ -1,0 +1,3692 @@
+#!/usr/bin/env python3
+"""Manages a project's architecture decisions, business rules, tasks and task dependencies.
+
+See ai-workflow/features/sdd/docs/ for the workflow. A project opts in in one of two modes:
+  shared  a `sdd: <path>` line in the repo's AGENTS.md (or CLAUDE.md); <path> is
+          relative to the repo root and may point into a separate repo. Claims and releases
+          are PRs against that repo's main branch.
+  local   `git config --local sdd.root <path>`, for repos you don't own: the data
+          lives only on this machine and claims are plain file moves.
+The local config wins when both are present. `--dir <path>` overrides both, for data that lives
+anywhere else: shared mode if <path> is inside a git repo, local mode otherwise.
+
+Layout under the data root:
+  arch/YYYY-MM-DD-<slug>.md              architecture decision records (once accepted, edited only with the user's agreement)
+  rules/YYYY-MM-DD-<slug>.md             business rules, the same kind of record for product rules
+  specs/<slug>.md                        living descriptions of how things are, updated by PRs
+  tasks/{todo,in-progress,tech-debt,bug}/<slug>.md
+  tasks/done/YYYY-MM-DD/<slug>.md        grouped by the date `sdd done` ran
+  questions/{open,answered}/<slug>.md    open questions, linked to tasks and ADRs
+  ideas/{open,closed}/<slug>.md          ideas waiting for a planning session, by area
+
+A task's state is the directory its file is in, and its prerequisites are the `after:` list in
+its frontmatter, so each task is one self-contained file: branches that add or finish different
+tasks never touch the same file and merge cleanly. The dependency graph is derived from those
+files (`sdd render`); done tasks keep their `after:` as history. Questions work the same way:
+one file each, linked through `tasks:`/`arch:`/`rules:` frontmatter, and an open question that `blocks:`
+a task keeps it out of `sdd ready` like an unmet prerequisite. Ideas are never startable: they are
+input for a later planning session, ready to plan once the tasks in their `after:` are done.
+"""
+import argparse
+import contextlib
+import datetime
+import functools
+import io
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from collections import namedtuple
+
+MARKER_RE = re.compile(r"^sdd:\s*(\S+)\s*$", re.M)
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+RECORD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$")
+FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.S)
+OPEN_STATES = ("todo", "in-progress", "tech-debt", "bug")
+STARTABLE = ("todo", "tech-debt", "bug")
+QUESTION_STATES = ("open", "answered")
+IDEA_STATES = ("open", "closed")
+RECORD_STATUSES = ("proposed", "accepted", "superseded", "retired", "deprecated")
+LIVE_STATUSES = ("proposed", "accepted")
+ADR_MAX_LINES = 100
+CHECKS_SECTION = "Review checks"
+CHECKS_MAX = 10
+# Past these `sdd validate` points at maintenance.md: every worker and reviewer reads what they count.
+CHECKS_AREA_MAX = 20
+AMENDMENTS_MAX = 1
+# What `sdd brief` leaves out of an ADR unless `--full`: the Intent and Decision bind the work, the reasoning around them rarely does.
+ADR_FULL_ONLY = ("Context", "Alternatives considered", "Consequences")
+# Likewise for an answered question: the Question and Context were for whoever answered it.
+ANSWERED_FULL_ONLY = ("Question", "Context")
+# And for a dependent task: what it will need from this one is in its Goal and criteria, how it plans to build them isn't.
+DEPENDENT_FULL_ONLY = ("Notes",)
+# Inline markdown links; a target with a scheme, an anchor or an absolute path isn't a file next to the record.
+LINK_RE = re.compile(r"(\]\()([^)\s]+)")
+# What closes an inline link after its target: `)`, optionally after a title.
+LINK_END_RE = re.compile(r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)""")
+NOT_RELATIVE_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*:|#|/)")
+FENCE_RE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.S | re.M)
+CODE_SPAN_RE = re.compile(r"(`+)[^\n]*?\1")
+# Claude Code's Bash tool truncates output past about 30,000 characters; an agent then needs another turn to read it all.
+BRIEF_MAX = 28_000
+SUMMARY_MAX_LINES = 15
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md")
+LIST_KEYS = ("after", "arch", "rules", "spec", "uses", "needs", "tasks", "blocks", "revisit", "areas", "supersedes", "amends", "superseded-by", "amended-by", "into")
+LEGACY_STATUS_RE = re.compile(r"^- Status:\s*(.+?)\s*$", re.M)
+LEGACY_DATE_RE = re.compile(r"^- Date:\s*(\S+)\s*$", re.M)
+LOCAL_KEY = "sdd.root"
+REMOTE = "origin"
+TASK_TEMPLATE = """\
+---
+title: {title}
+after: [{after}]
+arch: [{arch}]
+rules: [{rules}]
+---
+
+## Goal
+
+## Acceptance criteria
+
+## Notes
+"""
+ADR_TEMPLATE = """\
+---
+title: {title}
+status: proposed
+date: {date}
+areas: [{areas}]
+supersedes: [{supersedes}]
+amends: [{amends}]
+---
+
+# {title}
+
+## Intent
+
+## Context
+
+## Decision
+
+## Alternatives considered
+
+## Consequences
+"""
+RULE_TEMPLATE = """\
+---
+title: {title}
+status: proposed
+date: {date}
+areas: [{areas}]
+supersedes: [{supersedes}]
+amends: [{amends}]
+---
+
+# {title}
+
+## Rule
+
+## Why
+
+## Questions it answers
+"""
+SPEC_TEMPLATE = """\
+---
+title: {title}
+areas: [{areas}]
+arch: [{arch}]
+rules: [{rules}]
+---
+
+# {title}
+"""
+# A component spec opens with what a task that only relies on the component reads (`uses:`), so it can skip the rest.
+COMPONENT_SPEC_SECTIONS = """
+## Summary
+"""
+# The planning session's agreed proposal: the target its tasks are implemented and reviewed against until the last
+# one is done. No review checks: what must hold later lives in component specs, ADRs and business rules.
+FEATURE_SPEC_SECTIONS = """
+## Goal
+
+## How it works
+
+## Shape
+"""
+# Architecture decisions and business rules are the same kind of record: dated, proposed then accepted, edited in
+# place once accepted only with the user's agreement, superseded by newer ones or retired into a spec, and cited from
+# the code that follows them.
+# They differ in what they hold and in how planning finds them: rules bind features in any area.
+Kind = namedtuple("Kind", "name label dir link opt cite template")
+ADR = Kind("adr", "architecture decision", "arch", "arch", "arch", "adr", ADR_TEMPLATE)
+RULE = Kind("rule", "business rule", "rules", "rules", "rule", "rule", RULE_TEMPLATE)
+KINDS = (ADR, RULE)
+CITE_RE = re.compile(r"\b(adr|rule):\s*(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)")
+CITE_MAX_BYTES = 2_000_000  # outside a repo only; `git grep` needs no bound
+RULES_LISTED = 15
+Record = namedtuple("Record", "kind path meta legacy")
+Spec = namedtuple("Spec", "path meta")
+
+QUESTION_TEMPLATE = """\
+---
+title: {title}
+tasks: [{tasks}]
+arch: [{arch}]
+rules: [{rules}]
+blocks: [{blocks}]
+asked: {date}
+---
+
+## Question
+
+## Context
+
+## Answer
+"""
+
+IDEA_TEMPLATE = """\
+---
+title: {title}
+areas: [{areas}]
+after: [{after}]
+tasks: [{tasks}]
+arch: [{arch}]
+rules: [{rules}]
+raised: {date}
+---
+
+## Idea
+
+## Context
+
+## Outcome
+"""
+
+# Project-level docs that planning and reviews read first. Each section's comment is the brief
+# the setup interview follows and `sdd doc check` fails while any of them is still in the file.
+PROJECT_DOCS = {
+    "goal": ("goal.md", 60, """\
+# Goal
+
+<!-- Why the project exists, not how it's built: no stack, architecture or feature list here.
+Under 60 lines. A newcomer reads it once and can tell whether a proposal serves the project. -->
+
+## Problem
+
+<!-- What is wrong or missing today, and for whom. Two to five sentences. -->
+
+## Users
+
+<!-- Who it is for, one line per kind of user, and who it is explicitly not for. -->
+
+## Goal
+
+<!-- What the project achieves for them, as an outcome, in one or two sentences. -->
+
+## Success
+
+<!-- How you would know it worked: observable, measurable where possible. Three to five bullets. -->
+
+## Non-goals
+
+<!-- What the project deliberately won't do, so nobody plans it in. Bullets. -->
+
+## Glossary
+
+<!-- Domain terms with their meaning here, one line each. Only terms a newcomer would misuse. -->
+"""),
+    "principles": ("principles.md", 80, """\
+# Principles
+
+<!-- Principles a reviewer can check a change against: imperative, one or two lines each, with the
+reason when it isn't obvious. At most about 15 in total, under 80 lines. Not here: decisions
+(those are ADRs), preferences without consequences, or a restatement of the goal. Write
+"None." under a section that has no rule, so it reads as decided rather than forgotten. -->
+
+## Stack and boundaries
+
+<!-- Languages, frameworks and services the project commits to, and what needs an ADR to add. -->
+
+## Compatibility
+
+<!-- What must keep working across changes: APIs, data formats, migrations, supported versions. -->
+
+## Security and privacy
+
+<!-- Rules for secrets, auth, personal data, and what must never leave the system. -->
+
+## Quality
+
+<!-- Testing expectations, performance or cost budgets, the review bar. -->
+
+## Definition of done
+
+<!-- What a change needs before it merges: tests, docs, migration, flags, rollout steps. -->
+"""),
+}
+GUIDANCE_RE = re.compile(r"<!--.*?-->", re.S)
+
+Task = namedtuple("Task", "state path date meta")
+Question = namedtuple("Question", "state path meta")
+Idea = namedtuple("Idea", "state path meta")
+
+
+class Error(Exception):
+    pass
+
+
+class Unreachable(Error):
+    """The remote or the host stayed out of reach through every retry: worth running again later, not a failure of the request."""
+
+
+# What git and gh print when the network failed, not the request. Same as bin/sdd-orchestrate's.
+NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error connecting to|connection (refused|reset|timed out|closed)|"
+                        r"network is unreachable|no route to host|temporary failure in name resolution|operation timed out|i/o timeout|"
+                        r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")
+EXIT_UNREACHABLE = 75  # EX_TEMPFAIL: the orchestrator and the role files tell it from a failed request by this code
+
+
+def retry_seconds():
+    # A blip (a laptop waking up, a Wi-Fi handover) passes within these. SDD_RETRY_SECONDS is for tests.
+    env = os.environ.get("SDD_RETRY_SECONDS")
+    return tuple(float(s) for s in env.split(",") if s) if env is not None else (5, 15, 30, 60, 60)
+
+
+def on_network(what, attempt):
+    """Runs `attempt()`, a command's CompletedProcess, again while it fails on the network; Unreachable once retries run out."""
+    for delay in (*retry_seconds(), None):
+        r = attempt()
+        out = (r.stdout or "") + (r.stderr or "")
+        if r.returncode == 0 or not NETWORK_RE.search(out):
+            return r
+        if delay is None:
+            raise Unreachable(f"{what}: out of reach after retrying for {round(sum(retry_seconds()))}s:\n{out.strip()}")
+        time.sleep(delay)
+
+
+def git(*args, cwd=None, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise Error(f"git {' '.join(args)} failed:\n{r.stderr.strip()}")
+    return r
+
+
+def net_git(*args, cwd=None, check=True):
+    """`git` for a command that reaches the remote."""
+    r = on_network(f"git {args[0]}", lambda: git(*args, cwd=cwd, check=False))
+    if check and r.returncode != 0:
+        raise Error(f"git {' '.join(args)} failed:\n{r.stderr.strip()}")
+    return r
+
+
+def toplevel(path="."):
+    r = git("rev-parse", "--show-toplevel", cwd=path, check=False)
+    if r.returncode != 0:
+        raise Error(f"not inside a git repository: {os.path.abspath(path)}")
+    return r.stdout.strip()
+
+
+def try_toplevel(path="."):
+    try:
+        return toplevel(path)
+    except Error:
+        return None
+
+
+def read_marker(repo):
+    for name in AGENT_FILES:
+        path = os.path.join(repo, name)
+        if os.path.isfile(path):
+            with open(path) as f:
+                m = MARKER_RE.search(f.read())
+            if m:
+                return m.group(1), name
+    return None, None
+
+
+def local_root(repo):
+    r = git("config", "--local", "--get", LOCAL_KEY, cwd=repo, check=False)
+    return r.stdout.strip() or None
+
+
+def find_project(override_dir=None):
+    if override_dir:
+        root = os.path.abspath(os.path.expanduser(override_dir))
+        if not os.path.isdir(root):
+            raise Error(f"no such directory: {root}")
+        return Project(root, "shared" if try_toplevel(root) else "local")
+    repo = toplevel()
+    local = local_root(repo)
+    if local:
+        return Project(os.path.normpath(os.path.join(repo, os.path.expanduser(local))), "local")
+    marker, _ = read_marker(repo)
+    if marker is None:
+        raise Error(f"project not initialized for the task workflow (no `sdd: <path>` line in {' or '.join(AGENT_FILES)}, no `git config {LOCAL_KEY}`)")
+    return Project(os.path.normpath(os.path.join(repo, marker)), "shared")
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def check_slug(slug):
+    if not SLUG_RE.match(slug):
+        raise Error(f"invalid slug {slug!r}: use lowercase kebab-case")
+
+
+# --- frontmatter ---------------------------------------------------------------------------
+
+
+def parse_frontmatter(text):
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return None
+    meta = {}
+    for line in m.group(1).splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        # Only known list keys are parsed as lists: a title like "[WIP] fix [x]" stays a string.
+        if k in LIST_KEYS:
+            if not (v.startswith("[") and v.endswith("]")):
+                raise Error(f"frontmatter field {k} must be a list like [a, b], got {v!r}")
+            v = [x.strip() for x in v[1:-1].split(",") if x.strip()]
+        meta[k] = v
+    return meta
+
+
+def frontmatter(path):
+    with open(path) as f:
+        meta = parse_frontmatter(f.read())
+    if meta is None:
+        raise Error(f"{path}: missing frontmatter")
+    return meta
+
+
+def set_meta(path, key, value):
+    """Sets a frontmatter field (lists as `[a, b]`), or removes it when value is None."""
+    with open(path) as f:
+        text = f.read()
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        raise Error(f"{path}: missing frontmatter")
+    rendered = None if value is None else (f"[{', '.join(value)}]" if isinstance(value, list) else str(value))
+    lines, done = [], False
+    for line in m.group(1).splitlines():
+        if line.split(":", 1)[0].strip() == key:
+            if rendered is not None and not done:
+                lines.append(f"{key}: {rendered}")
+                done = True
+            continue
+        lines.append(line)
+    if rendered is not None and not done:
+        lines.append(f"{key}: {rendered}")
+    with open(path, "w") as f:
+        f.write("---\n" + "\n".join(lines) + "\n---\n" + text[m.end():])
+
+
+def sections(path):
+    """Maps each `## heading` in the body to its text, stripped."""
+    with open(path) as f:
+        text = f.read()
+    m = FRONTMATTER_RE.match(text)
+    out, current = {}, None
+    for line in (text[m.end():] if m else text).splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            out[current] = []
+        elif current is not None:
+            out[current].append(line)
+    return {k: "\n".join(v).strip() for k, v in out.items()}
+
+
+# --- graph ---------------------------------------------------------------------------------
+
+
+class Graph:
+    def __init__(self, nodes=None, edges=None):
+        self.nodes = set(nodes or ())
+        self.edges = set(edges or ())  # (prereq, task)
+
+    @classmethod
+    def from_tasks(cls, tasks):
+        g = cls(tasks)
+        for slug, t in tasks.items():
+            g.edges.update((p, slug) for p in t.meta.get("after") or [])
+        return g
+
+    def prereqs(self, slug):
+        return sorted(a for a, b in self.edges if b == slug)
+
+    def dependents(self, slug):
+        return sorted(b for a, b in self.edges if a == slug)
+
+    def find_cycle(self):
+        adj = {n: [] for n in self.nodes}
+        for a, b in self.edges:
+            adj.setdefault(a, []).append(b)
+            adj.setdefault(b, [])
+        color, stack = {}, []
+
+        def visit(n):
+            color[n] = 1
+            stack.append(n)
+            for m in sorted(adj[n]):
+                if color.get(m) == 1:
+                    return stack[stack.index(m):] + [m]
+                if m not in color:
+                    c = visit(m)
+                    if c:
+                        return c
+            stack.pop()
+            color[n] = 2
+            return None
+
+        for n in sorted(adj):
+            if n not in color:
+                c = visit(n)
+                if c:
+                    return c
+        return None
+
+
+
+# --- project -------------------------------------------------------------------------------
+
+
+class Project:
+    def __init__(self, root, mode="shared"):
+        self.root = root
+        self.mode = mode
+        self.tasks_dir = os.path.join(root, "tasks")
+        self.questions_dir = os.path.join(root, "questions")
+        self.ideas_dir = os.path.join(root, "ideas")
+
+    def state_dirs(self):
+        yield from (os.path.join(self.tasks_dir, s) for s in OPEN_STATES)
+        yield from (os.path.join(self.questions_dir, s) for s in QUESTION_STATES)
+        yield from (os.path.join(self.ideas_dir, s) for s in IDEA_STATES)
+
+    def ensure_dirs(self):
+        # Without a placeholder, moving the last file out of a state dir looks like a directory
+        # rename to git, and merges then move files that other branches added there.
+        for d in self.state_dirs():
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, ".gitkeep"), "a").close()
+
+    def question_files(self):
+        """Yields (slug, state, path)."""
+        for state in QUESTION_STATES:
+            d = os.path.join(self.questions_dir, state)
+            if os.path.isdir(d):
+                for name in sorted(os.listdir(d)):
+                    if name.endswith(".md"):
+                        yield name[:-3], state, os.path.join(d, name)
+
+    def questions(self):
+        """Maps slug -> Question. Duplicates are reported by `validate`; last one wins here."""
+        return {slug: Question(state, path, frontmatter(path)) for slug, state, path in self.question_files()}
+
+    def get_question(self, slug, questions=None):
+        q = (questions if questions is not None else self.questions()).get(slug)
+        if not q:
+            raise Error(f"unknown question: {slug}")
+        return q
+
+    def idea_files(self):
+        """Yields (slug, state, path)."""
+        for state in IDEA_STATES:
+            d = os.path.join(self.ideas_dir, state)
+            if os.path.isdir(d):
+                for name in sorted(os.listdir(d)):
+                    if name.endswith(".md"):
+                        yield name[:-3], state, os.path.join(d, name)
+
+    def ideas(self):
+        """Maps slug -> Idea. Duplicates are reported by `validate`; last one wins here."""
+        return {slug: Idea(state, path, frontmatter(path)) for slug, state, path in self.idea_files()}
+
+    def task_files(self):
+        """Yields (slug, state, path, done_date)."""
+        for state in OPEN_STATES:
+            d = os.path.join(self.tasks_dir, state)
+            if os.path.isdir(d):
+                for name in sorted(os.listdir(d)):
+                    if name.endswith(".md"):
+                        yield name[:-3], state, os.path.join(d, name), None
+        done = os.path.join(self.tasks_dir, "done")
+        if os.path.isdir(done):
+            for date in sorted(os.listdir(done)):
+                d = os.path.join(done, date)
+                if os.path.isdir(d):
+                    for name in sorted(os.listdir(d)):
+                        if name.endswith(".md"):
+                            yield name[:-3], "done", os.path.join(d, name), date
+
+    def tasks(self):
+        """Maps slug -> Task. Duplicates are reported by `validate`; last one wins here."""
+        if not os.path.isdir(self.tasks_dir):
+            raise Error(f"missing {self.tasks_dir} (run `sdd init`?)")
+        return {slug: Task(state, path, date, frontmatter(path)) for slug, state, path, date in self.task_files()}
+
+    def get(self, slug, tasks=None):
+        t = (tasks if tasks is not None else self.tasks()).get(slug)
+        if not t:
+            raise Error(f"unknown task: {slug}")
+        return t
+
+    def records(self, kind):
+        """Maps name -> Record of one kind; ADRs from before frontmatter are parsed from their heading and bullets."""
+        d = os.path.join(self.root, kind.dir)
+        if not os.path.isdir(d):
+            return {}
+        return {n[:-3]: Record(kind, os.path.join(d, n), *record_meta(os.path.join(d, n))) for n in sorted(os.listdir(d)) if n.endswith(".md")}
+
+    def all_records(self):
+        """ADRs and business rules by name: names are unique across kinds (`validate` checks)."""
+        return {name: r for kind in KINDS for name, r in self.records(kind).items()}
+
+    def specs(self):
+        d = os.path.join(self.root, "specs")
+        if not os.path.isdir(d):
+            return {}
+        return {n[:-3]: Spec(os.path.join(d, n), frontmatter(os.path.join(d, n))) for n in sorted(os.listdir(d)) if n.endswith(".md")}
+
+    def move(self, path, dest_dir):
+        self.ensure_dirs()
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, os.path.basename(path))
+        os.rename(path, dest)
+        # `sdd done` moves a task one folder deeper (done/<date>/), which breaks the links its body was written with.
+        if os.path.abspath(os.path.dirname(path)) != os.path.abspath(dest_dir):
+            with open(dest) as f:
+                text = f.read()
+            src_dir = os.path.dirname(path)
+            moved = retarget(text, lambda target: relocated(target, src_dir, dest_dir))
+            if moved != text:
+                with open(dest, "w") as f:
+                    f.write(moved)
+        return dest
+
+
+class RevProject(Project):
+    """The tasks and questions of a data root as a commit has them, read from git's objects in two calls instead of
+    from a worktree: `sdd blockers --main` reads nothing else, and the sdd-decisions plugin runs it every minute."""
+
+    def __init__(self, proj, repo, rev):
+        super().__init__(proj.root, proj.mode)
+        rel = os.path.relpath(proj.root, repo)
+        listed = git("ls-tree", "-r", "-z", "--name-only", rev, "--", f"{rel}/tasks", f"{rel}/questions", cwd=repo).stdout
+        paths = sorted(p for p in listed.split("\0") if p.endswith(".md"))
+        r = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, capture_output=True,
+                           input="".join(f"{rev}:{p}\n" for p in paths).encode())
+        if r.returncode != 0:
+            raise Error(f"git cat-file failed:\n{r.stderr.decode().strip()}")
+        self.texts, out, i = {}, r.stdout, 0
+        for p in paths:  # each object is "<sha> blob <size>\n<size bytes>\n"
+            header_end = out.index(b"\n", i)
+            size = int(out[i:header_end].split()[2])
+            self.texts[os.path.join(proj.root, os.path.relpath(p, rel))] = out[header_end + 1:header_end + 1 + size].decode()
+            i = header_end + 2 + size
+
+    def files_under(self, top):
+        """(path, path parts under `top`) of the files read."""
+        for path in self.texts:
+            if path.startswith(top + os.sep):
+                yield path, os.path.relpath(path, top).split(os.sep)
+
+    def meta(self, path):
+        meta = parse_frontmatter(self.texts[path])
+        if meta is None:
+            raise Error(f"{path}: missing frontmatter")
+        return meta
+
+    # Both in task_files() and question_files() order, so a duplicate slug resolves the same way.
+    def tasks(self):
+        files = []
+        for path, parts in self.files_under(self.tasks_dir):
+            if len(parts) == 2 and parts[0] in OPEN_STATES:
+                files.append(((OPEN_STATES.index(parts[0]), "", parts[1]), parts[1][:-3], parts[0], path, None))
+            elif len(parts) == 3 and parts[0] == "done":
+                files.append(((len(OPEN_STATES), parts[1], parts[2]), parts[2][:-3], "done", path, parts[1]))
+        return {slug: Task(state, path, date, self.meta(path)) for _, slug, state, path, date in sorted(files)}
+
+    def questions(self):
+        found = sorted(((QUESTION_STATES.index(parts[0]), parts[1][:-3], parts[0], path) for path, parts in self.files_under(self.questions_dir)
+                        if len(parts) == 2 and parts[0] in QUESTION_STATES))
+        return {slug: Question(state, path, self.meta(path)) for _, slug, state, path in found}
+
+
+class Loaded:
+    """The data root read once and the briefs' parts rendered once, for commands that build many briefs."""
+
+    def __init__(self, proj):
+        self.proj = proj
+        self.rendered = {}
+        self.checks = {}
+
+    @functools.cached_property
+    def tasks(self):
+        return self.proj.tasks()
+
+    @functools.cached_property
+    def questions(self):
+        return self.proj.questions()
+
+    @functools.cached_property
+    def specs(self):
+        return self.proj.specs()
+
+    @functools.cached_property
+    def records(self):
+        return self.proj.all_records()
+
+    @functools.cached_property
+    def graph(self):
+        return Graph.from_tasks(self.tasks)
+
+    def review_checks(self, path):
+        if path not in self.checks:
+            self.checks[path] = review_checks(path)[0]
+        return self.checks[path]
+
+
+def without_code(text):
+    """`text` with fenced blocks and code spans blanked, so code like `f[a](b)` isn't read as a link."""
+    blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))
+    return CODE_SPAN_RE.sub(blank, FENCE_RE.sub(blank, text))
+
+
+def escaped(text, i):
+    """Whether the character at `i` is escaped by an odd run of backslashes before it."""
+    n = i
+    while n and text[n - 1] == "\\":
+        n -= 1
+    return (i - n) % 2 == 1
+
+
+def relative_links(text, plain=None):
+    """The matches of each relative inline link outside code (`plain`: `text` with code blanked, if at hand); group 2 is
+    its target. An escaped `\\]` is text, not the end of a label."""
+    outside = {m.start() for m in LINK_RE.finditer(without_code(text) if plain is None else plain)}
+    return [m for m in LINK_RE.finditer(text) if m.start() in outside and not escaped(text, m.start()) and not NOT_RELATIVE_RE.match(m.group(2))]
+
+
+def link_targets(text):
+    """(target, file part) of each relative inline link outside code."""
+    for m in relative_links(text):
+        yield m.group(2), m.group(2).partition("#")[0]
+
+
+def retarget(text, fn):
+    """`text` with the target of each relative inline link outside code replaced by `fn(target)`."""
+    out, last = [], 0
+    for m in relative_links(text):
+        out += [text[last:m.start(2)], fn(m.group(2))]
+        last = m.end(2)
+    return "".join(out) + text[last:]
+
+
+def label_start(text):
+    """Where the `[` opening the link label that `text` ends in is, or None: brackets nest, and a label never spans a
+    blank line."""
+    depth = 0
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] == "\n" and not text[text.rfind("\n", 0, i) + 1:i].strip():
+            return None
+        if escaped(text, i):
+            continue
+        if text[i] == "[" and not depth:
+            return i
+        depth += {"]": 1, "[": -1}.get(text[i], 0)
+    return None
+
+
+def drop_links(text, drop):
+    """`text` with each relative inline link outside code whose target `drop(target)` accepts replaced by its text, and
+    the targets it dropped. A link inside a dropped one's label is dropped first, so nested ones leave only text."""
+    plain = without_code(text)
+    out, out_plain, last, dropped = "", "", 0, []
+    for m in relative_links(text, plain):
+        close = LINK_END_RE.match(text, m.end(2))
+        if m.start() < last or not close or not drop(m.group(2)):
+            continue
+        # Searched in what was already rewritten, so an outer link finds the label an inner one left.
+        head, head_plain = out + text[last:m.start()], out_plain + plain[last:m.start()]
+        start = label_start(head_plain)
+        if start is None:
+            # No label: not a link to a reader, but `validate` reads the target as one.
+            out, out_plain = head, head_plain
+        else:
+            begin = start - 1 if start and head_plain[start - 1] == "!" else start
+            out, out_plain = head[:begin] + head[start + 1:], head_plain[:begin] + head_plain[start + 1:]
+        last = close.end()
+        dropped.append(m.group(2))
+    return out + text[last:], dropped
+
+
+def relocated(target, src_dir, dest_dir):
+    path, sep, fragment = target.partition("#")
+    return os.path.relpath(os.path.normpath(os.path.join(src_dir, path)), dest_dir) + sep + fragment
+
+
+def record_meta(path):
+    """Returns (meta, legacy): legacy ADRs have `# title` and `- Status:`/`- Date:` bullets instead of frontmatter."""
+    with open(path) as f:
+        text = f.read()
+    meta = parse_frontmatter(text)
+    if meta is not None:
+        return meta, False
+    title = next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), "")
+    status = (LEGACY_STATUS_RE.search(text) or [None, "accepted"])[1]
+    date = (LEGACY_DATE_RE.search(text) or [None, ""])[1]
+    meta = {"title": title, "status": status, "date": date}
+    if status.startswith("superseded by "):
+        meta["status"], meta["superseded-by"] = "superseded", [status[len("superseded by "):].strip()]
+    return meta, True
+
+
+def record_body(text):
+    """The part of an accepted record that changes only with the user's agreement: everything but the frontmatter,
+    `## Errata` and `## Review checks`.
+
+    Review checks are how reviewers verify the decision or rule holds, so they may grow as reviews learn, unlike it.
+    """
+    m = FRONTMATTER_RE.match(text)
+    body = text[m.end():] if m else text
+    return re.sub(rf"^## (Errata|{CHECKS_SECTION})\n.*?(?=^## |\Z)", "", body, flags=re.S | re.M).strip()
+
+
+def frozen_wording(text):
+    """`record_body` with the targets of relative links left out: such a link is history, so pointing one where its
+    file moved changes no decision. A URL is part of the wording."""
+    return retarget(record_body(text), lambda target: "")
+
+
+def review_checks(path):
+    """The bullets of a `## Review checks` section (indented lines continue the previous one), and the lines that are neither."""
+    bullets, prose = [], []
+    for line in sections(path).get(CHECKS_SECTION, "").splitlines():
+        if line.startswith("- "):
+            bullets.append(line)
+        elif line.startswith(" ") and bullets:
+            bullets[-1] += "\n" + line
+        elif line.strip():
+            prose.append(line)
+    return bullets, prose
+
+
+def record_refs(records, kind, tasks, specs):
+    """How many tasks and specs link each record: the most referenced ADRs are the project's foundations."""
+    refs = {name: 0 for name in records}
+    for items in (tasks.values(), specs.values()):
+        for item in items:
+            for a in item.meta.get(kind.link) or []:
+                if a in refs:
+                    refs[a] += 1
+    return refs
+
+
+def task_specs(meta):
+    """The specs a task links, whole (`spec:`) or through their summary (`uses:`)."""
+    return (meta.get("spec") or []) + [s for s in meta.get("uses") or [] if s not in (meta.get("spec") or [])]
+
+
+def linked_records(meta):
+    """The ADRs and business rules a task, spec, question or idea links."""
+    return [name for kind in KINDS for name in meta.get(kind.link) or []]
+
+
+def in_force(records, names):
+    """The records `names` link to, each followed by the ones that changed it since: its amendments, recursively,
+    or, once it is superseded, only its successors, which state what holds. A decision is read with every change to
+    it, or a worker follows one that no longer holds. A retired record has none, and an amendment the record
+    restated (superseded by it) is left out: the record already says it.
+
+    Yields (name, via) in reading order: via is None for a name in `names` (unknown ones included, not followed),
+    else (relation, the record it relates to). A record linked in `names` is read at its own place, never as a follower.
+    Depth first with a stack of its own: a chain of changes can be longer than Python's recursion limit."""
+    seen, stack = set(), [iter([(name, None) for name in names])]
+    while stack:
+        name, via = next(stack[-1], (None, None))
+        if name is None:
+            stack.pop()
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        yield name, via
+        r = records.get(name)
+        if r is None or r.meta.get("status") == "retired":
+            continue
+        # Superseded with no successor left (it was deleted): no longer in force, and nothing follows it.
+        key, relation = ("superseded-by", "supersedes") if r.meta.get("status") == "superseded" else ("amended-by", "amends")
+        stack.append(iter([(x, (relation, name)) for x in r.meta.get(key) or []
+                           if x in records and x not in names and not (key == "amended-by" and name in (records[x].meta.get("superseded-by") or []))]))
+
+
+def consolidation_candidates(adrs, tasks):
+    """Accepted ADRs that live amendments change, directly or through each other, most amended first:
+    (name, own, shared, live tasks linking any of them). Own amendments change only this ADR, so restating it in place
+    supersedes them; shared ones also change others and stay in force for them (maintenance.md).
+    Superseded records are left out: a restated record already took them in. So are legacy ones, which have no
+    frontmatter to record a successor in."""
+    live = {n: r for n, r in adrs.items() if r.meta.get("status") in LIVE_STATUSES and not r.legacy}
+    parents = {n: [p for p in r.meta.get("amends") or [] if p in live] for n, r in live.items()}
+    roots, visiting = {}, set()
+
+    def roots_of(n):
+        # Iterative, since an `amends` chain can be longer than Python's recursion limit; a parent still being visited
+        # is an `amends` cycle and counts as having no roots.
+        stack = [n]
+        while stack:
+            x = stack[-1]
+            if x in roots:
+                stack.pop()
+            elif x not in visiting:
+                visiting.add(x)
+                stack += [p for p in parents[x] if p not in roots and p not in visiting]
+            else:
+                roots[x] = {x} if not parents[x] else set().union(*(roots.get(p, set()) for p in parents[x]))
+                stack.pop()
+        return roots[n]
+
+    found = {}
+    for n in live:
+        if parents[n]:
+            for root in roots_of(n):
+                own, shared = found.setdefault(root, ([], []))
+                (own if len(roots_of(n)) == 1 else shared).append(n)
+    out = []
+    for root, (own, shared) in found.items():
+        if live[root].meta.get("status") != "accepted":
+            continue
+        chain = {root, *own, *shared}
+        linked = sum(1 for t in tasks.values() if t.state != "done" and chain & set(t.meta.get(ADR.link) or []))
+        out.append((root, own, shared, linked))
+    return sorted(out, key=lambda c: (-len(c[1]) - len(c[2]), c[0]))
+
+
+def stale_question(q, tasks):
+    """An open question whose linked tasks are all done: the work it was raised on shipped without it.
+    A deferred one is waiting on other work, not forgotten."""
+    linked = (q.meta.get("tasks") or []) + (q.meta.get("blocks") or [])
+    return (q.state == "open" and bool(linked) and not deferred(q, tasks)
+            and all(tasks.get(s, Task(None, None, None, {})).state == "done" for s in linked))
+
+
+def check_areas(areas):
+    """Fails on an area that can't be written into a frontmatter list and read back as itself."""
+    for a in areas:
+        if not a.strip() or any(c in a for c in ",[]\n\r"):
+            raise Error(f"invalid area {a!r}: an area is a non-empty path without commas, brackets or newlines")
+
+
+def retired_as(meta):
+    into = meta.get("into") or []
+    return f"a detail, now described in {'spec' if len(into) == 1 else 'specs'} {', '.join(into)}" if into else "no longer in force"
+
+
+def warn_amended(records, old, amended_by):
+    live = [x for x in amended_by if x not in records or records[x].meta.get("status") in LIVE_STATUSES]
+    print(f"warning: {old} now has {len(live)} amendments: a decision split over several records is read with all of them; "
+          f"when this change refines {old}, restate {old} in place instead (planning.md, \"Changing a record\")", file=sys.stderr)
+
+
+def require_records(proj, args):
+    """Fails on an `--arch`/`--rule` name that isn't a record of that kind."""
+    for kind in KINDS:
+        known = proj.records(kind)
+        for name in getattr(args, kind.opt):
+            if name not in known:
+                raise Error(f"unknown {kind.label}: {name}")
+
+
+def link_fields(args):
+    return {kind.link: ", ".join(getattr(args, kind.opt)) for kind in KINDS}
+
+
+def area_matches(wanted, areas):
+    """`backend` matches `backend` and `backend/auth`: area paths go from generic to specific."""
+    return any(a == w or a.startswith(w + "/") for w in wanted for a in areas)
+
+
+def claim_stamp(repo):
+    # Unique per claim, so two claim PRs for the same task write different content to the same
+    # file and the second one conflicts once the first is merged, instead of merging cleanly.
+    who = git("config", "user.email", cwd=repo, check=False).stdout.strip() if repo else ""
+    who_part = f" {who}" if who else ""
+    return f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}{who_part} {os.urandom(3).hex()}"
+
+
+def unmet(g, slug, tasks):
+    return [p for p in g.prereqs(slug) if tasks.get(p, Task(None, None, None, {})).state != "done"]
+
+
+def open_blockers(questions, slug):
+    return sorted(q for q, v in questions.items() if v.state == "open" and slug in (v.meta.get("blocks") or []))
+
+
+def unaccepted(records, meta):
+    """The proposed records a task's brief would read: what they decide isn't agreed yet, so building on it may be redone."""
+    return [name for name, _ in in_force(records, linked_records(meta)) if name in records and records[name].meta.get("status") == "proposed"]
+
+
+def not_ready(g, slug, tasks, questions, records):
+    """Why a task can't start: unmet prerequisites, open blocking questions and proposed records, for messages."""
+    return (unmet(g, slug, tasks) + [f"question {q}" for q in open_blockers(questions, slug)]
+            + [f"proposed {r} (`sdd accept`)" for r in unaccepted(records, tasks[slug].meta)])
+
+
+def check_dag(tasks):
+    cycle = Graph.from_tasks(tasks).find_cycle()
+    if cycle:
+        raise Error("dependency cycle: " + " -> ".join(cycle))
+
+
+def downstream(g, slugs):
+    """The given tasks plus everything that transitively depends on them."""
+    seen, stack = set(), list(slugs)
+    while stack:
+        s = stack.pop()
+        if s not in seen:
+            seen.add(s)
+            stack.extend(g.dependents(s))
+    return seen
+
+
+# --- PRs against main ----------------------------------------------------------------------
+
+
+def default_branch(repo):
+    r = git("symbolic-ref", "--short", f"refs/remotes/{REMOTE}/HEAD", cwd=repo, check=False)
+    if r.returncode == 0:
+        return r.stdout.strip().split("/", 1)[1]
+    # origin/HEAD only exists after a clone; `git remote add` leaves it unset, so ask the remote.
+    r = git("ls-remote", "--symref", REMOTE, "HEAD", cwd=repo, check=False)
+    m = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", r.stdout, re.M)
+    return m.group(1) if m else "main"
+
+
+def open_pr(proj, branch, title, body, mutate, create_pr=True):
+    """Applies `mutate(Project, repo)` on top of the remote main branch and opens a PR with it.
+
+    Runs in a throwaway worktree, so it works with a dirty checkout and never touches the
+    caller's branch. `branch` is deterministic per task and pushed without force, so a
+    concurrent claim of the same task fails at push time rather than at merge time.
+    """
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(proj.root, repo)
+    base = default_branch(repo)
+    net_git("fetch", REMOTE, base, cwd=repo)
+    tmp = tempfile.mkdtemp(prefix="tasks-")
+    try:
+        git("worktree", "add", "--detach", tmp, f"{REMOTE}/{base}", cwd=repo)
+        mutate(Project(os.path.join(tmp, rel), proj.mode), repo)
+        git("add", "-A", "--", rel, cwd=tmp)
+        git("commit", "-m", title, cwd=tmp)
+        r = net_git("push", REMOTE, f"HEAD:refs/heads/{branch}", cwd=tmp, check=False)
+        if r.returncode != 0:
+            raise Error(f"could not push {branch} (an open PR from that branch may already exist):\n{r.stderr.strip()}")
+        return create_pr_for(base, branch, title, body, tmp) if create_pr else f"pushed {branch}"
+    finally:
+        git("worktree", "remove", "--force", tmp, cwd=repo, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def create_pr_for(base, branch, title, body, cwd):
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(body)
+    try:
+        return host("pr-create", base, branch, title, f.name, cwd=cwd).strip().splitlines()[-1]
+    except Unreachable:
+        raise
+    except Error as e:
+        raise Error(f"pushed {branch} but opening its PR failed: {e}") from None
+    finally:
+        os.remove(f.name)
+
+
+def porcelain(repo, rel):
+    """Uncommitted changes under `rel` as (status, path) pairs, one per file, renames shown as delete plus add."""
+    out = git("status", "--porcelain=v1", "-uall", "--no-renames", "-z", "--", rel, cwd=repo).stdout
+    return [(e[:2], e[3:]) for e in out.split("\0") if e]
+
+
+def sync_with_main(repo, base, rel):
+    """Drops uncommitted changes under `rel` that already match the remote main branch and fast-forwards
+    the checkout when nothing else stands in the way. Returns the paths it kept because they differ.
+
+    A session that ships its work through a worktree, or pulls a merged file in by hand, leaves the
+    checkout with changes identical to main; `stale` then fails although nothing would be lost.
+    """
+    target = f"{REMOTE}/{base}"
+    kept = []
+    for _, path in porcelain(repo, rel):
+        full = os.path.join(repo, path)
+        on_main = git("rev-parse", "--verify", "--quiet", f"{target}:{path}", cwd=repo, check=False)
+        if on_main.returncode == 0:
+            same = os.path.isfile(full) and git("hash-object", "--", path, cwd=repo).stdout.strip() == on_main.stdout.strip()
+            if same:
+                git("checkout", target, "--", path, cwd=repo)
+                print(f"dropped {path}: same as {target}")
+                continue
+        elif not os.path.lexists(full):
+            git("rm", "-q", "--cached", "--", path, cwd=repo, check=False)
+            print(f"dropped {path}: deleted on {target} too")
+            continue
+        kept.append(path)
+        print(f"kept {path}: differs from {target}")
+    if not kept:
+        branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=repo, check=False).stdout.strip()
+        if branch != base:
+            print(f"on {branch or 'a detached HEAD'}, not {base}: not fast-forwarding")
+        else:
+            r = git("merge", "--ff-only", "-q", target, cwd=repo, check=False)
+            if r.returncode != 0:
+                print(f"could not fast-forward to {target}:\n{r.stderr.strip()}")
+    return kept
+
+
+def land(url, cwd, branch=None, wait=None):
+    """Asks the host to merge one of sdd's own PRs (a claim, a plan, an answer) and returns once it is on main,
+    however the repo lands PRs: at once, once its checks pass, or through a queue. What comes next builds on it."""
+    number = pr_number(url)
+    host("pr-merge", number, cwd=cwd)
+    deadline = time.monotonic() + (MERGE_WAIT_SECONDS if wait is None else wait)
+    while True:
+        state = host("pr-state", number, cwd=cwd).strip()
+        kind = state.split()[0] if state else ""
+        if kind == "merged":
+            break
+        if kind not in ("open", "waiting"):
+            raise Error(f"{url} didn't merge: {state or 'the host gave no state'}")
+        if time.monotonic() >= deadline:
+            raise Error(f"{url} isn't merged after {round((MERGE_WAIT_SECONDS if wait is None else wait) / 60)} min: {state}")
+        time.sleep(MERGE_POLL_SECONDS)
+    if branch:
+        # Claim branches are deterministic per task: one left behind would refuse the next claim of it.
+        git("push", "-q", REMOTE, "--delete", branch, cwd=cwd, check=False)
+
+
+# --- the hosting service -------------------------------------------------------------------
+
+
+HOST_RE = re.compile(r"^sdd-host:\s*(\S+)\s*$", re.M)
+MERGE_RE = re.compile(r"^sdd-merge:\s*(\S+)((?:[ \t]+\S+)*)[ \t]*$", re.M)
+MERGE_METHODS = ("squash", "merge", "rebase")
+MODELS_RE = re.compile(r"^sdd-models:[ \t]*(.*?)[ \t]*$", re.M)
+MODEL_SLOTS = ("default", "light", "stronger")
+# The first word `pr-state` prints (hosting.md).
+PR_STATES = ("open", "waiting", "merged", "closed", "conflict", "behind", "failed")
+MERGE_WAIT_SECONDS = 30 * 60
+MERGE_POLL_SECONDS = 5
+# Each verb's arguments; a trailing `?` marks an optional one.
+HOST_VERBS = {
+    "pr-create": ("base", "head", "title", "body-file"),
+    "pr-find": ("branch",),
+    "pr-body": ("pr",),
+    "pr-state": ("pr",),
+    "pr-merge": ("pr", "head?"),
+    "pr-cancel-merge": ("pr",),
+    "pr-ready": ("pr",),
+    "pr-approve": ("pr",),
+    "comment-post": ("pr", "file"),
+    "comment-list": ("pr",),
+    "comment-get": ("pr", "id"),
+}
+
+
+def pr_number(text):
+    """A PR's number from its URL or from the number itself: the last number in it."""
+    m = re.search(r"(\d+)\D*$", str(text).strip())
+    if not m:
+        raise Error(f"no PR number in {text!r}")
+    return int(m.group(1))
+
+
+def agent_files_text(repo=None):
+    """The agent files of the checkout sdd runs in, where setup records the repo's settings."""
+    repo = repo or try_toplevel()
+    text = ""
+    for name in AGENT_FILES if repo else ():
+        path = os.path.join(repo, name)
+        if os.path.isfile(path):
+            with open(path) as f:
+                text += f.read() + "\n"
+    return text
+
+
+def parse_models(value):
+    models = {}
+    for part in value.split():
+        slot, sep, model = part.partition("=")
+        if not sep or slot not in MODEL_SLOTS or not model:
+            raise Error(f"`sdd-models: {value}`: give any of {' '.join(f'{s}=<model>' for s in MODEL_SLOTS)}")
+        models[slot] = model
+    return models
+
+
+def models_config(repo=None):
+    """The models the repo's orchestrated runs use per slot (orchestrating.md, "Models"), from its `sdd-models:` line."""
+    m = MODELS_RE.search(agent_files_text(repo))
+    return parse_models(m.group(1)) if m else {}
+
+
+def host_config(repo=None):
+    """(host, merge method, auto) from the agent-file section of the checkout sdd runs in, where setup records how
+    the repo's PRs land. Without them: GitHub, squash, merged at once."""
+    text = agent_files_text(repo)
+    name, merge = HOST_RE.search(text), MERGE_RE.search(text)
+    name = name.group(1) if name else "github"
+    if name not in HOSTS:
+        raise Error(f"`sdd-host: {name}`: the workflow supports {', '.join(HOSTS)}")
+    method, flags = (merge.group(1), merge.group(2).split()) if merge else ("squash", [])
+    if method not in MERGE_METHODS or any(f != "auto" for f in flags):
+        raise Error(f"`sdd-merge: {merge.group(0).split(':', 1)[1].strip()}`: give one of {', '.join(MERGE_METHODS)}, optionally followed by `auto`")
+    return name, method, "auto" in flags
+
+
+def host(verb, *args, cwd=None):
+    """One operation on the hosting service the repo's `sdd-host:` line names (hosting.md)."""
+    names = HOST_VERBS[verb]
+    if not len([n for n in names if not n.endswith("?")]) <= len(args) <= len(names):
+        raise Error(f"sdd host {verb} takes {' '.join(f'[{n[:-1]}]' if n.endswith('?') else f'<{n}>' for n in names)}")
+    name, method, auto = host_config()
+    return HOSTS[name][verb](cwd, method, auto, *[str(a) for a in args])
+
+
+def gh(cwd, *args):
+    try:
+        r = on_network(f"gh {args[0]}", lambda: subprocess.run(["gh", *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True))
+    except FileNotFoundError:
+        raise Error("`gh` not found: the GitHub host goes through the GitHub CLI") from None
+    if r.returncode != 0:
+        raise Error(f"`gh {' '.join(args)}` failed:\n{r.stderr.strip()}")
+    return r.stdout
+
+
+GH_FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+
+
+def gh_pr_state(cwd, pr):
+    d = json.loads(gh(cwd, "pr", "view", pr, "--json", "state,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup"))
+    if d["state"] == "MERGED":
+        return "merged\n"
+    if d["state"] == "CLOSED":
+        return "closed\n"
+    status = d.get("mergeStateStatus")
+    if d.get("mergeable") == "CONFLICTING" or status == "DIRTY":
+        return "conflict\n"
+    failed = [c.get("name") or c.get("context") or "?" for c in d.get("statusCheckRollup") or []
+              if (c.get("conclusion") or c.get("state") or "").upper() in GH_FAILED]
+    # BLOCKED with a failed check: a required one failed. A failed check that isn't required leaves it mergeable.
+    if failed and status == "BLOCKED":
+        return f"failed {', '.join(failed)}\n"
+    if status == "BEHIND":
+        return "behind\n"
+    return "waiting\n" if d.get("autoMergeRequest") else "open\n"
+
+
+def gh_pr_merge(cwd, method, auto, pr, head=None):
+    args = ["pr", "merge", pr, f"--{method}", *(["--auto"] if auto else []), *(["--match-head-commit", head] if head else [])]
+    # GitHub computes mergeability after the PR opens, so a merge right after it can be refused for a few seconds,
+    # while the PR still reads as open; one that conflicts or failed a check won't merge by waiting.
+    for attempt in range(3):
+        try:
+            return gh(cwd, *args)
+        except Unreachable:
+            raise
+        except Error:
+            if attempt == 2 or gh_pr_state(cwd, pr) != "open\n":
+                raise
+            time.sleep(retry_seconds()[0])
+
+
+def gh_comments(cwd, pr):
+    text, comments, decoder = gh(cwd, "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{pr}/comments").strip(), [], json.JSONDecoder()
+    while text:  # --paginate prints one JSON array per page, back to back
+        page, end = decoder.raw_decode(text)
+        comments += page
+        text = text[end:].lstrip()
+    return json.dumps([{"id": c["id"], "body": c.get("body") or ""} for c in comments]) + "\n"
+
+
+GITHUB = {
+    "pr-create": lambda cwd, m, a, base, head, title, body: gh(cwd, "pr", "create", "--base", base, "--head", head, "--title", title, "--body-file", body),
+    "pr-find": lambda cwd, m, a, branch: "".join(f"{p['number']}\n" for p in json.loads(gh(cwd, "pr", "list", "--head", branch, "--state", "open", "--json", "number"))),
+    "pr-body": lambda cwd, m, a, pr: gh(cwd, "pr", "view", pr, "--json", "body", "--jq", ".body"),
+    "pr-state": lambda cwd, m, a, pr: gh_pr_state(cwd, pr),
+    "pr-merge": gh_pr_merge,
+    "pr-cancel-merge": lambda cwd, m, a, pr: gh(cwd, "pr", "merge", pr, "--disable-auto"),
+    "pr-ready": lambda cwd, m, a, pr: gh(cwd, "pr", "ready", pr),
+    "pr-approve": lambda cwd, m, a, pr: gh(cwd, "pr", "review", pr, "--approve"),
+    "comment-post": lambda cwd, m, a, pr, file: gh(cwd, "api", f"repos/{{owner}}/{{repo}}/issues/{pr}/comments", "-F", f"body=@{file}", "--jq", ".id"),
+    "comment-list": lambda cwd, m, a, pr: gh_comments(cwd, pr),
+    "comment-get": lambda cwd, m, a, pr, cid: gh(cwd, "api", f"repos/{{owner}}/{{repo}}/issues/comments/{cid}", "--jq", ".body"),
+}
+
+
+# The hosting services the workflow works with: `sdd-host: <name>` picks one. A new host is a table like GITHUB.
+HOSTS = {"github": GITHUB}
+
+
+def cmd_config(args):
+    host_name, method, auto = host_config()
+    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config()}
+    if args.json:
+        print(json.dumps(data))
+        return
+    print(f"host: {host_name}\nmerge: {method}{' auto' if auto else ''}")
+    for slot, model in data["models"].items():
+        print(f"model {slot}: {model}")
+
+
+def cmd_host(args):
+    sys.stdout.write(host(args.verb, *args.args))
+
+
+# --- review and decision markers on a PR ---------------------------------------------------
+
+
+Marker = namedtuple("Marker", "kind id body fields")
+MARKER_LINE_RE = re.compile(r"^<!--\s*(sdd-review|sdd-decisions)\s+(.*?)\s*-->$")
+# A review past this many rounds without approval goes to the user; from `STRONGER_FROM` on, agents run on the stronger model.
+ROUND_CAP = 5
+STRONGER_FROM = 4
+RISKS = ("low", "medium", "high", "critical")
+
+
+def find_pr(repo, slug):
+    """The number of the open PR whose head branch is `slug`."""
+    numbers = host("pr-find", slug, cwd=repo).split()
+    if len(numbers) != 1:
+        raise Error(f"no open PR with head branch {slug}" if not numbers else f"several open PRs have head branch {slug}: " + ", ".join(f"#{n}" for n in numbers))
+    return int(numbers[0])
+
+
+def pr_markers(repo, number):
+    """The PR's comments whose first line is an sdd-review or sdd-decisions marker, oldest first."""
+    comments = json.loads(host("comment-list", number, cwd=repo) or "[]")
+    markers = []
+    for c in comments:
+        body = c.get("body") or ""
+        m = MARKER_LINE_RE.match(body.split("\n", 1)[0].strip())
+        if m:
+            markers.append(Marker(m.group(1), c["id"], body, dict(kv.split("=", 1) for kv in m.group(2).split() if "=" in kv)))
+    return markers
+
+
+def marker_field(m, key):
+    value = m.fields.get(key)
+    if not value:
+        raise Error(f"comment {m.id}: the {m.kind} marker has no {key}=")
+    return value
+
+
+def marker_round(m):
+    value = marker_field(m, "round")
+    if not value.isdigit():
+        raise Error(f"comment {m.id}: the {m.kind} marker's round={value} isn't a number")
+    return int(value)
+
+
+def review_counts(m):
+    """(critical, high, medium, low, outside) of a review marker."""
+    raw = m.fields.get("findings")
+    if raw is None:
+        raise Error(f"comment {m.id}: the sdd-review marker has no findings= (a review posted before `sdd round` counted them)")
+    counts = raw.split("/")
+    if len(counts) != 4 or not all(c.isdigit() for c in counts) or not m.fields.get("outside", "0").isdigit():
+        raise Error(f"comment {m.id}: the sdd-review marker's findings={raw} outside={m.fields.get('outside')} must be <critical>/<high>/<medium>/<low> and a number")
+    return (*map(int, counts), int(m.fields.get("outside", "0")))
+
+
+def decided_review(markers, decisions):
+    """The review a decisions marker answers: the one it names, else the latest of its round."""
+    reviews = [m for m in markers if m.kind == "sdd-review"]
+    named = [m for m in reviews if str(m.id) == decisions.fields.get("review")]
+    found = named or [m for m in reviews if marker_round(m) == marker_round(decisions)]
+    if not found:
+        raise Error(f"comment {decisions.id}: no sdd-review comment for the sdd-decisions marker's round {marker_round(decisions)}")
+    return found[-1]
+
+
+def fixes_range(markers):
+    """`<commit the review names>..<commit the decisions name>` when the latest marker is a decisions one, else None."""
+    if not markers or markers[-1].kind != "sdd-decisions":
+        return None
+    return f"{marker_field(decided_review(markers, markers[-1]), 'commit')}..{marker_field(markers[-1], 'commit')}"
+
+
+def slugify(text, limit=40):
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", text.lower())).strip("-")[:limit].rstrip("-") or "changes"
+
+
+# --- project docs --------------------------------------------------------------------------
+
+
+def doc_status(proj, name):
+    """Returns (status, issues): missing, draft (template guidance left or sections empty) or ok."""
+    filename, max_lines, template = PROJECT_DOCS[name]
+    path = os.path.join(proj.root, filename)
+    if not os.path.isfile(path):
+        return "missing", []
+    with open(path) as f:
+        text = f.read()
+    issues = []
+    if GUIDANCE_RE.search(text):
+        issues.append("still has template guidance comments")
+    body = sections(path)
+    for heading in sections_of(template):
+        if heading not in body:
+            issues.append(f"missing `## {heading}` section")
+        elif not GUIDANCE_RE.sub("", body[heading]).strip():
+            issues.append(f"empty `## {heading}` section")
+    lines = len(text.splitlines())
+    if lines > max_lines:
+        issues.append(f"{lines} lines, over the {max_lines}-line limit: it should fit in one read")
+    return ("draft" if issues else "ok"), issues
+
+
+def sections_of(template):
+    return [line[3:].strip() for line in template.splitlines() if line.startswith("## ")]
+
+
+def doc_path(proj, name):
+    return os.path.join(proj.root, PROJECT_DOCS[name][0])
+
+
+def cmd_doc(args):
+    proj = find_project(args.dir)
+    if args.action == "new":
+        if not args.name:
+            raise Error(f"doc new needs a name: {', '.join(PROJECT_DOCS)}")
+        path = doc_path(proj, args.name)
+        if os.path.exists(path) and not args.force:
+            raise Error(f"{path} already exists (--force overwrites it)")
+        with open(path, "w") as f:
+            f.write(PROJECT_DOCS[args.name][2])
+        print(path)
+    elif args.action == "list":
+        for name in PROJECT_DOCS:
+            status, _ = doc_status(proj, name)
+            print("\t".join([name, status, doc_path(proj, name)]))
+    else:
+        failed = False
+        for name in PROJECT_DOCS:
+            status, issues = doc_status(proj, name)
+            if status == "draft":
+                failed = True
+                for issue in issues:
+                    print(f"{doc_path(proj, name)}: {issue}")
+            else:
+                print(f"{name}: {status}")
+        return 1 if failed else 0
+
+
+# --- commands ------------------------------------------------------------------------------
+
+
+SECTION_HEADER = "<!-- sdd:start -->"
+SECTION_FOOTER = "<!-- sdd:end -->"
+
+
+def tooling_url():
+    """Where this CLI and the skills come from, so a repo's agent file can point readers there."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    r = git("remote", "get-url", REMOTE, cwd=here, check=False)
+    url = r.stdout.strip()
+    if not url:
+        return None
+    m = re.match(r"^(?:ssh://)?git@([^:/]+)[:/](.+?)(?:\.git)?$", url)
+    if m:
+        url = f"https://{m.group(1)}/{m.group(2)}"
+    return url.removesuffix(".git")
+
+
+def format_section(path, host_lines=()):
+    url = tooling_url()
+    hosting = "".join(f"{line}\n" for line in host_lines)
+    origin = f"installed from {url} (`ai-workflow/install.sh`)" if url else "installed by the `ai-workflow` tooling (`install.sh`)"
+    return (
+        f"{SECTION_HEADER}\n"
+        f"## Task workflow\n\n"
+        f"This project tracks architecture decisions, business rules and tasks with the `sdd` CLI. The CLI and the agent skills it relies on "
+        f"(`sdd-planning`, `sdd-claim-task`, `sdd-review-task`, `sdd-orchestrate`) are {origin}.\n\n"
+        f"sdd: {path}\n{hosting}\n"
+        f"When planning a feature, use the `sdd-planning` skill. When working on or claiming a task, use the `sdd-claim-task` skill. When reviewing a task's PR, use the `sdd-review-task` skill. When orchestrating tasks with sub-agents, use the `sdd-orchestrate` skill. "
+        f"To write or revise the project's goal or principles docs, use the `sdd-setup-task-workflow` skill. "
+        f"An idea to plan later rather than now is recorded with `sdd idea <slug> --title \"...\" --areas <area>... [--after <task>...]`, "
+        f"filling in its Idea and Context sections so it stands alone; planning sessions pick it up from there. "
+        f"Code whose shape follows from an ADR or a business rule cites it in a comment (`adr: <name>`, `rule: <name>`).\n\n"
+        f"`{path}/goal.md` and `{path}/principles.md`, when present, say what the project is for and the rules every change must respect: read them before planning or reviewing, and treat them as the context every task belongs to. "
+        f"`sdd checks --task <slug>` prints the project-specific review checks of the records and specs a task links.\n"
+        f"{SECTION_FOOTER}\n"
+    )
+
+
+def hosting_lines(content, args=None):
+    """The `sdd-host:`, `sdd-merge:` and `sdd-models:` lines of the section: what `sdd init`'s flags say, else what it has now."""
+    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge")}
+    current = MODELS_RE.search(content)
+    models = parse_models(current.group(1)) if current else {}
+    for slot in MODEL_SLOTS:
+        model = getattr(args, f"model_{slot}", None)
+        if model == "none":
+            models.pop(slot, None)
+        elif model:
+            models[slot] = model
+    name, merge = HOST_RE.search(content), MERGE_RE.search(content)
+    name = given["host"] or (name.group(1) if name else None)
+    method, flags = (merge.group(1), merge.group(2).split()) if merge else (None, [])
+    method = given["merge_method"] or method
+    auto = given["auto_merge"] == "yes" if given["auto_merge"] else "auto" in flags
+    lines = [f"sdd-host: {name}"] if name else []
+    if method or auto:
+        lines.append(f"sdd-merge: {method or 'squash'}{' auto' if auto else ''}")
+    if models:
+        lines.append("sdd-models: " + " ".join(f"{s}={models[s]}" for s in MODEL_SLOTS if s in models))
+    return lines
+
+
+def update_agent_file(path, data_path, args):
+    content = ""
+    if os.path.isfile(path):
+        with open(path) as f:
+            content = f.read()
+
+    new_section = format_section(data_path, hosting_lines(content, args))
+    if SECTION_HEADER in content and SECTION_FOOTER in content:
+        pattern = re.compile(rf"{re.escape(SECTION_HEADER)}.*?{re.escape(SECTION_FOOTER)}\n?", re.S)
+        updated = pattern.sub(new_section, content)
+    else:
+        sep = "\n\n" if content and not content.endswith("\n\n") else ("\n" if content and not content.endswith("\n") else "")
+        updated = content + sep + new_section
+
+    with open(path, "w") as f:
+        f.write(updated)
+
+
+def cmd_init(args):
+    hosting = args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS)
+    if args.dir:
+        if args.path or args.local or args.agent_file or hosting:
+            raise Error("--dir only creates the layout; to configure a repo use `sdd init [--local] <path>`")
+        root = os.path.abspath(os.path.expanduser(args.dir))
+    elif args.local:
+        if args.agent_file or hosting:
+            raise Error("--agent-file, --host, --merge-method, --auto-merge and --model-* only apply to shared mode")
+        repo = toplevel()
+        current = local_root(repo)
+        args.path = args.path or current
+        if not args.path:
+            raise Error("--local needs a path for the data, e.g. ~/task-data/<project>")
+        root = os.path.abspath(os.path.expanduser(args.path))
+        git("config", "--local", LOCAL_KEY, root, cwd=repo)
+        action = "updated" if current else "set"
+        print(f"{action} `git config --local {LOCAL_KEY} {root}`")
+    else:
+        repo = toplevel()
+        marker, marker_file = read_marker(repo)
+        args.path = args.path or marker or "docs"
+        root = os.path.normpath(os.path.join(repo, args.path))
+    proj = Project(root)
+    os.makedirs(os.path.join(proj.root, ADR.dir), exist_ok=True)
+    proj.ensure_dirs()
+    if not args.local and not args.dir:
+        # Keep the section where it already is unless told otherwise; a repo with both files
+        # gets it in AGENTS.md, which CLAUDE.md can pull in with an `@AGENTS.md` line.
+        name = args.agent_file or marker_file or next((n for n in AGENT_FILES if os.path.isfile(os.path.join(repo, n))), AGENT_FILES[0])
+        if marker_file and name != marker_file:
+            raise Error(f"the `sdd:` line already lives in {marker_file}; remove its section before moving it to {name}")
+        agent_file = os.path.join(repo, name)
+        update_agent_file(agent_file, args.path, args)
+        action = "updated" if marker else "added"
+        print(f"{action} task workflow instructions and `sdd: {args.path}` in {agent_file}")
+        if name == "AGENTS.md" and not os.path.isfile(os.path.join(repo, "CLAUDE.md")):
+            print("note: Claude Code only loads CLAUDE.md; add one containing `@AGENTS.md` if the repo is used with it")
+
+
+
+def cmd_root(args):
+    proj = find_project(args.dir)
+    print(f"{proj.root}\nmode: {proj.mode}")
+
+
+def cmd_stale(args):
+    """Fails when the data root's checkout isn't what main has, so planning doesn't start from a stale view."""
+    proj = find_project(args.dir)
+    if proj.mode == "local":
+        print("local mode: nothing to sync")
+        return
+    repo = toplevel(proj.root)
+    base = default_branch(repo)
+    git("fetch", REMOTE, base, cwd=repo)
+    rel = os.path.relpath(proj.root, repo)
+    if args.fix:
+        sync_with_main(repo, base, rel)
+    behind = int(git("rev-list", "--count", f"HEAD..{REMOTE}/{base}", "--", rel, cwd=repo).stdout.strip() or 0)
+    dirty = git("status", "--porcelain", "--", rel, cwd=repo).stdout.strip()
+    problems = []
+    if behind:
+        problems.append(f"behind {REMOTE}/{base} by {behind} commits touching {rel}: pull first")
+    if dirty:
+        problems.append(f"uncommitted changes under {rel}:\n{dirty}")
+    if problems:
+        print("\n".join(problems))
+        return 1
+    print(f"up to date with {REMOTE}/{base}")
+
+
+def open_slugs(repo, rev, rel):
+    out = git("ls-tree", "-r", "--name-only", rev, "--", *(f"{rel}/tasks/{s}/" for s in OPEN_STATES), cwd=repo).stdout
+    return {os.path.basename(p)[:-3] for p in out.splitlines() if p.endswith(".md")}
+
+
+def marker_at(repo, rev):
+    for name in AGENT_FILES:
+        r = git("show", f"{rev}:{name}", cwd=repo, check=False)
+        m = MARKER_RE.search(r.stdout) if r.returncode == 0 else None
+        if m:
+            return m.group(1)
+    return None
+
+
+def cmd_changes(args):
+    """What a range of commits changed, so a project can tell which of its checks to run again: `code` when a file
+    outside the data root and the `--docs` paths changed, or the `sdd:` line that tells code where the data is;
+    `tasks` when only those changed but a task left the open states, for checks that read which tasks are open;
+    `docs` otherwise. Markdown isn't docs by default: code may read it as a prompt or a template."""
+    repo = toplevel()
+    old, _, new = args.range.partition("..")
+    if new.startswith("."):
+        raise Error("give a range as A..B (the commits B has that A doesn't diff from A itself, not from a merge base)")
+    old, new = old or "HEAD", new or "HEAD"
+    for rev in (old, new):
+        git("rev-parse", "--verify", "-q", f"{rev}^{{commit}}", cwd=repo)
+    proj = find_project(args.dir)
+    root, top = os.path.realpath(proj.root), os.path.realpath(repo)
+    rel = os.path.relpath(root, top) if root.startswith(top + os.sep) else None
+    excludes = [f":(exclude){p}" for p in ([rel] if rel else []) + args.docs]
+    code = git("diff", "--name-only", "--no-renames", old, new, "--", ".", *excludes, cwd=repo).stdout.splitlines()
+    if marker_at(repo, old) != marker_at(repo, new):
+        code.append("the `sdd:` line in " + " or ".join(AGENT_FILES))
+    gone = sorted(open_slugs(repo, old, rel) - open_slugs(repo, new, rel)) if rel else []
+    kind, items = ("code", code) if code else ("tasks", gone) if gone else ("docs", [])
+    print("\n  ".join([kind, *items]))
+
+
+def cmd_new(args):
+    check_slug(args.slug)
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    if args.slug in tasks:
+        raise Error(f"task {args.slug} already exists")
+    require_records(proj, args)
+    for p in args.after:
+        if p not in tasks:
+            raise Error(f"unknown prerequisite: {p}")
+    specs = proj.specs()
+    for s in [*args.spec, *args.uses]:
+        if s not in specs:
+            raise Error(f"unknown spec: {s}")
+    state = "bug" if args.bug else "tech-debt" if args.tech_debt else "todo"
+    proj.ensure_dirs()
+    path = os.path.join(proj.tasks_dir, state, f"{args.slug}.md")
+    with open(path, "w") as f:
+        f.write(TASK_TEMPLATE.format(title=args.title, after=", ".join(args.after), **link_fields(args)))
+    if args.spec:
+        set_meta(path, "spec", args.spec)
+    if args.uses:
+        set_meta(path, "uses", args.uses)
+    if args.needs:
+        set_meta(path, "needs", args.needs)
+    if args.light:
+        set_meta(path, "worker", "light")
+    print(path)
+
+
+def cmd_record(args):
+    """Creates an ADR or a business rule (`args.kind`), and points the records it amends or supersedes at it."""
+    kind = args.kind
+    check_slug(args.slug)
+    check_areas(args.areas)
+    proj = find_project(args.dir)
+    for name, r in proj.all_records().items():
+        m = RECORD_RE.match(name + ".md")
+        if m and m.group(2) == args.slug:
+            raise Error(f"{r.kind.label} with slug {args.slug} already exists: {name}")
+    records = proj.records(kind)
+    name = f"{today()}-{args.slug}"
+    for key, back in (("supersedes", "superseded-by"), ("amends", "amended-by")):
+        for old in getattr(args, key):
+            if old not in records:
+                raise Error(f"unknown {kind.label}: {old}")
+            if records[old].legacy:
+                raise Error(f"{records[old].path} has no frontmatter to record `{back}` in")
+    d = os.path.join(proj.root, kind.dir)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{name}.md")
+    with open(path, "w") as f:
+        f.write(kind.template.format(title=args.title, date=today(), areas=", ".join(args.areas),
+                                     supersedes=", ".join(args.supersedes), amends=", ".join(args.amends)))
+    # The old record's body stays as written; only its frontmatter points forward.
+    for key, back in (("supersedes", "superseded-by"), ("amends", "amended-by")):
+        for old in getattr(args, key):
+            current = records[old].meta.get(back) or []
+            updated = current + [name] if name not in current else current
+            set_meta(records[old].path, back, updated)
+            if key == "supersedes" and records[old].meta.get("status") != "superseded":
+                set_meta(records[old].path, "status", "superseded")
+            if key == "amends":
+                warn_amended(records, old, updated)
+    print(path)
+
+
+def cmd_accept(args):
+    """Marks proposed ADRs and business rules accepted once the plan is agreed; from then on `validate` flags changes to
+    their body, which the user agrees to."""
+    proj = find_project(args.dir)
+    records = proj.all_records()
+    for name in args.names:
+        a = records.get(name)
+        if not a:
+            raise Error(f"unknown architecture decision or business rule: {name}")
+        if a.legacy:
+            raise Error(f"{a.path} has no frontmatter to record the status in")
+        if a.meta.get("status") != "proposed":
+            raise Error(f"{name} is {a.meta.get('status')}, not proposed")
+        set_meta(a.path, "status", "accepted")
+        print(f"accepted {name}")
+
+
+def cmd_retire(args):
+    """Takes ADRs and business rules that recorded a detail, not a decision, out of force; the record stays as history
+    and points at the specs that describe the detail now. With `--delete`, one that adds nothing is removed instead,
+    and unlinked from what is still live."""
+    proj = find_project(args.dir)
+    records, specs = proj.all_records(), proj.specs()
+    for x in args.into:
+        if x not in specs:
+            raise Error(f"unknown spec: {x}")
+    for name in args.names:
+        a = records.get(name)
+        if not a:
+            raise Error(f"unknown architecture decision or business rule: {name}")
+        if args.delete:
+            continue
+        if a.legacy:
+            raise Error(f"{a.path} has no frontmatter to record the status in")
+        if a.meta.get("status") not in LIVE_STATUSES:
+            raise Error(f"{name} is {a.meta.get('status')}, not in force")
+    if args.delete:
+        return delete_records(proj, records, set(args.names))
+    for name in args.names:
+        set_meta(records[name].path, "status", "retired")
+        if args.into:
+            set_meta(records[name].path, "into", args.into)
+        print(f"retired {name}")
+
+
+def delete_records(proj, records, names):
+    """Deletes the records `names` and their links from live tasks, specs, open questions and ideas and from the other
+    records. Done tasks, answered questions and closed ideas keep the names as history."""
+    live = [t for t in proj.tasks().values() if t.state != "done"] + list(proj.specs().values())
+    live += [x for x in [*proj.questions().values(), *proj.ideas().values()] if x.state == "open"]
+    links = [(item, (ADR.link, RULE.link)) for item in live]
+    links += [(r, ("supersedes", "amends", "superseded-by", "amended-by")) for n, r in records.items() if n not in names and not r.legacy]
+    # A link to a deleted file keeps its text: the sentence around it still reads, and nothing points at a missing file.
+    gone = {os.path.abspath(records[n].path): n for n in names}
+    files = {os.path.basename(p) for p in gone}
+    rewrites = []
+    for path in data_markdown(proj):
+        if os.path.abspath(path) in gone:
+            continue
+        with open(path) as fh:
+            text = fh.read()
+        if not any(f in text for f in files):
+            continue
+        top = os.path.dirname(path)
+        target_of = lambda t: gone.get(os.path.abspath(os.path.join(top, urllib.parse.unquote(t.partition("#")[0]))))
+        new, dropped = drop_links(text, lambda t: target_of(t) is not None)
+        if dropped:
+            rewrites.append((path, new, {target_of(t) for t in dropped}))
+    for path, text, dropped in rewrites:
+        with open(path, "w") as fh:
+            fh.write(text)
+        print(f"rewrote links to {', '.join(sorted(dropped))} in {path}")
+    for item, keys in links:
+        removed = []
+        for key in keys:
+            current = item.meta.get(key) or []
+            if names & set(current):
+                set_meta(item.path, key, [x for x in current if x not in names])
+                removed += [x for x in current if x in names and x not in removed]
+        if removed:
+            print(f"unlinked {', '.join(removed)} from {item.path}")
+        if item.meta.get("status") == "superseded" and set(item.meta.get("superseded-by") or []) <= names and item.meta.get("superseded-by"):
+            print(f"{item.path}: superseded with no successor left, so it is no longer in force")
+    for name in sorted(names):
+        os.remove(records[name].path)
+        print(f"deleted {records[name].path}")
+    if try_toplevel(proj.root):
+        files = " ".join(f"-e {os.path.basename(records[n].path)}" for n in sorted(names))
+        print(f"note: files outside the data root (a README, code) are not rewritten; `git grep -nF {files}` finds what still links to them")
+
+
+def cmd_records(args):
+    proj = find_project(args.dir)
+    records = proj.records(args.kind)
+    if getattr(args, "amended", False):
+        marked = lambda names: ",".join(n + (" (proposed)" if records[n].meta.get("status") == "proposed" else "") for n in names)
+        for name, own, shared, linked in consolidation_candidates(records, proj.tasks()):
+            if not args.area or area_matches(args.area, records[name].meta.get("areas") or []):
+                print("\t".join([name, str(len(own) + len(shared)), str(linked), marked(own), marked(shared)]))
+        return
+    refs = record_refs(records, args.kind, proj.tasks(), proj.specs())
+    for name, a in sorted(records.items(), key=lambda kv: (-refs[kv[0]], kv[0])):
+        if args.area and not area_matches(args.area, a.meta.get("areas") or []):
+            continue
+        if not args.all and a.meta.get("status") not in LIVE_STATUSES:
+            continue
+        print("\t".join([name, a.meta.get("status", ""), str(refs[name]), ",".join(a.meta.get("areas") or []), a.meta.get("title", "")]))
+
+
+def cmd_areas(args):
+    proj = find_project(args.dir)
+    counts = {}
+    for items in (*(proj.records(kind).values() for kind in KINDS), proj.specs().values()):
+        for item in items:
+            for area in item.meta.get("areas") or []:
+                counts[area] = counts.get(area, 0) + 1
+    for area, n in sorted(counts.items()):
+        print(f"{n}\t{area}")
+
+
+def citations(paths, skip=None):
+    """(prefix, name, file, line) for each `adr: <name>` or `rule: <name>` in the text files under `paths`, leaving out
+    binaries, what git ignores, and `skip` (the data root, whose files mention records by design)."""
+    out = []
+    for top in paths:
+        if not os.path.exists(top):
+            raise Error(f"no such file or directory: {top}")
+        top = os.path.abspath(top)
+        repo = try_toplevel(top if os.path.isdir(top) else os.path.dirname(top))
+        hits = grep_citations(repo, top, skip) if repo else walk_citations(top, skip)
+        for path, lineno, text in hits:
+            out += [(m.group(1), m.group(2), path, lineno) for m in CITE_RE.finditer(text)]
+    return out
+
+
+def grep_citations(repo, top, skip):
+    # One `git grep` instead of reading every file: it skips binaries (-I) and ignored files, and stays fast on
+    # large repos. The pattern is a coarse ERE that works on any platform's regex engine; CITE_RE filters exactly.
+    spec = [os.path.relpath(top, repo)]
+    if skip and not os.path.relpath(skip, repo).startswith(".."):
+        spec.append(f":(exclude){os.path.relpath(skip, repo)}")
+    r = git("-c", "core.quotePath=false", "grep", "-n", "-I", "-E", "--untracked",
+            r"(adr|rule):[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}-", "--", *spec, cwd=repo, check=False)
+    if r.returncode > 1:
+        raise Error(f"git grep failed:\n{r.stderr.strip()}")
+    hits = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"^(.*?):(\d+):(.*)$", line)
+        if m:
+            hits.append((os.path.join(repo, m.group(1)), int(m.group(2)), m.group(3)))
+    return hits
+
+
+def walk_citations(top, skip):
+    """Outside a repo: every non-hidden text file under `top`."""
+    files = [top] if os.path.isfile(top) else []
+    for d, dirs, names in os.walk(top):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        files += [os.path.join(d, n) for n in names]
+    hits = []
+    for path in files:
+        if skip and os.path.abspath(path).startswith(skip + os.sep):
+            continue
+        try:
+            if os.path.getsize(path) > CITE_MAX_BYTES:
+                continue
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        hits += [(path, i, line) for i, line in enumerate(data.decode(errors="ignore").splitlines(), 1)]
+    return hits
+
+
+def cmd_context(args):
+    """A reading list for planning: foundations, the ADRs, business rules and specs matching the areas, words or the
+    code that cites them, and the work, questions and ideas around them. Business rules bind features in any area,
+    so the others are listed too while there are few."""
+    proj = find_project(args.dir)
+    tasks, specs, questions, ideas = proj.tasks(), proj.specs(), proj.questions(), proj.ideas()
+    adrs, rules = proj.records(ADR), proj.records(RULE)
+    refs = {**record_refs(adrs, ADR, tasks, specs), **record_refs(rules, RULE, tasks, specs)}
+    words = [w.lower() for w in args.grep]
+    cited = {(prefix, name) for prefix, name, _, _ in citations(args.path)}
+    in_code = {name for prefix, name in cited if name in {ADR.cite: adrs, RULE.cite: rules}[prefix]}
+
+    def matches(path, meta):
+        if args.area and area_matches(args.area, meta.get("areas") or []):
+            return True
+        if words:
+            with open(path) as f:
+                text = f.read().lower()
+            return any(w in text for w in words)
+        return False
+
+    threshold = max(3, len(tasks) // 3)
+    foundations = [n for n in adrs if refs[n] >= threshold]
+    matched = [n for n, a in adrs.items() if n not in foundations and (n in in_code or matches(a.path, a.meta))]
+    live_rules = {n: r for n, r in rules.items() if r.meta.get("status") in LIVE_STATUSES}
+    # A superseded rule still cited by the code is listed too: the code may still enforce the old rule.
+    matched_rules = [n for n, r in rules.items() if n in in_code or (n in live_rules and matches(r.path, r.meta))]
+    matched_specs = [n for n, s in specs.items() if matches(s.path, s.meta)]
+    if not args.area and not words and not args.path:
+        print("no --area, --grep or --path given: showing only the foundations and business rules (`sdd areas` lists the areas in use)")
+
+    def line(n, r):
+        note = "".join(f" ({k} {', '.join(r.meta[k])})" for k in ("superseded-by", "amended-by") if r.meta.get(k))
+        note += " (cited in the code)" if n in in_code else ""
+        return f"  {n}\t{r.meta.get('status', '')}\t{refs[n]} refs\t{r.meta.get('title', '')}{note}"
+
+    print(f"foundations (ADRs referenced by at least {threshold} tasks or specs):")
+    for n in sorted(foundations, key=lambda n: -refs[n]):
+        print(line(n, adrs[n]))
+    print("matching ADRs:")
+    for n in sorted(matched, key=lambda n: (adrs[n].meta.get("status") != "accepted", -refs[n], n)):
+        print(line(n, adrs[n]))
+    print("matching business rules:")
+    for n in matched_rules:
+        print(line(n, rules[n]))
+    others = [n for n in live_rules if n not in matched_rules]
+    print("other business rules (a feature in any area may have to respect them):")
+    if len(live_rules) <= RULES_LISTED:
+        for n in others:
+            print(line(n, rules[n]))
+    elif others:
+        counts = {}
+        for n in others:
+            for area in rules[n].meta.get("areas") or ["(no area)"]:
+                counts[area] = counts.get(area, 0) + 1
+        print(f"  {len(others)} more, by area (`sdd rules --area <area>`): " + ", ".join(f"{a} {c}" for a, c in sorted(counts.items())))
+    print("matching specs:")
+    for n in matched_specs:
+        print(f"  {n}\t{specs[n].meta.get('title', '')}")
+    unknown = sorted(f"{prefix}: {name}" for prefix, name in cited if name not in in_code)
+    if unknown:
+        print("cited in the code but unknown (renamed or never written?): " + ", ".join(unknown))
+    relevant = set(foundations if not matched else []) | set(matched) | set(matched_rules)
+    print("tasks referencing the matching ADRs, business rules or specs:")
+    for slug, t in sorted(tasks.items(), key=lambda kv: (kv[1].state != "done", kv[0])):
+        if relevant & set(linked_records(t.meta)) or set(matched_specs) & set(task_specs(t.meta)):
+            print(f"  {slug}\t{t.state}\t{t.meta.get('title', '')}")
+    print("questions on them (answered ones may carry requirements):")
+    for slug, q in sorted(questions.items(), key=lambda kv: (kv[1].state != "open", kv[0])):
+        if relevant & set(linked_records(q.meta)):
+            print(f"  {slug}\t{q.state}\t{q.meta.get('title', '')}")
+    print("ideas in these areas or on them (closed ones were planned or dropped already):")
+    for slug, i in sorted(ideas.items(), key=lambda kv: (kv[1].state != "open", kv[0])):
+        if relevant & set(linked_records(i.meta)) or matches(i.path, i.meta):
+            print(f"  {slug}\t{idea_state(i, tasks)}\t{i.meta.get('title', '')}")
+
+
+def cmd_checks(args):
+    """Project-specific review checks: the `## Review checks` of ADRs, business rules and specs in the given areas, or of
+    those a task's brief reads (plus the given areas, if any)."""
+    print_checks(Loaded(find_project(args.dir)), args.area, args.task)
+
+
+def print_checks(data, wanted_areas, task):
+    records, specs = data.records, data.specs
+    areas, linked = list(wanted_areas), set()
+    if task:
+        t = data.proj.get(task, data.tasks)
+        # What the brief reads, not everything in its records' areas: a record's areas are far wider than one change,
+        # and most of their checks wouldn't apply. Not `uses:`: a task that only relies on a component isn't reviewed
+        # against it.
+        linked = {name for name, _ in in_force(records, linked_records(t.meta))} | set(t.meta.get("spec") or [])
+    live = {n: a for n, a in records.items() if a.meta.get("status") in LIVE_STATUSES}
+    for name, item in sorted(list(live.items()) + list(specs.items())):
+        if (areas or task) and name not in linked and not area_matches(areas, item.meta.get("areas") or []):
+            continue
+        bullets = data.review_checks(item.path)
+        if not bullets:
+            continue
+        print(f"{name}\t{','.join(item.meta.get('areas') or [])}\t{item.meta.get('title', '')}")
+        for b in bullets:
+            print("  " + b.replace("\n", "\n  "))
+
+
+def add_links(path, meta, key, new):
+    if new:
+        current = list(meta.get(key) or [])
+        set_meta(path, key, current + [x for x in new if x not in current])
+
+
+LINKS = {
+    "task": ("arch", "rule", "spec", "uses"),
+    "question": ("task", "blocks", "arch", "rule"),
+    "idea": ("task", "arch", "rule", "areas"),
+    "spec": ("arch", "rule"),
+    "adr": ("amends", "supersedes"),
+    "rule": ("amends", "supersedes"),
+}
+LINK_KEYS = {"arch": ADR.link, "rule": RULE.link, "spec": "spec", "uses": "uses", "task": "tasks", "blocks": "blocks", "areas": "areas"}
+
+
+def cmd_link(args):
+    """Adds links to a task, question, idea or spec, or amends/supersedes links to an ADR or business rule, in any
+    state: a missing link is a fact about history, not a re-plan, and the alternative is editing frontmatter by hand."""
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    files = {"task": tasks, "question": proj.questions(), "idea": proj.ideas(), "spec": proj.specs(),
+             "adr": proj.records(ADR), "rule": proj.records(RULE)}
+    kinds = [k for k, items in files.items() if args.slug in items]
+    if args.as_ and args.as_ not in kinds:
+        raise Error(f"unknown {args.as_}: {args.slug}")
+    if not kinds:
+        raise Error(f"unknown task, question, idea, spec, architecture decision or business rule: {args.slug}")
+    if len(kinds) > 1 and not args.as_:
+        raise Error(f"{args.slug} is both a {' and a '.join(kinds)}; pass --as {'|'.join(kinds)}")
+    kind = args.as_ or kinds[0]
+    allowed = LINKS[kind]
+    given = [k for k in ("arch", "rule", "spec", "uses", "task", "blocks", "areas", "amends", "supersedes") if getattr(args, k)]
+    if not given:
+        raise Error("nothing to link")
+    for k in given:
+        if k not in allowed:
+            article = "an" if kind[0] in "aeiou" else "a"
+            raise Error(f"--{k} doesn't apply to {article} {kind}; {article} {kind} takes {', '.join('--' + x for x in allowed)}")
+    require_records(proj, args)
+    for x in [*args.spec, *args.uses]:
+        if x not in files["spec"]:
+            raise Error(f"unknown spec: {x}")
+    for x in [*args.task, *args.blocks]:
+        proj.get(x, tasks)
+    item = files[kind][args.slug]
+    if kind not in ("adr", "rule"):
+        for k in given:
+            add_links(item.path, item.meta, LINK_KEYS[k], getattr(args, k))
+        return
+    if item.legacy:
+        raise Error(f"{item.path} has no frontmatter to record links in")
+    records = files[kind]
+    for key, back in (("supersedes", "superseded-by"), ("amends", "amended-by")):
+        olds = getattr(args, key)
+        if args.slug in olds:
+            raise Error(f"{args.slug} can't {key[:-1]} itself")
+        for old in olds:
+            if old not in records:
+                raise Error(f"unknown {item.kind.label}: {old}")
+            if records[old].legacy:
+                raise Error(f"{records[old].path} has no frontmatter to record `{back}` in")
+        add_links(item.path, item.meta, key, olds)
+        for old in olds:
+            add_links(records[old].path, records[old].meta, back, [args.slug])
+            if key == "supersedes" and records[old].meta.get("status") != "superseded":
+                set_meta(records[old].path, "status", "superseded")
+            if key == "amends":
+                current = records[old].meta.get(back) or []
+                warn_amended(records, old, current + [args.slug] if args.slug not in current else current)
+
+
+def cmd_unlink(args):
+    """Removes `amends` relations from an ADR or business rule that turned out to be a separate decision, on both sides."""
+    proj = find_project(args.dir)
+    records = proj.all_records()
+    for name in [args.slug, *args.amends]:
+        if name not in records:
+            raise Error(f"unknown architecture decision or business rule: {name}")
+        if records[name].legacy:
+            raise Error(f"{records[name].path} has no frontmatter to record links in")
+    r = records[args.slug]
+    for old in args.amends:
+        if old not in (r.meta.get("amends") or []):
+            raise Error(f"{args.slug} doesn't amend {old}")
+    set_meta(r.path, "amends", [x for x in r.meta.get("amends") or [] if x not in args.amends])
+    for old in args.amends:
+        set_meta(records[old].path, "amended-by", [x for x in records[old].meta.get("amended-by") or [] if x != args.slug])
+        print(f"{args.slug} no longer amends {old}")
+
+
+def cmd_set(args):
+    """Sets the title or areas of an ADR, business rule or spec: frontmatter nobody is meant to edit by hand."""
+    proj = find_project(args.dir)
+    if args.title is None and args.areas is None:
+        raise Error("nothing to set: give --title or --areas")
+    title = None if args.title is None else args.title.strip()
+    if title == "":
+        raise Error("--title can't be empty")
+    if title and ("\n" in title or "\r" in title):
+        raise Error("--title can't contain a newline")
+    check_areas(args.areas or [])
+    records, specs = proj.all_records(), proj.specs()
+    found = [x for x in (records.get(args.name), specs.get(args.name)) if x]
+    if not found:
+        raise Error(f"unknown architecture decision, business rule or spec: {args.name}")
+    if len(found) > 1:
+        label = found[0].kind.label
+        raise Error(f"{args.name} is both {'an' if label[0] in 'aeiou' else 'a'} {label} and a spec")
+    item = found[0]
+    if getattr(item, "legacy", False):
+        raise Error(f"{item.path} has no frontmatter to record it in")
+    note = ""
+    if title is not None:
+        old = item.meta.get("title", "")
+        set_meta(item.path, "title", title)
+        with open(item.path) as f:
+            text = f.read()
+        body = FRONTMATTER_RE.match(text).end()
+        heading = re.search(r"^# (.*)$", without_code(text[body:]), re.M)
+        real = heading and text[body + heading.start(1):body + heading.end()].strip()
+        if heading and real == old:
+            text = text[:body + heading.start()] + f"# {title}" + text[body + heading.end():]
+            with open(item.path, "w") as f:
+                f.write(text)
+        elif heading:
+            note = f"; left its heading `# {real}` as it was, since it isn't the old title"
+    if args.areas is not None:
+        set_meta(item.path, "areas", args.areas)
+    print(f"updated {args.name}{note}")
+
+
+def cmd_defer(args):
+    proj = find_project(args.dir)
+    q = proj.get_question(args.slug)
+    if q.state != "open":
+        raise Error(f"question {args.slug} is {q.state}, not open")
+    tasks = proj.tasks()
+    for s in args.until:
+        proj.get(s, tasks)
+    set_meta(q.path, "revisit", args.until)
+    print(f"deferred {args.slug} until {', '.join(args.until)} are done")
+
+
+def deferred(q, tasks):
+    """An open question waiting on tasks that aren't done yet stays out of the default list."""
+    pending = [s for s in q.meta.get("revisit") or [] if tasks.get(s, Task(None, None, None, {})).state != "done"]
+    return q.state == "open" and pending
+
+
+def cmd_spec(args):
+    check_slug(args.slug)
+    check_areas(args.areas)
+    proj = find_project(args.dir)
+    if args.slug in proj.specs():
+        raise Error(f"spec {args.slug} already exists")
+    require_records(proj, args)
+    d = os.path.join(proj.root, "specs")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"{args.slug}.md")
+    with open(path, "w") as f:
+        f.write(SPEC_TEMPLATE.format(title=args.title, areas=", ".join(args.areas), **link_fields(args)))
+        f.write(FEATURE_SPEC_SECTIONS if args.feature else COMPONENT_SPEC_SECTIONS)
+    print(path)
+
+
+def cmd_dep(args):
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    if args.task not in tasks:
+        ideas = proj.ideas()
+        if args.task in ideas:
+            return idea_dep(proj, args, ideas[args.task], tasks)
+    for s in [args.task, *args.prereqs]:
+        proj.get(s, tasks)
+    t = tasks[args.task]
+    if t.state not in STARTABLE:
+        # Changing the plan of claimed or finished work behind its owner's back is how two plans
+        # for the same task come about; follow-up tasks that depend on it are the way instead.
+        raise Error(f"{args.task} is {t.state}: its prerequisites are fixed; plan follow-up tasks with `--after {args.task}` instead")
+    after = edit_after(list(t.meta.get("after") or []), args.action, args.prereqs, args.task)
+    tasks[args.task] = t._replace(meta={**t.meta, "after": after})
+    check_dag(tasks)
+    set_meta(t.path, "after", after)
+
+
+def edit_after(current, action, prereqs, slug):
+    if action == "add":
+        if slug in prereqs:
+            raise Error("a task can't depend on itself")
+        return current + [p for p in prereqs if p not in current]
+    missing = [p for p in prereqs if p not in current]
+    if missing:
+        raise Error("no such dependencies: " + ", ".join(f"{p} -> {slug}" for p in sorted(missing)))
+    return [p for p in current if p not in prereqs]
+
+
+def idea_dep(proj, args, idea, tasks):
+    # Ideas only wait on tasks: an idea that needs another one planned first is part of that one.
+    if idea.state != "open":
+        raise Error(f"idea {args.task} is {idea.state}")
+    for p in args.prereqs:
+        proj.get(p, tasks)
+    set_meta(idea.path, "after", edit_after(list(idea.meta.get("after") or []), args.action, args.prereqs, args.task))
+
+
+def cmd_rm(args):
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    t = proj.get(args.slug, tasks)
+    if t.state not in STARTABLE:
+        raise Error(f"only todo/tech-debt/bug tasks can be removed; {args.slug} is {t.state}")
+    deps = Graph.from_tasks(tasks).dependents(args.slug)
+    if deps:
+        raise Error(f"{args.slug} is a prerequisite of: {', '.join(deps)} (remove those dependencies first)")
+    waiting = sorted(s for s, i in proj.ideas().items() if args.slug in (i.meta.get("after") or []))
+    if waiting:
+        raise Error(f"ideas wait on {args.slug}: {', '.join(waiting)} (`sdd dep rm <idea> {args.slug}` first)")
+    os.remove(t.path)
+    proj.ensure_dirs()
+
+
+def cmd_list(args):
+    proj = find_project(args.dir)
+    rows = []
+    for slug, t in proj.tasks().items():
+        if args.state and t.state != args.state:
+            continue
+        if args.json:
+            rows.append({"slug": slug, "state": t.state, "date": t.date, "title": t.meta.get("title", ""), "claimed": t.meta.get("claimed", ""),
+                         **{k: t.meta.get(k) or [] for k in ("after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", "")})
+            continue
+        print("\t".join([slug, t.state if not t.date else f"done/{t.date}", t.meta.get("title", ""), t.meta.get("claimed", "")]))
+    if args.json:
+        print(json.dumps(rows))
+
+
+def cmd_ready(args):
+    proj = find_project(args.dir)
+    tasks, questions, records = proj.tasks(), proj.questions(), proj.all_records()
+    g = Graph.from_tasks(tasks)
+    ready = [s for s, t in tasks.items() if t.state in STARTABLE and not not_ready(g, s, tasks, questions, records)]
+    cycle = g.find_cycle()
+    if cycle and args.target is not None:
+        raise Error("dependency cycle: " + " -> ".join(cycle))
+    if cycle:
+        # Unrelated work can still go ahead, but nothing would otherwise say why these never show up.
+        print(f"dependency cycle: {' -> '.join(cycle)} (these tasks can never start; fix with `sdd dep rm`)", file=sys.stderr)
+    result = {"cycle": cycle or None}
+    if args.target is not None:
+        ready, behind, chain, closure, stuck = toward(proj, g, tasks, questions, records, ready, args.target)
+        result.update(target=args.target, done=tasks[args.target].state == "done", closure=sorted(closure), stuck=stuck)
+        order = lambda s: (-chain[s], -behind[s], s)
+    else:
+        # The tasks waiting behind each one, transitively, so whoever picks the next task can
+        # start the one that frees the most work.
+        behind = {s: len(downstream(g, [s])) - 1 for s in ready}
+        order = lambda s: (-behind[s], s)
+    rows = []
+    for slug in sorted(ready, key=order):
+        t = tasks[slug]
+        row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or []), t.meta.get("worker", "")]
+        rows.append({"slug": slug, "state": t.state, "title": t.meta.get("title", ""), "behind": behind[slug], "needs": t.meta.get("needs") or [],
+                     "worker": t.meta.get("worker", ""), **({"chain": chain[slug]} if args.target is not None else {})})
+        if not args.json:
+            print("\t".join(row + ([str(chain[slug])] if args.target is not None else [])))
+    if args.json:
+        print(json.dumps({**result, "ready": rows}))
+
+
+def toward(proj, g, tasks, questions, records, ready, target):
+    """The ready tasks the target still waits on, with the work waiting behind each on the way to
+    it and the unfinished tasks on its longest chain to it, target included.
+
+    All of the target's unfinished prerequisites must be done before it starts, so the order that
+    gets there soonest starts the longest chain first. Prints to stderr what the closure waits on
+    that finishing ready tasks won't free: open questions, proposed records, `needs`, work already in
+    progress, unknown prerequisites, and returns them too, with the closure. Assumes the graph has no cycle."""
+    t = proj.get(target, tasks)
+    if t.state == "done":
+        print(f"{target} is already done", file=sys.stderr)
+        return [], {}, {}, set(), {}
+    closure, stack = set(), [target]
+    while stack:
+        s = stack.pop()
+        if s not in closure and s in tasks and tasks[s].state != "done":
+            closure.add(s)
+            stack.extend(g.prereqs(s))
+    chain = {}
+
+    def length(s):
+        if s not in chain:
+            chain[s] = 1 if s == target else 1 + max(length(d) for d in g.dependents(s) if d in closure)
+        return chain[s]
+
+    ready = [s for s in ready if s in closure]
+    behind = {s: len(downstream(g, [s]) & closure) - 1 for s in ready}
+    for s in ready:
+        length(s)
+    stuck, held = [], {}
+    for s in sorted(closure):
+        reasons = ([f"question {q}" for q in open_blockers(questions, s)] + [f"proposed {r}" for r in unaccepted(records, tasks[s].meta)]
+                   + [f"needs {n}" for n in tasks[s].meta.get("needs") or []]
+                   + [f"unknown prerequisite {p}" for p in g.prereqs(s) if p not in tasks])
+        if tasks[s].state == "in-progress":
+            reasons.append("in-progress")
+        if reasons:
+            held[s] = reasons
+        if reasons and s == target:
+            print(f"{target} itself: {', '.join(reasons)}", file=sys.stderr)
+        elif reasons:
+            stuck.append(f"{s} ({', '.join(reasons)})")
+    if stuck:
+        print(f"{target} also waits on: " + "; ".join(stuck), file=sys.stderr)
+    return ready, behind, chain, closure, held
+
+
+def cmd_show(args):
+    proj = find_project(args.dir)
+    print_show(Loaded(proj), args.slug)
+
+
+def linked_questions(questions, slug):
+    return [(s, q) for s, q in sorted(questions.items()) if slug in (q.meta.get("tasks") or []) or slug in (q.meta.get("blocks") or [])]
+
+
+def print_show(data, slug):
+    tasks, questions, g = data.tasks, data.questions, data.graph
+    t = data.proj.get(slug, tasks)
+    print(f"slug: {slug}\nstate: {t.state}\ntitle: {t.meta.get('title', '')}\nfile: {t.path}")
+    if t.meta.get("claimed"):
+        print(f"claimed: {t.meta['claimed']}")
+    if t.meta.get("needs"):
+        print(f"needs: {', '.join(t.meta['needs'])}")
+    for key in ("worker", "escalated"):
+        if t.meta.get(key):
+            print(f"{key}: {t.meta[key]}")
+    state_of = lambda s: tasks[s].state if s in tasks else "missing"
+    print("prereqs:" + "".join(f"\n  {p}\t{state_of(p)}" for p in g.prereqs(slug)))
+    print("dependents:" + "".join(f"\n  {d}\t{state_of(d)}" for d in g.dependents(slug)))
+    records, specs = data.records, data.specs
+    for kind in KINDS:
+        print(f"{kind.link}:" + "".join(f"\n  {records[a].path if a in records and records[a].kind is kind else a + ' (missing)'}"
+                                        for a in t.meta.get(kind.link) or []))
+    print("specs:" + "".join(f"\n  {specs[s].path if s in specs else s + ' (missing)'}" for s in t.meta.get("spec") or []))
+    if t.meta.get("uses"):
+        print("uses:" + "".join(f"\n  {specs[s].path if s in specs else s + ' (missing)'}" for s in t.meta["uses"]))
+    related = linked_questions(questions, slug)
+    print("questions:" + "".join(f"\n  {s}\t{q.state}{' (blocks this task)' if slug in (q.meta.get('blocks') or []) else ''}\t{q.path}" for s, q in related))
+    if t.state in STARTABLE:
+        blockers = not_ready(g, slug, tasks, questions, records)
+        print("ready: " + ("yes" if not blockers else "no, waiting on " + ", ".join(blockers)))
+
+
+def summary(text, drop):
+    """A record without its `drop` sections, and the names of those it had. Review checks are left out too:
+    `sdd brief` prints them in its review checks section."""
+    kept, omitted = [], []
+    for i, part in enumerate(re.split(r"^(?=## )", text, flags=re.M)):
+        name = part.split("\n", 1)[0][3:].strip()
+        if i and name in drop:
+            omitted.append(name)
+        elif not i or name != CHECKS_SECTION:
+            kept.append(part)
+    return "".join(kept), omitted
+
+
+def printed(fn, *args):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        fn(*args)
+    return out.getvalue().rstrip()
+
+
+def spec_summary(text):
+    """A spec's `## Summary` section, or without one the text between its frontmatter and its first section."""
+    m = FRONTMATTER_RE.match(text)
+    parts = re.split(r"^(?=## )", text[m.end():] if m else text, flags=re.M)
+    return next((p for p in parts[1:] if p.split("\n", 1)[0][3:].strip() == "Summary"), parts[0]).strip()
+
+
+def render(data, path, form, full):
+    """(text, title suffix, bytes) of a file as `sdd brief` prints it: whole, without the `form` sections, or with
+    `form` "summary" as a spec's summary. Rendered once per form for all the briefs built from `data`."""
+    key = (path, form, full)
+    if key not in data.rendered:
+        with open(path) as f:
+            text, suffix = f.read().rstrip(), ""
+        if form == "summary" and not full:
+            text, suffix = spec_summary(text), " (summary only: --full)"
+        elif form and form != "summary" and not full:
+            text, omitted = summary(text, form)
+            text = text.rstrip()
+            suffix = f" (without {', '.join(omitted)}: --full)" if omitted else ""
+        data.rendered[key] = (text, suffix, len(text.encode()))
+    return data.rendered[key]
+
+
+def brief_parts(data, slug, review=False, full=False):
+    """The parts of `sdd brief <slug>` as (title, text, bytes, doc): doc is (kind, name) for an ADR, rule or spec,
+    for `sdd cost`. Each linked ADR or rule is followed by the records that changed it since."""
+    proj, tasks, questions, specs, records = data.proj, data.tasks, data.questions, data.specs, data.records
+    t = proj.get(slug, tasks)
+    status = printed(print_show, data, slug)
+    parts = [("status (sdd show)", status, len(status.encode()), None)]
+    # (label, path or missing name, what to drop unless --full, (status, pointer), doc): a superseded or retired
+    # record is only a pointer.
+    files = [("task", t.path, (), None, None)]
+    for name, via in in_force(records, linked_records(t.meta)):
+        r = records.get(name)
+        if r is None:
+            files.append((next(k.label for k in KINDS if name in (t.meta.get(k.link) or [])), name, (), None, None))
+            continue
+        label, doc = r.kind.label + (f", {via[0]} {via[1]}" if via else ""), (r.kind.name, name)
+        successors = r.meta.get("superseded-by") or []
+        if r.meta.get("status") == "superseded" and successors:
+            files.append((label, r.path, (), ("superseded", f"Superseded by {', '.join(successors)}: read that instead."), doc))
+        elif r.meta.get("status") == "superseded":
+            files.append((label, r.path, (), ("superseded", "Superseded, with no successor: no longer in force."), doc))
+        elif r.meta.get("status") == "retired":
+            files.append((label, r.path, (), ("retired", f"Retired: {retired_as(r.meta)}."), doc))
+        else:
+            files.append((label, r.path, ADR_FULL_ONLY if r.kind is ADR else (), None, doc))
+    whole = t.meta.get("spec") or []
+    for x in task_specs(t.meta):
+        files.append(("spec" if x in whole else "spec (uses)", specs[x].path if x in specs else x, () if x in whole else "summary", None,
+                      ("spec", x) if x in specs else None))
+    files += [(f"question ({q.state})", q.path, ANSWERED_FULL_ONLY if q.state == "answered" else (), None, None)
+              for _, q in linked_questions(questions, slug)]
+    # The worker reads them too, so that what it builds leaves room for them before the reviewer checks it does.
+    files += [("dependent task", tasks[d].path, DEPENDENT_FULL_ONLY, None, None) for d in data.graph.dependents(slug)]
+    if review:
+        files += [(name, doc_path(proj, name), (), None, None) for name in PROJECT_DOCS if os.path.isfile(doc_path(proj, name))]
+    for kind, path, form, pointer, doc in files:
+        if not os.path.isabs(path):
+            parts.append((f"{kind}: {path} (missing)", "", 0, None))
+            continue
+        title = f"{kind}: {os.path.relpath(path, proj.root)}"
+        if pointer:
+            parts.append((f"{title} ({pointer[0]})", pointer[1], len(pointer[1].encode()), doc))
+            continue
+        text, suffix, size = render(data, path, form, full)
+        parts.append((title + suffix, text, size, doc))
+    checks = printed(print_checks, data, [], slug)
+    parts.append(("review checks (sdd checks --task)", checks, len(checks.encode()), None))
+    return parts
+
+
+def pr_part(title, text):
+    return (title, text, len(text.encode()), None)
+
+
+def fix_parts(slug):
+    """The PR's description and the latest review, for the worker that fixes it: the review must be of the checked-out commit."""
+    repo = toplevel()
+    number = find_pr(repo, slug)
+    description = host("pr-body", number, cwd=repo)
+    reviews = [m for m in pr_markers(repo, number) if m.kind == "sdd-review"]
+    if not reviews:
+        raise Error(f"PR #{number} has no sdd-review comment to fix")
+    latest = reviews[-1]
+    head, commit = git("rev-parse", "HEAD", cwd=repo).stdout.strip(), marker_field(latest, "commit")
+    if not (head.startswith(commit) or commit.startswith(head)):
+        raise Error(f"the latest review (comment {latest.id}) is of commit {commit}, but HEAD is {head}: "
+                    "check out the commit it reviewed, or wait for the review of this one")
+    return [pr_part(f"PR #{number} description", description.rstrip()), pr_part(f"latest review: comment {latest.id}", latest.body.rstrip())]
+
+
+def rereview_parts(slug):
+    """The earlier reviews and decisions on the PR, and the commits the fixes made. A review of a branch with no PR
+    yet, or with the host out of reach, is the first one: it only says so on stderr."""
+    try:
+        repo = toplevel()
+        number = find_pr(repo, slug)
+        markers = pr_markers(repo, number)
+        fixes = fixes_range(markers)
+    except Error as e:
+        print(f"sdd: no earlier reviews read: {e}", file=sys.stderr)
+        return []
+    parts = [pr_part(f"{m.kind} comment {m.id}", m.body.rstrip()) for m in markers]
+    return parts + ([pr_part("fixes since the last review (git diff range)", fixes)] if fixes else [])
+
+
+def cmd_brief(args):
+    """Prints a task and everything linked to it, review checks included so a worker keeps them from the start:
+    what `working.md` asks a worker to read, and with `--review` what `reviewing.md` asks a reviewer to read, in
+    one output instead of a dozen reads. A table of contents with sizes comes first, ADRs, specs the task only uses
+    and answered questions are cut to what binds the work unless `--full`, and a brief too long for a tool to print
+    in full goes to a file. `--fix` adds the PR's description and the latest review, and `--review` the earlier reviews
+    and decisions and the commits the fixes made, all in the same output."""
+    parts = brief_parts(Loaded(find_project(args.dir)), args.slug, args.review, args.full)
+    if args.fix:
+        parts += fix_parts(args.slug)
+    elif args.review:
+        parts += rereview_parts(args.slug)
+    toc = "contents (bytes):\n" + "".join(f"  {size:>6}  {title}\n" for title, _, size, _ in parts)
+    brief = toc + "".join(f"\n=== {title}\n\n{text}\n" for title, text, _, _ in parts)
+    if len(brief) <= BRIEF_MAX:
+        print(brief, end="")
+        return
+    fd, path = tempfile.mkstemp(prefix=f"sdd-brief-{args.slug}-", suffix=".md")
+    with os.fdopen(fd, "w") as f:
+        f.write(brief)
+    print(f"{toc}\nThe brief is {len(brief.encode())} bytes, too long to print in full: read it from {path}")
+
+
+def brief_costs(data):
+    """The brief size of each live task, and the bytes each ADR, rule and spec adds to each brief that loads it:
+    ({slug: bytes}, {(kind, name): [bytes per task]})."""
+    sizes, docs = {}, {}
+    for slug, t in data.tasks.items():
+        if t.state == "done":
+            continue
+        parts = brief_parts(data, slug)
+        sizes[slug] = sum(size for _, _, size, _ in parts)
+        for _, _, size, doc in parts:
+            if doc:
+                docs.setdefault(doc, []).append(size)
+    return sizes, docs
+
+
+def cmd_cost(args):
+    """What the docs cost to read: each ADR, rule and spec by the bytes it adds to the live tasks' briefs, summed
+    over the tasks that load it, after a line on how long those briefs are."""
+    data = Loaded(find_project(args.dir))
+    sizes, docs = brief_costs(data)
+    if not sizes:
+        print("0 live tasks")
+        return
+    values = sorted(sizes.values())
+    largest = max(sizes, key=lambda s: (sizes[s], s))
+    print(f"{len(sizes)} live tasks, brief bytes: median {int(statistics.median(values))}, "
+          f"90th percentile {values[-(-9 * len(values) // 10) - 1]}, largest {sizes[largest]} ({largest})")
+    rows = []
+    for (kind, name), loads in docs.items():
+        item = data.specs[name] if kind == "spec" else data.records[name]
+        if not args.area or area_matches(args.area, item.meta.get("areas") or []):
+            rows.append((sum(loads), max(loads), len(loads), kind, name))
+    for row in sorted(rows, key=lambda r: (-r[0], r[4]))[:args.top]:
+        print("\t".join(map(str, row)))
+
+
+def cmd_ask(args):
+    check_slug(args.slug)
+    proj = find_project(args.dir)
+    tasks, questions = proj.tasks(), proj.questions()
+    if args.slug in questions:
+        raise Error(f"question {args.slug} already exists")
+    for s in [*args.task, *args.blocks]:
+        proj.get(s, tasks)
+    require_records(proj, args)
+    proj.ensure_dirs()
+    path = os.path.join(proj.questions_dir, "open", f"{args.slug}.md")
+    with open(path, "w") as f:
+        f.write(QUESTION_TEMPLATE.format(title=args.title, tasks=", ".join(args.task), blocks=", ".join(args.blocks),
+                                         date=today(), **link_fields(args)))
+    print(path)
+
+
+def cmd_questions(args):
+    proj = find_project(args.dir)
+    questions = proj.questions()
+
+    def priority(item):
+        # Open first; among them, the ones holding back the most work, then the oldest.
+        slug, q = item
+        return (q.state != "open", -len(q.meta.get("blocks") or []), -len(q.meta.get("tasks") or []), q.meta.get("asked", ""), slug)
+
+    all_tasks, rows = proj.tasks(), []
+    since = questions_added_since(proj, args.since) if args.since else None
+    for slug, q in sorted(questions.items(), key=priority):
+        tasks, blocks = q.meta.get("tasks") or [], q.meta.get("blocks") or []
+        if (q.state != "open" or deferred(q, all_tasks)) and not args.all:
+            continue
+        if since is not None and slug not in since:
+            continue
+        if args.stale and not stale_question(q, all_tasks):
+            continue
+        if args.task and args.task not in tasks and args.task not in blocks:
+            continue
+        if args.arch and args.arch not in (q.meta.get(ADR.link) or []):
+            continue
+        if args.rule and args.rule not in (q.meta.get(RULE.link) or []):
+            continue
+        state = f"deferred until {','.join(q.meta['revisit'])}" if deferred(q, all_tasks) else q.state
+        if args.json:
+            rows.append({"slug": slug, "state": q.state, "deferred": bool(deferred(q, all_tasks)), "title": q.meta.get("title", ""),
+                         "tasks": tasks, "blocks": blocks, "asked": q.meta.get("asked", "")})
+            continue
+        print("\t".join([slug, state, q.meta.get("title", ""), ",".join(tasks), ",".join(blocks), q.meta.get("asked", "")]))
+    if args.json:
+        print(json.dumps(rows))
+
+
+def questions_added_since(proj, rev):
+    """Slugs of the questions whose file was added after `rev`, so a run can report what it raised."""
+    if proj.mode == "local":
+        raise Error("local mode: the data isn't in git, --since has no history to read")
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(proj.questions_dir, repo)
+    r = git("diff", "--name-only", "--diff-filter=A", rev, "HEAD", "--", rel, cwd=repo, check=False)
+    if r.returncode != 0:
+        raise Error(f"git diff {rev}..HEAD failed:\n{r.stderr.strip()}")
+    return {os.path.basename(p)[:-3] for p in r.stdout.split() if p.endswith(".md")}
+
+
+def blockers(proj):
+    """Open questions holding up work right now: each blocks a startable task whose prerequisites
+    are all done, so the answer is the only thing in the way. Ranked by how much work waits behind
+    the tasks it blocks (them plus their transitive dependents), then oldest first."""
+    tasks, questions = proj.tasks(), proj.questions()
+    g = Graph.from_tasks(tasks)
+    open_count = sum(1 for q in questions.values() if q.state == "open" and not deferred(q, tasks))
+
+    rows = []
+    for slug, q in questions.items():
+        if q.state != "open" or deferred(q, tasks):
+            continue
+        # An in-progress task blocked by a question is work already built, held for the answer.
+        waiting = sorted(s for s in q.meta.get("blocks") or []
+                         if s in tasks and (tasks[s].state == "in-progress" or tasks[s].state in STARTABLE and not unmet(g, s, tasks)))
+        if waiting:
+            rows.append({"slug": slug, "title": q.meta.get("title", ""), "blocks": waiting,
+                         "held": [s for s in waiting if tasks[s].state == "in-progress"],
+                         "downstream": len(downstream(g, waiting)), "asked": q.meta.get("asked", "")})
+    rows.sort(key=lambda r: (-r["downstream"], r["asked"], r["slug"]))
+    return {"open": open_count, "blockers": rows}
+
+
+def on_main(proj, fn):
+    """Runs `fn(Project)` on the data root as the remote main branch has it, in a throwaway
+    worktree, so a session sees what everyone else merged rather than a checkout that may be
+    behind. Local-mode data isn't in git: `fn` runs on the working copy."""
+    if proj.mode == "local":
+        return fn(proj)
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(proj.root, repo)
+    base = default_branch(repo)
+    git("fetch", "-q", REMOTE, base, cwd=repo, check=False)
+    tmp = tempfile.mkdtemp(prefix="tasks-")
+    try:
+        git("worktree", "add", "--detach", "-q", tmp, f"{REMOTE}/{base}", cwd=repo)
+        return fn(Project(os.path.join(tmp, rel), proj.mode))
+    finally:
+        git("worktree", "remove", "--force", tmp, cwd=repo, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_blockers(args, proj=None):
+    result = blockers(proj or find_project(args.dir))  # `--main` is handled in run_command()
+    if args.json:
+        print(json.dumps(result))
+        return
+    if not result["blockers"]:
+        print(f"no question alone blocks a task ({result['open']} open)")
+        return
+    print(f"open: {result['open']}")
+    for r in result["blockers"]:
+        blocks = ",".join(s + (" (in-progress)" if s in r["held"] else "") for s in r["blocks"])
+        print("\t".join([r["slug"], r["title"], blocks, str(r["downstream"]), r["asked"]]))
+
+
+def cmd_answer(args):
+    proj = find_project(args.dir)
+    q = proj.get_question(args.slug)
+    if q.state != "open":
+        raise Error(f"question {args.slug} is already answered")
+    if not sections(q.path).get("Answer"):
+        raise Error(f"{q.path}: write the answer under `## Answer` first")
+    set_meta(q.path, "answered", today())
+    print(proj.move(q.path, os.path.join(proj.questions_dir, "answered")))
+
+
+def idea_waiting(idea, tasks):
+    """The tasks an open idea waits on: planning it before they are done designs against code that doesn't exist yet."""
+    return [s for s in idea.meta.get("after") or [] if tasks.get(s, Task(None, None, None, {})).state != "done"]
+
+
+def idea_state(idea, tasks):
+    if idea.state != "open":
+        return idea.state
+    waiting = idea_waiting(idea, tasks)
+    return f"waiting on {','.join(waiting)}" if waiting else "ready"
+
+
+def cmd_idea(args):
+    check_slug(args.slug)
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    if args.slug in proj.ideas():
+        raise Error(f"idea {args.slug} already exists")
+    for s in [*args.after, *args.task]:
+        proj.get(s, tasks)
+    require_records(proj, args)
+    proj.ensure_dirs()
+    path = os.path.join(proj.ideas_dir, "open", f"{args.slug}.md")
+    with open(path, "w") as f:
+        f.write(IDEA_TEMPLATE.format(title=args.title, areas=", ".join(args.areas), after=", ".join(args.after),
+                                     tasks=", ".join(args.task), date=today(), **link_fields(args)))
+    print(path)
+
+
+def cmd_ideas(args):
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    rows = []
+    for slug, i in proj.ideas().items():
+        if i.state != "open" and not args.all:
+            continue
+        if args.ready and (i.state != "open" or idea_waiting(i, tasks)):
+            continue
+        if args.area and not area_matches(args.area, i.meta.get("areas") or []):
+            continue
+        rows.append((i.state != "open", bool(idea_waiting(i, tasks)), i.meta.get("raised", ""), slug, i))
+    for *_, slug, i in sorted(rows, key=lambda r: r[:4]):
+        print("\t".join([slug, idea_state(i, tasks), i.meta.get("title", ""), ",".join(i.meta.get("areas") or []), i.meta.get("raised", "")]))
+
+
+def cmd_close_idea(args):
+    """Closes an idea once planning turned it into tasks and ADRs (`--into`) or dropped it; either way the
+    Outcome says what happened, so the idea isn't raised again as new."""
+    proj = find_project(args.dir)
+    i = proj.ideas().get(args.slug)
+    if not i:
+        raise Error(f"unknown idea: {args.slug}")
+    if i.state != "open":
+        raise Error(f"idea {args.slug} is already closed")
+    known = set(proj.tasks()) | set(proj.all_records()) | set(proj.specs())
+    for x in args.into:
+        if x not in known:
+            raise Error(f"unknown task, architecture decision, business rule or spec: {x}")
+    if not sections(i.path).get("Outcome"):
+        raise Error(f"{i.path}: write what became of it under `## Outcome` first")
+    set_meta(i.path, "closed", today())
+    if args.into:
+        set_meta(i.path, "into", args.into)
+    print(proj.move(i.path, os.path.join(proj.ideas_dir, "closed")))
+
+
+def data_markdown(proj):
+    """The markdown files of the task data, whose links `validate` checks and `retire --delete` rewrites: the project
+    docs, and everything under tasks, questions, ideas, specs, ADRs and business rules. Not the rest of a data root,
+    which may be a repo's root with vendored or generated files."""
+    for name in PROJECT_DOCS:
+        if os.path.isfile(doc_path(proj, name)):
+            yield doc_path(proj, name)
+    for d in (proj.tasks_dir, proj.questions_dir, proj.ideas_dir, *(os.path.join(proj.root, x) for x in ("specs", ADR.dir, RULE.dir))):
+        for top, dirs, files in os.walk(d):
+            dirs.sort()
+            yield from (os.path.join(top, f) for f in sorted(files) if f.endswith(".md"))
+
+
+def check_review_checks(path):
+    """A reviewer reads checks from many files at once: each must be one bullet it can tick, and few enough to read."""
+    bullets, prose = review_checks(path)
+    out = []
+    if prose:
+        out.append(f"{path}: `## {CHECKS_SECTION}` has lines that aren't bullets; each check is one `- ` item a reviewer can verify")
+    if len(bullets) > CHECKS_MAX:
+        out.append(f"{path}: over {CHECKS_MAX} review checks; keep the ones a reviewer can't infer from the decision itself")
+    return out
+
+
+def accumulations(proj, tasks, questions, records, specs):
+    """What grows with every plan and lengthens what each worker and reviewer reads, and broken links."""
+    out = []
+    adrs = {n: r for n, r in records.items() if r.kind is ADR}
+    for name, own, shared, linked in consolidation_candidates(adrs, tasks):
+        if len(own) + len(shared) > AMENDMENTS_MAX:
+            out.append(f"{name} has {len(own) + len(shared)} amendments, linked by {linked} live tasks: restate it in one record "
+                       "(maintenance.md; `sdd adrs --amended`)")
+    stale = sum(1 for q in questions.values() if stale_question(q, tasks))
+    if stale:
+        out.append(f"{stale} open questions link only done tasks: close them (answering.md, \"Stale questions\"; `sdd questions --stale`)")
+    checked = [(item.meta.get("areas") or [], len(review_checks(item.path)[0]))
+               for item in [*(r for r in records.values() if r.meta.get("status") in LIVE_STATUSES), *specs.values()]]
+    for area in sorted({a for areas, _ in checked for a in areas}):
+        counts = [n for areas, n in checked if n and area_matches([area], areas)]
+        if sum(counts) > CHECKS_AREA_MAX:
+            out.append(f"area {area} collects {sum(counts)} review checks from {len(counts)} records: retire the ones a test or lint "
+                       f"enforces (maintenance.md; `sdd checks --area {area}`)")
+    for path in data_markdown(proj):
+        with open(path) as f:
+            top = os.path.dirname(path)
+            broken = [t for t, p in link_targets(f.read()) if p and not os.path.exists(os.path.join(top, urllib.parse.unquote(p)))]
+        if broken:
+            out.append(f"{path}: links that don't resolve: {', '.join(broken)}")
+    return out
+
+
+def cmd_validate(args):
+    proj = find_project(args.dir)
+    errors, warnings = [], []
+    seen, tasks = {}, {}
+    for slug, state, path, date in proj.task_files():
+        if slug in seen:
+            errors.append(f"duplicate task slug {slug}: {seen[slug]} and {path}")
+        seen[slug] = path
+        if not SLUG_RE.match(slug):
+            errors.append(f"invalid slug: {path}")
+        if date is not None and not DATE_RE.match(date):
+            errors.append(f"done directory is not a YYYY-MM-DD date: {os.path.dirname(path)}")
+        try:
+            meta = frontmatter(path)
+        except Error as e:
+            errors.append(str(e))
+            continue
+        if not meta.get("title"):
+            errors.append(f"{path}: missing title")
+        if "worker" in meta and meta["worker"] != "light":
+            errors.append(f"{path}: worker must be `light`, got {meta['worker']!r}; leave it out for the default model")
+        if "escalated" in meta and meta.get("worker") != "light":
+            errors.append(f"{path}: escalated needs worker: light; only a light task is escalated")
+        elif "escalated" in meta and not (meta["escalated"].isdigit() and int(meta["escalated"]) >= 1):
+            errors.append(f"{path}: escalated must be the review round, a positive number, got {meta['escalated']!r}")
+        tasks[slug] = Task(state, path, date, meta)
+    for d in proj.state_dirs():
+        # Projects set up before ideas existed get their directories from the next mutating command.
+        if os.path.dirname(d) == proj.ideas_dir and not os.path.isdir(proj.ideas_dir):
+            continue
+        if not os.path.isfile(os.path.join(d, ".gitkeep")):
+            errors.append(f"missing {os.path.relpath(d, proj.root)}/.gitkeep (any mutating `sdd` command recreates it)")
+    g = Graph.from_tasks(tasks)
+    for slug, t in sorted(tasks.items()):
+        for p in t.meta.get("after") or []:
+            if p == slug:
+                errors.append(f"self-dependency: {slug}")
+            elif p not in tasks:
+                errors.append(f"{t.path}: unknown prerequisite {p}")
+    cycle = g.find_cycle()
+    if cycle:
+        errors.append("dependency cycle: " + " -> ".join(cycle))
+    specs, records = proj.specs(), {}
+    data_repo = try_toplevel(proj.root)
+    base_ref = None
+    if data_repo and proj.mode == "shared":
+        base_ref = f"{REMOTE}/{default_branch(data_repo)}"
+        if git("rev-parse", "--verify", "--quiet", base_ref, cwd=data_repo, check=False).returncode != 0:
+            base_ref = None
+    for kind in KINDS:
+        of_kind = proj.records(kind)
+        for name, a in of_kind.items():
+            if name in records:
+                errors.append(f"{a.path}: same name as {records[name].path}; names are unique across ADRs and business rules")
+            records[name] = a
+            if not RECORD_RE.match(name + ".md"):
+                errors.append(f"{kind.label} name is not YYYY-MM-DD-<slug>.md: {a.path}")
+            if a.legacy:
+                warnings.append(f"{a.path}: no frontmatter")
+                continue
+            status = a.meta.get("status", "")
+            if status not in RECORD_STATUSES:
+                errors.append(f"{a.path}: status must be one of {', '.join(RECORD_STATUSES)}, got {status!r}")
+            if not a.meta.get("areas"):
+                warnings.append(f"{a.path}: no areas, so `sdd context` can't find it by area")
+            for key in ("supersedes", "amends", "superseded-by", "amended-by"):
+                for ref in a.meta.get(key) or []:
+                    if ref not in of_kind:
+                        errors.append(f"{a.path}: unknown {kind.label} {ref} in {key}")
+            if status == "retired":
+                for x in a.meta.get("into") or []:
+                    if x not in specs:
+                        warnings.append(f"{a.path}: retired into spec {x}, which no longer exists; point `into:` at the spec that describes the detail now")
+            with open(a.path) as f:
+                text = f.read()
+            body = sections(a.path)
+            if kind is ADR:
+                # Once accepted the body changes only with the user's agreement, so the warning would stay on every long
+                # record already agreed. The same goes for an Intent, which older records don't have.
+                if status == "proposed" and len(text.splitlines()) > ADR_MAX_LINES:
+                    warnings.append(f"{a.path}: over {ADR_MAX_LINES} lines; an ADR records a decision, a description of how things are belongs in a spec (`sdd spec`)")
+                if status == "proposed" and not body.get("Intent"):
+                    warnings.append(f"{a.path}: empty or missing `## Intent`; say in a line or two what the decision is for, so a case it doesn't cover is settled from it")
+                if status != "proposed" and not body.get("Alternatives considered"):
+                    warnings.append(f"{a.path}: no alternatives considered; a decision with no alternatives reads as a spec, or wasn't one")
+            else:
+                if not body.get("Rule"):
+                    (warnings if status == "proposed" else errors).append(f"{a.path}: empty `## Rule` section; the rule is what later changes must keep")
+                if status == "proposed" and not body.get("Questions it answers"):
+                    warnings.append(f"{a.path}: empty or missing `## Questions it answers`; a rule earns its place by the cases it settles without asking anyone")
+            warnings += check_review_checks(a.path)
+            if base_ref and status != "proposed":
+                rel = os.path.relpath(a.path, data_repo)
+                r = git("show", f"{base_ref}:{rel}", cwd=data_repo, check=False)
+                if r.returncode == 0:
+                    old_meta = parse_frontmatter(r.stdout)
+                    if old_meta is not None and old_meta.get("status") != "proposed" and frozen_wording(r.stdout) != frozen_wording(text):
+                        warnings.append(f"{a.path}: body changed since {base_ref}; changing an accepted {kind.label} is the user's call, so they agree to it before it merges")
+
+    def check_records(path, meta, history=False):
+        # A record deleted with `sdd retire --delete` is unlinked from live files only: history keeps its name.
+        for kind in KINDS:
+            for a in meta.get(kind.link) or []:
+                if (a not in records and not history) or (a in records and records[a].kind is not kind):
+                    errors.append(f"{path}: unknown {kind.label} {a}")
+
+    used = {x for t in tasks.values() if t.state != "done" for x in t.meta.get("uses") or []}
+    for name, s in specs.items():
+        if not SLUG_RE.match(name):
+            errors.append(f"invalid spec slug: {s.path}")
+        if not s.meta.get("title"):
+            errors.append(f"{s.path}: missing title")
+        if not s.meta.get("areas"):
+            warnings.append(f"{s.path}: no areas, so `sdd context` can't find it by area")
+        check_records(s.path, s.meta)
+        body = sections(s.path)
+        linking = [t for t in tasks.values() if name in task_specs(t.meta)]
+        if name in used and not body.get("Summary"):
+            warnings.append(f"{s.path}: live tasks use it (`uses:`) but it has no `## Summary`, which is all `sdd brief` prints for them; "
+                            "say in a few lines what the component is for and what others may rely on")
+        if len(body.get("Summary", "").splitlines()) > SUMMARY_MAX_LINES:
+            warnings.append(f"{s.path}: `## Summary` over {SUMMARY_MAX_LINES} lines; it is what tasks that only use the component read")
+        if ("Goal" in body or "How it works" in body) and linking and all(t.state == "done" for t in linking):
+            warnings.append(f"{s.path}: a feature spec whose tasks are all done; move what lasts to component specs, ADRs and rules, "
+                            "then delete it (maintenance.md)")
+        for name in ("Goal", "How it works"):
+            if name in body and not body[name]:
+                warnings.append(f"{s.path}: empty `## {name}` section; a feature spec is what workers settle open details from")
+        warnings += check_review_checks(s.path)
+    for slug, t in sorted(tasks.items()):
+        check_records(t.path, t.meta, t.state == "done")
+        for s in task_specs(t.meta):
+            # A feature spec is deleted once its last task is done: done tasks keep naming it as history.
+            if s not in specs and t.state != "done":
+                errors.append(f"{t.path}: unknown spec {s}")
+        if t.state in ("in-progress", "done"):
+            blockers = [p for p in unmet(g, slug, tasks) if p in tasks]
+            if blockers:
+                warnings.append(f"{slug} is {t.state} but prerequisites aren't done: {', '.join(blockers)}")
+    seen, questions = {}, {}
+    for slug, state, path in proj.question_files():
+        if slug in seen:
+            errors.append(f"duplicate question slug {slug}: {seen[slug]} and {path}")
+        seen[slug] = path
+        if not SLUG_RE.match(slug):
+            errors.append(f"invalid slug: {path}")
+        try:
+            meta = frontmatter(path)
+        except Error as e:
+            errors.append(str(e))
+            continue
+        questions[slug] = Question(state, path, meta)
+        body = sections(path)
+        # A question is read long after the conversation that raised it, so it must stand alone.
+        for name in ("Question", "Context"):
+            if not body.get(name):
+                errors.append(f"{path}: empty `## {name}` section")
+        if state == "answered" and not body.get("Answer"):
+            errors.append(f"{path}: answered without an `## Answer`")
+        if state == "open" and body.get("Answer"):
+            warnings.append(f"{path}: has an answer but is still open (run `sdd answer {slug}`)")
+        for key in ("tasks", "blocks", "revisit"):
+            for s in meta.get(key) or []:
+                if s not in tasks:
+                    errors.append(f"{path}: unknown task {s} in {key}")
+        check_records(path, meta, state == "answered")
+        if not meta.get("title"):
+            errors.append(f"{path}: missing title")
+        if not (meta.get("tasks") or linked_records(meta)):
+            warnings.append(f"{path}: links to no task, architecture decision or business rule, so nobody will find it from there")
+    # An in-progress task blocked by a question is held for a decision (`working.md`), not an error.
+    for slug, t in sorted(tasks.items()):
+        if t.state == "done":
+            blocking = open_blockers(questions, slug)
+            if blocking:
+                warnings.append(f"{slug} is done but blocked by open questions: {', '.join(blocking)}")
+    seen, ideas = {}, {}
+    for slug, state, path in proj.idea_files():
+        if slug in seen:
+            errors.append(f"duplicate idea slug {slug}: {seen[slug]} and {path}")
+        seen[slug] = path
+        if not SLUG_RE.match(slug):
+            errors.append(f"invalid slug: {path}")
+        try:
+            meta = frontmatter(path)
+        except Error as e:
+            errors.append(str(e))
+            continue
+        ideas[slug] = Idea(state, path, meta)
+        body = sections(path)
+        # Planned weeks later by someone who wasn't there: a bare title can't be designed from.
+        for name in ("Idea", "Context"):
+            if not body.get(name):
+                errors.append(f"{path}: empty `## {name}` section")
+        if state == "closed" and not body.get("Outcome"):
+            errors.append(f"{path}: closed without an `## Outcome`")
+        if not meta.get("title"):
+            errors.append(f"{path}: missing title")
+        for key in ("after", "tasks"):
+            for s in meta.get(key) or []:
+                if s not in tasks:
+                    errors.append(f"{path}: unknown task {s} in {key}")
+        check_records(path, meta, state == "closed")
+        for x in meta.get("into") or []:
+            # `close-idea` checked each name existed, and a feature spec is deleted once its tasks are done: a closed
+            # idea's `into` is history. A deleted spec can't be told from other names that are gone, so none are errors.
+            if x not in tasks and x not in records and x not in specs and state != "closed":
+                errors.append(f"{path}: unknown task, architecture decision, business rule or spec {x} in into")
+        if state == "open" and not meta.get("areas"):
+            warnings.append(f"{path}: no areas, so `sdd context` won't show it when planning in its areas")
+    warnings += accumulations(proj, tasks, questions, records, specs)
+    data = Loaded(proj)
+    data.tasks, data.questions, data.specs, data.records = tasks, questions, specs, records
+    try:
+        sizes, _ = brief_costs(data)
+    except Error as e:
+        sizes = {}
+        warnings.append(f"can't compute the median brief size: {e}")
+    if sizes and statistics.median(sizes.values()) > BRIEF_MAX / 2:
+        warnings.append(f"the median brief of the {len(sizes)} live tasks is {int(statistics.median(sizes.values()))} bytes, over half of "
+                        f"the {BRIEF_MAX} a tool prints in full: `sdd cost` shows the docs that cost the most to read (maintenance.md)")
+    if proj.mode == "shared" and not args.dir:
+        # Code cites records by name, so a renamed one or one that changed leaves comments pointing at the past.
+        # Warnings, not errors: code written before the workflow may cite informally.
+        for prefix, name, path, lineno in citations([toplevel()], skip=os.path.abspath(proj.root)):
+            r, where = records.get(name), f"{os.path.relpath(path)}:{lineno}"
+            if not r:
+                warnings.append(f"{where}: cites {prefix}: {name}, which doesn't exist")
+            elif r.kind.cite != prefix:
+                warnings.append(f"{where}: cites {prefix}: {name}, which is a {r.kind.label}; cite it as `{r.kind.cite}: {name}`")
+            elif r.meta.get("status") == "superseded":
+                warnings.append(f"{where}: cites {prefix}: {name}, superseded by {', '.join(r.meta.get('superseded-by') or [])}")
+            elif r.meta.get("status") == "retired":
+                warnings.append(f"{where}: cites {prefix}: {name}, retired: {retired_as(r.meta)}")
+        # The section in the agent file is a copy of this CLI's template, so repos fall behind upgrades.
+        repo = toplevel()
+        marker, marker_file = read_marker(repo)
+        if marker_file:
+            with open(os.path.join(repo, marker_file)) as f:
+                content = f.read()
+            m = re.search(rf"{re.escape(SECTION_HEADER)}.*?{re.escape(SECTION_FOOTER)}\n?", content, re.S)
+            if m and m.group(0) != format_section(marker, hosting_lines(m.group(0))):
+                warnings.append(f"{marker_file}: the task workflow section is from an older version (run `sdd init` to refresh it)")
+    for name in PROJECT_DOCS:
+        status, issues = doc_status(proj, name)
+        if status == "missing":
+            warnings.append(f"no {PROJECT_DOCS[name][0]}: planning sessions won't know the project's {name} (`sdd doc new {name}`)")
+        for issue in issues:
+            errors.append(f"{doc_path(proj, name)}: {issue}")
+    for w in warnings:
+        print(f"warning: {w}")
+    for e in errors:
+        print(f"error: {e}")
+    if not errors:
+        open_q = sum(1 for q in questions.values() if q.state == "open")
+        open_i = sum(1 for i in ideas.values() if i.state == "open")
+        n_adrs = sum(1 for r in records.values() if r.kind is ADR)
+        print(f"ok: {len(tasks)} tasks, {len(g.edges)} dependencies, {n_adrs} architecture decisions, {len(records) - n_adrs} business rules, "
+              f"{open_q} open questions, {open_i} open ideas")
+    return 1 if errors else 0
+
+
+def cmd_render(args):
+    proj = find_project(args.dir)
+    tasks = proj.tasks()
+    g = Graph.from_tasks(tasks)
+    styles = {
+        "todo": "",
+        "tech-debt": ' style=dashed',
+        "bug": ' color="#c0392b"',
+        "in-progress": ' style=filled fillcolor="#ffe08a"',
+        "done": ' style=filled fillcolor="#d9d9d9" fontcolor="#666666"',
+    }
+    hidden = {s for s, t in tasks.items() if t.state == "done"} if args.hide_done else set()
+    print("digraph tasks {\n  rankdir=LR;\n  node [shape=box];")
+    for n in sorted(g.nodes - hidden):
+        state = tasks[n].state if n in tasks else "missing"
+        print(f'  "{n}" [label="{n}\\n({state})"{styles.get(state, " color=red")}];')
+    for a, b in sorted(g.edges):
+        if a not in hidden and b not in hidden:
+            print(f'  "{a}" -> "{b}";')
+    print("}")
+
+
+def move_or_lost(proj, path, dest_dir, slug):
+    try:
+        return proj.move(path, dest_dir)
+    except FileNotFoundError:
+        raise Error(f"{slug} was moved by someone else meanwhile") from None
+
+
+def cmd_start(args):
+    proj = find_project(args.dir)
+    slugs = list(dict.fromkeys(args.slugs))
+
+    def claim(p, repo):
+        tasks = p.tasks()
+        g, questions, records = Graph.from_tasks(tasks), p.questions(), p.all_records()
+        for slug in slugs:
+            t = p.get(slug, tasks)
+            if t.state not in STARTABLE:
+                raise Error(f"{slug} is {t.state}, not todo/tech-debt/bug (already claimed?)")
+            blockers = not_ready(g, slug, tasks, questions, records)
+            if blockers:
+                raise Error(f"{slug} is waiting on: {', '.join(blockers)}")
+        stamp = claim_stamp(repo)
+        for slug in slugs:
+            dest = move_or_lost(p, tasks[slug].path, os.path.join(p.tasks_dir, "in-progress"), slug)
+            set_meta(dest, "claimed", stamp)
+        if record:
+            os.makedirs(os.path.dirname(record), exist_ok=True)
+            with open(record, "w") as f:
+                f.write(stamp)
+
+    record = None
+
+    if args.merge and args.no_pr:
+        raise Error("--merge needs the claim PR; drop --no-pr")
+    if args.branch:
+        if len(slugs) > 1:
+            raise Error("--branch takes a single task")
+        if proj.mode == "shared" and not args.merge:
+            raise Error("--branch needs the claim on main first: add --merge, or branch once the claim PR has merged")
+        code_repo = toplevel()
+        if git("status", "--porcelain", cwd=code_repo).stdout.strip():
+            raise Error(f"{code_repo} has uncommitted changes; commit or stash them before `--branch` switches branches")
+    if proj.mode == "local":
+        claim(proj, None)
+        for slug in slugs:
+            print(f"claimed {slug}")
+    else:
+        if len(slugs) == 1:
+            slug = slugs[0]
+            branch, title = f"claim/{slug}", f"Claim task {slug}"
+            body = (f"Claims task `{slug}` by moving it to in-progress. Merge it before the implementation PR (branch `{slug}`) starts.\n\n"
+                    "If it conflicts with main, someone else claimed the task first: close this PR.")
+        else:
+            listed = ", ".join(f"`{s}`" for s in slugs)
+            branch = f"claim/{slugs[0]}-and-{len(slugs) - 1}-more"
+            title = f"Claim tasks {', '.join(slugs)}"
+            body = (f"Claims tasks {listed} by moving them to in-progress. Merge it before their implementation PRs start.\n\n"
+                    "If it conflicts with main, someone else claimed one of the tasks first: close this PR.")
+        repo = toplevel(proj.root)
+        record = claim_record(proj, branch)
+        stamp = open(record).read().strip() if os.path.isfile(record) else None
+        where = own_claim(proj, branch, slugs, stamp) if stamp else None
+        if where == "merged":
+            out = None
+            print(f"{', '.join(slugs)}: the claim this checkout pushed earlier is on main")
+            git("push", "-q", REMOTE, "--delete", branch, cwd=repo, check=False)
+        elif where == "pushed":
+            found = [] if args.no_pr else host("pr-find", branch, cwd=repo).split()
+            out = f"pushed {branch}" if args.no_pr else found[0] if found else create_pr_for(default_branch(repo), branch, title, body, repo)
+            print(f"{out} (the claim this checkout pushed earlier)")
+        else:
+            out = open_pr(proj, branch, title, body, claim, not args.no_pr)
+            print(out)
+        if args.merge and out:
+            land(out, repo, branch=branch)
+            print(f"merged {out}")
+        if args.merge or where == "merged":
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(record)
+    if args.branch:
+        start_branch(code_repo, slugs[0], proj if proj.mode == "shared" and toplevel(proj.root) == code_repo else None)
+
+
+def claim_record(proj, branch):
+    """Where this checkout keeps the stamp of the claim it pushed on `branch`: its own git dir, one per worktree, so
+    `sdd start` run again after a failure (the network, a merge that didn't land) picks up its own claim instead of
+    taking it for someone else's."""
+    where = try_toplevel() or toplevel(proj.root)
+    return git("rev-parse", "--path-format=absolute", "--git-path", f"sdd-claims/{branch}", cwd=where).stdout.strip()
+
+
+def own_claim(proj, branch, slugs, stamp):
+    """Where the claim stamped `stamp` got to: "merged" once main has it, "pushed" while only its branch does, else None."""
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(os.path.join(proj.tasks_dir, "in-progress"), repo)
+    base = default_branch(repo)
+    net_git("fetch", "-q", REMOTE, base, cwd=repo)
+
+    def stamped(rev):
+        return all(f"claimed: {stamp}" in git("show", f"{rev}:{rel}/{s}.md", cwd=repo, check=False).stdout for s in slugs)
+
+    if stamped(f"{REMOTE}/{base}"):
+        return "merged"
+    if net_git("fetch", "-q", REMOTE, f"refs/heads/{branch}", cwd=repo, check=False).returncode == 0 and stamped("FETCH_HEAD"):
+        return "pushed"
+    return None
+
+
+def start_branch(repo, slug, proj=None, attempts=3):
+    """Creates and switches to the task's branch from the remote main branch, or the local one when there is
+    no remote. A failed fetch is an error, not a reason to branch from a local main that may be behind.
+    With `proj` (the data lives in this repo), the base must already carry the claim."""
+    base = default_branch(repo)
+    if git("remote", "get-url", REMOTE, cwd=repo, check=False).returncode != 0:
+        git("switch", "-q", "-c", slug, base, cwd=repo)
+        print(f"on branch {slug} from {base}")
+        return
+    start = f"{REMOTE}/{base}"
+    claim = os.path.join(os.path.relpath(proj.tasks_dir, repo), "in-progress", f"{slug}.md") if proj else None
+    for attempt in range(attempts):
+        # Parallel fetches of one repo (worktrees share its refs) can fail on a ref lock; a merge that just
+        # landed can take a moment to show up. Both are transient.
+        r = net_git("fetch", "-q", REMOTE, base, cwd=repo, check=False)
+        if r.returncode == 0 and (not claim or git("cat-file", "-e", f"{start}:{claim}", cwd=repo, check=False).returncode == 0):
+            break
+        if attempt < attempts - 1:
+            time.sleep(2)
+    else:
+        if r.returncode != 0:
+            raise Error(f"could not fetch {start}, not branching from a possibly stale {base}:\n{r.stderr.strip()}")
+        raise Error(f"{start} doesn't have the claim ({claim}); is the claim PR merged?")
+    git("switch", "-q", "-c", slug, start, cwd=repo)
+    print(f"on branch {slug} from {start}")
+
+
+def cmd_ship(args):
+    """Ships the uncommitted changes under the data root (a plan, an answer) as one PR against main, from a
+    throwaway worktree, so the checkout's branch and other changes stay as they are. With `--merge`, merges
+    it and drops the now-redundant local changes."""
+    proj = find_project(args.dir)
+    if proj.mode == "local":
+        raise Error("local mode: the data isn't in a git repo, there is nothing to ship")
+    if args.merge and args.no_pr:
+        raise Error("--merge needs the PR; drop --no-pr")
+    repo = toplevel(proj.root)
+    rel = os.path.relpath(proj.root, repo)
+    changes = porcelain(repo, rel)
+    if not changes:
+        raise Error(f"no uncommitted changes under {rel}")
+
+    def apply(p, _repo):
+        tmp = os.path.normpath(os.path.join(p.root, os.path.relpath(repo, proj.root)))
+        for _, path in changes:
+            src, dst = os.path.join(repo, path), os.path.join(tmp, path)
+            if os.path.isfile(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+            elif os.path.lexists(dst):
+                os.remove(dst)
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--dir", p.root, "validate"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Error(f"not shipped, `sdd validate` fails on the result:\n{r.stdout.strip()}{r.stderr.strip()}")
+
+    branch = args.branch or f"ship/{slugify(args.title)}"
+    out = open_pr(proj, branch, args.title, args.body or "", apply, not args.no_pr)
+    print(out)
+    if args.merge:
+        land(out, repo, branch=branch)
+        print(f"merged {out}")
+        base = default_branch(repo)
+        net_git("fetch", "-q", REMOTE, base, cwd=repo)
+        sync_with_main(repo, base, rel)
+
+
+def cmd_release(args):
+    proj = find_project(args.dir)
+
+    def release(p, repo):
+        t = p.get(args.slug)
+        if t.state != "in-progress":
+            raise Error(f"{args.slug} is {t.state}, not in-progress")
+        dest = move_or_lost(p, t.path, os.path.join(p.tasks_dir, "bug" if args.bug else "tech-debt" if args.tech_debt else "todo"), args.slug)
+        set_meta(dest, "claimed", None)
+
+    if proj.mode == "local":
+        release(proj, None)
+        print(f"released {args.slug}")
+        return
+    body = f"Releases task `{args.slug}` so someone else can pick it up."
+    print(open_pr(proj, f"release/{args.slug}", f"Release task {args.slug}", body, release, not args.no_pr))
+
+
+def cmd_done(args):
+    proj = find_project(args.dir)
+
+    def finish(p, repo):
+        t = p.get(args.slug)
+        if t.state != "in-progress":
+            raise Error(f"{args.slug} is {t.state}, not in-progress")
+        return move_or_lost(p, t.path, os.path.join(p.tasks_dir, "done", today()), args.slug)
+
+    # When the data lives in the code repo, the move rides along in the implementation PR. In a
+    # separate data repo it can't, so it becomes its own PR there once the code has merged.
+    if proj.mode == "local" or toplevel(proj.root) == try_toplevel():
+        print(finish(proj, None))
+        return
+    if args.merge and args.no_pr:
+        raise Error("--merge needs the PR; drop --no-pr")
+    body = f"Marks task `{args.slug}` done; its implementation PR (branch `{args.slug}`) has merged."
+    branch = f"done/{args.slug}"
+    out = open_pr(proj, branch, f"Finish task {args.slug}", body, finish, not args.no_pr)
+    print(out)
+    if args.merge:
+        land(out, toplevel(proj.root), branch=branch)
+        print(f"merged {out}")
+
+
+def cmd_escalate(args):
+    """Marks a light task whose review found more than lows: its fix went to the default model. Not committed: the fix worker does."""
+    proj = find_project(args.dir)
+    t = proj.get(args.slug)
+    if t.meta.get("worker") != "light":
+        raise Error(f"{args.slug} isn't a light task (`worker: light`): there is nothing to escalate")
+    if t.state not in ("in-progress", "done"):
+        raise Error(f"{args.slug} is {t.state}: only a task with a PR is escalated")
+    if args.round < 1:
+        raise Error("--round is the review's round, from 1")
+    if t.meta.get("escalated"):  # the first round stays: the orchestrator may ask again before the mark reaches its checkout
+        print(f"{args.slug} is already escalated (round {t.meta['escalated']})")
+        return
+    set_meta(t.path, "escalated", args.round)
+    print(f"escalated {args.slug}: round {args.round}")
+
+
+def cmd_escalations(args):
+    """How often a light task had to be redone on the default model, from the done tasks."""
+    light = [(slug, t) for slug, t in find_project(args.dir).tasks().items() if t.state == "done" and t.meta.get("worker") == "light"]
+    escalated = [(slug, t) for slug, t in light if t.meta.get("escalated")]
+    print(f"light: {len(light)} done, {len(escalated)} escalated ({int(100 * len(escalated) / len(light) + 0.5) if light else 0}%)")
+    for slug, t in escalated:
+        print("\t".join([slug, t.meta["escalated"], t.meta.get("title", "")]))
+
+
+def cmd_round(args):
+    """What the orchestrator does next on a task's PR, from the review and decisions markers alone."""
+    proj = find_project(args.dir)
+    t = proj.get(args.slug)
+    repo = toplevel()
+    number = args.pr if args.pr is not None else find_pr(repo, args.slug)
+    markers = pr_markers(repo, number)
+    for m in markers:
+        if m.kind == "sdd-review":
+            review_counts(m)
+        marker_round(m)
+    step = {"round": 1, "next": "review", "agent": "fresh"}
+    last = markers[-1] if markers else None
+    if last is not None:
+        rnd = marker_round(last)
+        review = last if last.kind == "sdd-review" else decided_review(markers, last)
+        critical, high, medium, low, outside = review_counts(review)
+        above = critical + high + medium
+        if last.kind == "sdd-decisions":
+            # A fix whose finding came in the prompt (a failed check, a held question's answer) changed what no review has seen.
+            reviewed = not above and last.fields.get("source") != "prompt"
+            step = {"round": rnd, "next": "approve"} if reviewed else {"round": rnd + 1, "next": "review", "agent": "fresh"}
+        elif above:
+            # The cap hands a PR that doesn't converge to the user; the user's own review is them taking it back.
+            fixing = rnd <= ROUND_CAP or last.fields.get("source") == "user"
+            step = {"round": rnd, "next": "fix", "agent": "fresh"} if fixing else {"round": rnd, "next": "stop"}
+        elif low > outside:
+            step = {"round": rnd, "next": "final-fix", "agent": "resume"}
+        else:
+            step = {"round": rnd, "next": "approve"}
+    if step["next"] in ("review", "fix"):
+        step["model"] = "stronger" if step["round"] >= STRONGER_FROM else "default"
+    if step["next"] == "fix" and t.meta.get("worker") == "light" and not t.meta.get("escalated"):
+        step["escalate"] = step["round"]
+    if markers:
+        step["reviews"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-review")
+        step["decisions"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-decisions")
+        step["range"] = fixes_range(markers) if step["next"] == "review" else None
+    reviews = [m for m in markers if m.kind == "sdd-review"]
+    if step["next"] == "approve" and reviews[-1].fields.get("risk") in RISKS:
+        step["risk"] = reviews[-1].fields["risk"]
+    here = os.path.dirname(os.path.realpath(__file__))
+    installed = os.path.normpath(os.path.join(here, "..", "docs", "sdd", "dispatch.md"))
+    step["rules"] = installed if os.path.isfile(installed) else "dispatch.md"
+    if args.json:
+        print(json.dumps({"pr": number, **{k: v for k, v in step.items() if v not in (None, "")}}))
+        return
+    order = ("round", "next", "agent", "model", "escalate", "risk", "reviews", "decisions", "range", "rules")
+    print(f"pr: {number}")
+    for key in order:
+        if step.get(key) not in (None, ""):
+            print(f"{key}: {step[key]}")
+
+
+def cmd_orchestrate(args):
+    if args.dir:
+        raise Error("orchestrate runs on the repo's own data: drop --dir")
+    driver = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sdd-orchestrate")
+    os.execv(sys.executable, [sys.executable, driver, *args.rest])
+
+
+READ_ONLY = (cmd_ready, cmd_show, cmd_brief, cmd_cost, cmd_list, cmd_context, cmd_checks, cmd_records, cmd_areas,
+             cmd_questions, cmd_blockers, cmd_ideas, cmd_validate, cmd_render, cmd_doc, cmd_round, cmd_escalations)
+
+
+def run_command(args):
+    if not getattr(args, "main", False):
+        return args.fn(args)
+    # `--main` runs a read-only command against a throwaway worktree of the remote main branch, so a
+    # session can see what everyone merged without syncing its own checkout first.
+    if args.fn not in READ_ONLY or (args.fn is cmd_doc and args.action == "new"):
+        raise Error("--main is for read-only commands (ready, show, brief, list, context, checks, questions, blockers, validate, ...)")
+    proj = find_project(args.dir)
+    if proj.mode == "local":
+        raise Error("local mode: the data isn't shared, there is no main to read")
+    if args.fn is cmd_blockers:
+        repo = toplevel(proj.root)
+        base = default_branch(repo)
+        git("fetch", "-q", REMOTE, base, cwd=repo, check=False)
+        return cmd_blockers(args, RevProject(proj, repo, f"{REMOTE}/{base}"))
+
+    def on_main_root(p):
+        args.dir = p.root
+        return args.fn(args)
+
+    return on_main(proj, on_main_root)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="sdd", description=__doc__.split("\n")[0])
+    p.add_argument("--dir", metavar="PATH", help="use the data root at PATH instead of the repo's configuration")
+    p.add_argument("--main", action="store_true", help="read the data as the remote main branch has it, not this checkout (shared mode, read-only commands)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="set up the task workflow for this repo (with --dir: only create the layout there)")
+    s.add_argument("path", nargs="?", help="data root: relative to the repo root, or any path with --local (default: the current one, else docs)")
+    s.add_argument("--local", action="store_true", help="keep the data outside the repo, configured only in this clone's git config")
+    s.add_argument("--agent-file", choices=AGENT_FILES, help="which agent file gets the instructions section (default: the one that has it, else the first that exists, else AGENTS.md)")
+    s.add_argument("--host", choices=HOSTS, help="the repo's hosting service (hosting.md; default github); kept when not given")
+    s.add_argument("--merge-method", choices=MERGE_METHODS, help="how PRs merge (default squash); kept when not given")
+    s.add_argument("--auto-merge", choices=["yes", "no"], help="yes: ask the host to merge once the PR's required checks pass, through the merge queue "
+                   "if the branch has one; kept when not given")
+    for slot, what in (("default", "workers, reviewers and the rest"), ("light", "workers of tasks marked light"), ("stronger", "workers and reviewers from round 4 on")):
+        s.add_argument(f"--model-{slot}", metavar="MODEL", help=f"the model orchestrated runs use for {what} (orchestrating.md, \"Models\"); `none` drops it; kept when not given")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge and models")
+    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models}")
+    s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("root", help="print the data root and mode; fails if the project isn't initialized")
+    s.set_defaults(fn=cmd_root)
+
+    s = sub.add_parser("stale", help="fetch and fail if the data root is behind main or has uncommitted changes (run before planning)")
+    s.add_argument("--fix", action="store_true", help="first drop uncommitted changes that already match main and fast-forward; changes that differ are kept")
+    s.set_defaults(fn=cmd_stale)
+
+    s = sub.add_parser("changes", help="what a range of commits changed, to tell which checks to run again: code (with the files), tasks (only the data root and --docs paths, "
+                       "but tasks left todo, tech-debt, bug or in-progress: finished, deleted or renamed) or docs")
+    s.add_argument("range", help="A..B, or A for A..HEAD: e.g. <commit the checks ran on>..HEAD, or $(git merge-base origin/main HEAD)..origin/main")
+    s.add_argument("--docs", nargs="+", action="extend", default=[], metavar="PATHSPEC",
+                   help="paths outside the data root that no check reads, as git pathspecs from the repo root (README.md '*/README.md'); "
+                        "never Markdown that code reads, such as a prompt or a template")
+    s.set_defaults(fn=cmd_changes)
+
+    s = sub.add_parser("new", help="create a task in todo (or tech-debt, or bug)")
+    s.add_argument("slug")
+    s.add_argument("--title", required=True)
+    kind = s.add_mutually_exclusive_group()
+    kind.add_argument("--tech-debt", action="store_true")
+    kind.add_argument("--bug", action="store_true", help="something that works wrong today, as against planned work or a shortcut")
+    s.add_argument("--after", nargs="+", action="extend", default=[], metavar="PREREQ", help="tasks that must be done first")
+    s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="architecture decisions (file name without .md)")
+    s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="business rules it must respect (file name without .md)")
+    s.add_argument("--spec", nargs="+", action="extend", default=[], metavar="SPEC", help="specs it implements or changes")
+    s.add_argument("--uses", nargs="+", action="extend", default=[], metavar="SPEC", help="specs of components it relies on without changing them: `sdd brief` prints only their summary")
+    s.add_argument("--needs", nargs="+", action="extend", default=[], metavar="WHAT", help="what an agent can't provide on its own (e.g. user, secret); `sdd ready` shows it and orchestrated runs skip the task")
+    s.add_argument("--light", action="store_true", help="a very simple task: sets `worker: light`, so its worker runs on a cheaper model (`sdd ready` shows it)")
+    s.set_defaults(fn=cmd_new)
+
+    for kind, what, create_help in ((ADR, "decisions", "create an architecture decision record dated today"),
+                                    (RULE, "rules", "create a business rule dated today: a product rule later features must respect")):
+        s = sub.add_parser(kind.name, help=create_help)
+        s.add_argument("slug")
+        s.add_argument("--title", required=True)
+        s.add_argument("--areas", nargs="+", action="extend", default=[], metavar="AREA", help="areas it belongs to, generic to specific with slashes (e.g. backend/auth)")
+        s.add_argument("--supersedes", nargs="+", action="extend", default=[], metavar=kind.name.upper(), help=f"{what} it replaces entirely; they get `superseded-by` and status superseded")
+        s.add_argument("--amends", nargs="+", action="extend", default=[], metavar=kind.name.upper(), help=f"{what} it changes in part; they get `amended-by` and otherwise stand. Discouraged: restate the old one in place instead")
+        s.set_defaults(fn=cmd_record, kind=kind)
+
+    s = sub.add_parser("accept", help="mark proposed architecture decisions or business rules accepted (the plan is agreed)")
+    s.add_argument("names", nargs="+", metavar="NAME", help="file names without .md")
+    s.set_defaults(fn=cmd_accept)
+
+    s = sub.add_parser("retire", help="retire architecture decisions or business rules that recorded a detail, not a decision: they leave force and point at the specs that describe it; "
+                       "--delete removes an outdated one that adds nothing, and the links to it from the data root's files")
+    s.add_argument("names", nargs="+", metavar="NAME", help="file names without .md")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--into", nargs="+", action="extend", default=[], metavar="SPEC", help="the specs that now describe the detail")
+    g.add_argument("--delete", action="store_true", help="delete the files, in any status, and unlink them from live tasks, specs, open questions and ideas "
+                   "and from other records; done tasks, answered questions and closed ideas keep the names as history. Links to "
+                   "the files from markdown under the data root become their text")
+    s.set_defaults(fn=cmd_retire)
+
+    s = sub.add_parser("adrs", help="list architecture decisions by how many tasks and specs reference them: name, status, refs, areas, title")
+    s.add_argument("--area", nargs="+", action="extend", metavar="AREA", help="only ADRs in these areas (prefix match)")
+    s.add_argument("--amended", action="store_true", help="the accepted ADRs to restate in place, most amended first: name, amendments, live tasks linking them, "
+                   "its own amendments (the restated ADR supersedes them), the shared ones (they also amend other ADRs and stay in force)")
+    s.set_defaults(fn=cmd_records, kind=ADR, all=True)
+
+    s = sub.add_parser("rules", help="list the business rules in force (proposed or accepted) by how many tasks and specs reference them: name, status, refs, areas, title")
+    s.add_argument("--area", nargs="+", action="extend", metavar="AREA", help="only rules in these areas (prefix match)")
+    s.add_argument("--all", action="store_true", help="include superseded, retired and deprecated rules")
+    s.set_defaults(fn=cmd_records, kind=RULE)
+
+    s = sub.add_parser("spec", help="create a living spec in specs/: how something is, kept current by the PRs that change it")
+    s.add_argument("slug")
+    s.add_argument("--title", required=True)
+    s.add_argument("--areas", nargs="+", action="extend", default=[], metavar="AREA")
+    s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="the decisions behind it")
+    s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="the business rules it introduces or respects")
+    s.add_argument("--feature", action="store_true", help="a planned feature's description: Goal, How it works and Shape sections")
+    s.set_defaults(fn=cmd_spec)
+
+    s = sub.add_parser("areas", help="list the areas in use by ADRs, business rules and specs, with counts")
+    s.set_defaults(fn=cmd_areas)
+
+    s = sub.add_parser("context", help="reading list for planning: foundation ADRs, ADRs, business rules and specs matching areas, keywords or cited in code, the other business rules, and the tasks, questions and ideas on them")
+    s.add_argument("--area", nargs="+", action="extend", default=[], metavar="AREA", help="areas the feature touches (prefix match)")
+    s.add_argument("--grep", nargs="+", action="extend", default=[], metavar="WORD", help="words to look for in ADR, business rule and spec files")
+    s.add_argument("--path", nargs="+", action="extend", default=[], metavar="PATH", help="code files or directories the feature touches: the ADRs and business rules their `adr:`/`rule:` comments cite")
+    s.set_defaults(fn=cmd_context)
+
+    s = sub.add_parser("checks", help="review checks from the `## Review checks` of ADRs, business rules and specs: all, or those in some areas or of a task")
+    s.add_argument("--area", nargs="+", action="extend", default=[], metavar="AREA", help="areas the change touches (prefix match); with --task, added to the task's checks")
+    s.add_argument("--task", metavar="SLUG", help="a task: the checks of the ADRs, business rules and specs its brief reads (`arch:`, `rules:` and `spec:`, "
+                   "with the amendments and successors read with them), not of everything in their areas")
+    s.set_defaults(fn=cmd_checks)
+
+    s = sub.add_parser("link", help="add links to a task (--arch, --rule, --spec, --uses), a question (--task, --blocks, --arch, --rule), an idea (--task, --arch, --rule, --areas), a spec (--arch, --rule), or an ADR or business rule (--amends, --supersedes) in any state, instead of editing frontmatter by hand")
+    s.add_argument("slug", help="a task, question, idea, spec, architecture decision or business rule")
+    s.add_argument("--as", dest="as_", choices=list(LINKS), help="what the slug names, when several kinds share it")
+    s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR")
+    s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE")
+    s.add_argument("--spec", nargs="+", action="extend", default=[], metavar="SPEC")
+    s.add_argument("--uses", nargs="+", action="extend", default=[], metavar="SPEC")
+    s.add_argument("--task", nargs="+", action="extend", default=[], metavar="TASK")
+    s.add_argument("--blocks", nargs="+", action="extend", default=[], metavar="TASK")
+    s.add_argument("--areas", nargs="+", action="extend", default=[], metavar="AREA")
+    s.add_argument("--amends", nargs="+", action="extend", default=[], metavar="ADR")
+    s.add_argument("--supersedes", nargs="+", action="extend", default=[], metavar="ADR")
+    s.set_defaults(fn=cmd_link)
+
+    s = sub.add_parser("unlink", help="remove amends relations from an ADR or business rule that turned out to be a separate decision, on both sides")
+    s.add_argument("slug", metavar="RECORD")
+    s.add_argument("--amends", nargs="+", action="extend", required=True, metavar="OLD", help="the records it no longer amends")
+    s.set_defaults(fn=cmd_unlink)
+
+    s = sub.add_parser("set", help="set the title (and the matching `# ` heading) or replace the areas of an ADR, business rule or spec")
+    s.add_argument("name", help="an architecture decision, business rule or spec")
+    s.add_argument("--title")
+    s.add_argument("--areas", nargs="*", action="extend", metavar="AREA", help="the new areas, replacing the current ones; none clears them")
+    s.set_defaults(fn=cmd_set)
+
+    s = sub.add_parser("dep", help="add or remove dependencies: TASK (or an open idea) depends on PREREQs")
+    s.add_argument("action", choices=["add", "rm"])
+    s.add_argument("task", help="a task, or an open idea: it is ready to plan once its prerequisites are done")
+    s.add_argument("prereqs", nargs="+")
+    s.set_defaults(fn=cmd_dep)
+
+    s = sub.add_parser("rm", help="delete a todo/tech-debt/bug task that nothing depends on")
+    s.add_argument("slug")
+    s.set_defaults(fn=cmd_rm)
+
+    s = sub.add_parser("list", help="list tasks: slug, state, title, claim")
+    s.add_argument("state", nargs="?", choices=[*OPEN_STATES, "done"])
+    s.add_argument("--json", action="store_true", help="print [{slug, state, date, title, claimed, after, spec, uses, needs, worker}]")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("ready", help="list todo/tech-debt/bug tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty)")
+    s.add_argument("--for", dest="target", metavar="SLUG", help="only SLUG and the ones it waits on, longest chain to SLUG first; adds that chain's length as a last column, counts only the work waiting on the way to SLUG, and prints to stderr what else holds it up")
+    s.add_argument("--json", action="store_true", help="print {cycle, ready: [{slug, state, title, behind, needs, worker, chain}]}, with --for also target, done, "
+                   "closure (the unfinished tasks it waits on, itself included) and stuck ({slug: [what holds it up]})")
+    s.set_defaults(fn=cmd_ready)
+
+    s = sub.add_parser("show", help="show a task's state, file, dependencies, architecture decisions and business rules")
+    s.add_argument("slug")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("brief", help="print a task with its ADRs and rules (each followed by its amendments and successors), specs, questions and review checks, after a table of contents; --review adds goal, principles and dependents; to a file when too long to print")
+    s.add_argument("slug")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--review", action="store_true", help="what a reviewer reads: also the project docs and the dependents' task files, and when the PR has earlier "
+                   "reviews or decisions, their comments and the commit range of the fixes (needs `gh`)")
+    g.add_argument("--fix", action="store_true", help="what a fix worker reads: also the PR's description and the latest review comment; fails unless that review is of HEAD (needs `gh`)")
+    s.add_argument("--full", action="store_true", help="print ADRs whole, not only their Intent and Decision: also " + ", ".join(ADR_FULL_ONLY)
+                   + "; the specs it uses whole, not only their summary; and answered questions whole, not only their Answer")
+    s.set_defaults(fn=cmd_brief)
+
+    s = sub.add_parser("round", help="what to do next on a task's PR, from its sdd-review and sdd-decisions comments: pr, round, next (review, fix, final-fix, approve, stop), "
+                       "agent, model, escalate, reviews, decisions, range, rules (needs `gh`)")
+    s.add_argument("slug")
+    s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")
+    s.add_argument("--json", action="store_true", help="print the same fields as one object; risk is the last review's, when it says approve")
+    s.set_defaults(fn=cmd_round)
+
+    s = sub.add_parser("escalate", help="record that a light task's review found more than lows in a round, so its fix went to the default model: sets `escalated`, uncommitted")
+    s.add_argument("slug")
+    s.add_argument("--round", type=int, required=True, metavar="N", help="the review's round")
+    s.set_defaults(fn=cmd_escalate)
+
+    s = sub.add_parser("escalations", help="how many done light tasks were escalated, then those: slug, round, title")
+    s.set_defaults(fn=cmd_escalations)
+
+    s = sub.add_parser("cost", help="what the docs cost to read: the live tasks' brief sizes, then each ADR, business rule and spec they load "
+                       "by its bytes times the tasks loading it: product, bytes, tasks, kind, name")
+    s.add_argument("--area", nargs="+", action="extend", default=[], metavar="AREA", help="only docs in these areas (prefix match)")
+    s.add_argument("--top", type=int, default=15, metavar="N", help="how many docs to list (default 15)")
+    s.set_defaults(fn=cmd_cost)
+
+    s = sub.add_parser("doc", help="project docs (goal, principles): new writes the template, list shows their status, check fails on drafts")
+    s.add_argument("action", choices=["new", "list", "check"])
+    s.add_argument("name", nargs="?", choices=list(PROJECT_DOCS))
+    s.add_argument("--force", action="store_true", help="with new: overwrite an existing doc")
+    s.set_defaults(fn=cmd_doc)
+
+    s = sub.add_parser("ask", help="record an open question, linked to the tasks and ADRs it concerns")
+    s.add_argument("slug")
+    s.add_argument("--title", required=True)
+    s.add_argument("--task", nargs="+", action="extend", default=[], metavar="TASK", help="tasks the question came up in or concerns")
+    s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="architecture decisions it touches (file name without .md)")
+    s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="business rules it touches (file name without .md)")
+    s.add_argument("--blocks", nargs="+", action="extend", default=[], metavar="TASK", help="tasks that can't start until it's answered")
+    s.set_defaults(fn=cmd_ask)
+
+    s = sub.add_parser("questions", help="list open questions by priority (most blocked tasks, most linked tasks, oldest): slug, state, title, tasks, blocked tasks, asked")
+    s.add_argument("--task", metavar="SLUG", help="only questions linked to or blocking this task")
+    s.add_argument("--arch", metavar="ADR", help="only questions touching this architecture decision")
+    s.add_argument("--rule", metavar="RULE", help="only questions touching this business rule")
+    s.add_argument("--all", action="store_true", help="include answered questions")
+    s.add_argument("--since", metavar="REV", help="only questions added since this commit (shared mode)")
+    s.add_argument("--stale", action="store_true", help="only open questions whose linked tasks are all done: to close (answering.md, \"Stale questions\")")
+    s.add_argument("--json", action="store_true", help="print [{slug, state, deferred, title, tasks, blocks, asked}]")
+    s.set_defaults(fn=cmd_questions)
+
+    s = sub.add_parser("blockers", help="open questions that are the only thing holding up a task: slug, title, blocked tasks, work waiting behind them, asked")
+    s.add_argument("--json", action="store_true", help="print {open, blockers: [{slug, title, blocks, held, downstream, asked}]}; held are the blocked tasks already in progress")
+    s.add_argument("--main", action="store_true", dest="main", help="same as the global --main, kept for callers that pass it here")
+    s.set_defaults(fn=cmd_blockers)
+
+    s = sub.add_parser("defer", help="hide an open question from the default list until the given tasks are done")
+    s.add_argument("slug")
+    s.add_argument("--until", nargs="+", action="extend", required=True, metavar="TASK")
+    s.set_defaults(fn=cmd_defer)
+
+    s = sub.add_parser("answer", help="mark a question answered once its `## Answer` section is written")
+    s.add_argument("slug")
+    s.set_defaults(fn=cmd_answer)
+
+    s = sub.add_parser("idea", help="record an idea for a later planning session: never startable, found by `sdd context` in its areas")
+    s.add_argument("slug")
+    s.add_argument("--title", required=True)
+    s.add_argument("--areas", nargs="+", action="extend", default=[], metavar="AREA", help="areas it belongs to, as for ADRs (`sdd areas`)")
+    s.add_argument("--after", nargs="+", action="extend", default=[], metavar="TASK", help="tasks that must be done before it can be planned")
+    s.add_argument("--task", nargs="+", action="extend", default=[], metavar="TASK", help="tasks it came up in or concerns")
+    s.add_argument("--arch", nargs="+", action="extend", default=[], metavar="ADR", help="architecture decisions it touches (file name without .md)")
+    s.add_argument("--rule", nargs="+", action="extend", default=[], metavar="RULE", help="business rules it touches (file name without .md)")
+    s.set_defaults(fn=cmd_idea)
+
+    s = sub.add_parser("ideas", help="list open ideas, ready to plan first, then oldest: slug, state (ready, waiting on <tasks>, closed), title, areas, raised")
+    s.add_argument("--ready", action="store_true", help="only the open ideas whose prerequisites are done")
+    s.add_argument("--area", nargs="+", action="extend", default=[], metavar="AREA", help="only ideas in these areas (prefix match)")
+    s.add_argument("--all", action="store_true", help="include closed ideas")
+    s.set_defaults(fn=cmd_ideas)
+
+    s = sub.add_parser("close-idea", help="close an idea once its `## Outcome` says what planning made of it (planned, or dropped and why)")
+    s.add_argument("slug")
+    s.add_argument("--into", nargs="+", action="extend", default=[], metavar="ITEM", help="the tasks, ADRs, business rules and specs it was planned into")
+    s.set_defaults(fn=cmd_close_idea)
+
+    s = sub.add_parser("validate", help="check task, question and idea files: frontmatter, dependencies form a DAG, references exist")
+    s.set_defaults(fn=cmd_validate)
+
+    s = sub.add_parser("render", help="print the dependency graph as styled DOT (pipe to `dot -Tsvg`)")
+    s.add_argument("--hide-done", action="store_true")
+    s.set_defaults(fn=cmd_render)
+
+    s = sub.add_parser("start", help="claim ready tasks: opens one claim PR against main (local mode: moves them directly)")
+    s.add_argument("slugs", nargs="+", metavar="slug")
+    s.add_argument("--no-pr", action="store_true", help="only push the claim branch, don't open its PR")
+    s.add_argument("--merge", action="store_true", help="merge the claim PR and wait until it is on main; fails if the host refuses it or it doesn't land")
+    s.add_argument("--branch", action="store_true", help="then create and switch to branch <slug> from the remote main in this checkout (single task only)")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("ship", help="commit the uncommitted changes under the data root on a branch from main and open a PR (planning, answers)")
+    s.add_argument("--title", required=True, help="the commit and PR title")
+    s.add_argument("--body", help="the PR description")
+    s.add_argument("--branch", metavar="NAME", help="branch name (default: ship/<title slug>)")
+    s.add_argument("--merge", action="store_true", help="merge it, wait until it is on main and drop the shipped changes from this checkout")
+    s.add_argument("--no-pr", action="store_true", help="only push the branch, don't open its PR")
+    s.set_defaults(fn=cmd_ship)
+
+    s = sub.add_parser("release", help="un-claim an in-progress task: opens a release PR (local mode: moves it directly)")
+    s.add_argument("slug")
+    kind = s.add_mutually_exclusive_group()
+    kind.add_argument("--tech-debt", action="store_true", help="move it to tech-debt instead of todo")
+    kind.add_argument("--bug", action="store_true", help="move it to bug instead of todo")
+    s.add_argument("--no-pr", action="store_true", help="only push the release branch, don't open its PR")
+    s.set_defaults(fn=cmd_release)
+
+    s = sub.add_parser("orchestrate", add_help=False, help="run ready tasks end to end with headless agents (`sdd-orchestrate`, next to this file; "
+                       "`sdd orchestrate --help` for its commands)")
+    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_orchestrate)
+
+    s = sub.add_parser("done", help="move an in-progress task to done/<today> (separate data repo: opens a PR there)")
+    s.add_argument("slug")
+    s.add_argument("--no-pr", action="store_true", help="only push the done branch, don't open its PR")
+    s.add_argument("--merge", action="store_true", help="separate data repo: merge the PR and wait until it is on main")
+    s.set_defaults(fn=cmd_done)
+
+    s = sub.add_parser("host", help="one operation on the hosting service the repo's `sdd-host:` line names (hosting.md): "
+                       + "; ".join(f"{v} {' '.join(f'[{n[:-1]}]' if n.endswith('?') else f'<{n}>' for n in names)}" for v, names in HOST_VERBS.items()))
+    s.add_argument("verb", choices=HOST_VERBS)
+    s.add_argument("args", nargs="*")
+    s.set_defaults(fn=cmd_host)
+
+    args = p.parse_args()
+    try:
+        sys.exit(run_command(args) or 0)
+    except Unreachable as e:
+        print(f"sdd: {e}", file=sys.stderr)
+        sys.exit(EXIT_UNREACHABLE)
+    except Error as e:
+        print(f"sdd: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

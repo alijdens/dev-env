@@ -1,0 +1,1418 @@
+"""Drives `sdd-orchestrate` against throwaway git repos and a bare remote.
+
+The driver is tested in process: agents are a fake runner whose scripted behaviours do what a
+worker or reviewer would (commit, push, open a PR, post a marker comment) and end with a
+`key=value` handback; the hosting service is a fake `gh` that merges PRs into the remote, at once
+or once the test lets a requested merge land; the clock is fake, so stalls and
+refreshes need no real waiting. `sdd` itself runs for real.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+BIN = Path(__file__).resolve().parents[1] / "bin"
+SDD = BIN / "sdd"
+
+
+def load_driver():
+    loader = importlib.machinery.SourceFileLoader("sdd_orchestrate", str(BIN / "sdd-orchestrate"))
+    spec = importlib.util.spec_from_loader("sdd_orchestrate", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+so = load_driver()
+
+# A `gh` on PATH: the calls sdd's GitHub host makes, each recorded as the host verb it implements.
+FAKE_GH = """\
+#!/usr/bin/env python3
+import json, os, subprocess, sys
+path, a = os.environ["FAKE_HOST_STATE"], sys.argv[1:]
+sys.path.insert(0, os.path.dirname(path))
+from fakehost import load, save, head_of, conflicts, land
+opt = lambda name: a[a.index(name) + 1]
+if a[:2] == ["pr", "list"]:
+    verb, args = "pr-find", [opt("--head")]
+elif a[:2] == ["pr", "view"]:
+    verb, args = "pr-state", [a[2]]
+elif a[:2] == ["pr", "merge"]:
+    verb, args = ("pr-cancel-merge", [a[2]]) if "--disable-auto" in a else ("pr-merge", [a[2]] + ([opt("--match-head-commit")] if "--match-head-commit" in a else []))
+elif a[:2] == ["pr", "ready"]:
+    verb, args = "pr-ready", [a[2]]
+elif a[:2] == ["pr", "review"]:
+    verb, args = "pr-approve", [a[2]]
+elif a[0] == "api" and "--paginate" in a:
+    verb, args = "comment-list", [a[-1].split("/")[-2]]
+elif a[0] == "api" and "-F" in a:
+    verb, args = "comment-post", [a[1].split("/")[-2], opt("-F").split("@", 1)[1]]
+else:
+    verb, args = "unexpected", a
+state = load()
+state["calls"].append([verb, *args])
+n = int(args[0]) if args and verb in ("pr-state", "pr-merge", "pr-cancel-merge", "comment-list") else None
+if state.get("down", {}).get(verb):
+    state["down"][verb] -= 1
+    save(state)
+    sys.exit("error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com")
+if verb == "pr-find":
+    print(json.dumps([{"number": x} for x in state["open"].get(args[0], [])]))
+elif verb == "comment-list":
+    print(json.dumps(state["comments"].get(str(n), [])))
+elif verb == "comment-post":
+    cid, state["next_id"] = state["next_id"], state["next_id"] + 1
+    state["comments"].setdefault(args[0], []).append({"id": cid, "body": open(args[1]).read()})
+    print(cid)
+elif verb in ("pr-ready", "pr-approve"):
+    pass
+elif verb == "pr-state":
+    failed = state["failed"].get(str(n))
+    print(json.dumps({"state": "MERGED"} if n in state["merged"] else
+                     {"state": "OPEN", "mergeStateStatus": "BLOCKED", "statusCheckRollup": [{"name": c.strip(), "conclusion": "FAILURE"}
+                                                                                             for c in failed.split(" ", 1)[1].split(",")]} if failed else
+                     {"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"} if conflicts(state, n) else
+                     {"state": "OPEN", "mergeStateStatus": "BLOCKED", "autoMergeRequest": {"mergeMethod": "SQUASH"}} if n in state["requested"] else
+                     {"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}))
+elif verb == "pr-merge":
+    if conflicts(state, n):
+        save(state)
+        sys.exit("Pull request is not mergeable")
+    if len(args) > 1 and head_of(state, n) != args[1]:
+        save(state)
+        sys.exit("head moved")
+    if state["wait"]:
+        state["requested"].append(n)
+    else:
+        land(state, n)
+elif verb == "pr-cancel-merge":
+    state["requested"] = [x for x in state["requested"] if x != n]
+else:
+    save(state)
+    sys.exit(f"fake gh: unexpected {args}")
+save(state)
+"""
+
+# Shared by the fake host and the tests: a merge the test lets land goes through the same code.
+FAKE_HOST_LIB = """\
+import json, os, subprocess, tempfile
+path, remote = os.environ["FAKE_HOST_STATE"], os.environ["FAKE_HOST_REMOTE"]
+def load():
+    with open(path) as f:
+        return json.load(f)
+def save(state):
+    with open(path, "w") as f:
+        json.dump(state, f)
+def git(*a, cwd=None):
+    return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+def branch(state, n):
+    return next(h for h, ns in state["open"].items() if n in ns)
+def head_of(state, n):
+    return git("--git-dir", remote, "rev-parse", f"refs/heads/{branch(state, n)}").stdout.strip()
+def conflicts(state, n):
+    return n not in state["merged"] and git("--git-dir", remote, "merge-tree", "--write-tree", "main", branch(state, n)).returncode == 1
+def land(state, n):
+    head = branch(state, n)
+    tmp = tempfile.mkdtemp()
+    for cmd in (["clone", "-q", remote, tmp], ["-C", tmp, "merge", "--squash", "-q", f"origin/{head}"],
+                ["-C", tmp, "commit", "-q", "-m", f"merge #{n}"], ["-C", tmp, "push", "-q", "origin", "HEAD:main"]):
+        r = git(*cmd)
+        assert r.returncode == 0, r.stderr
+    state["open"][head].remove(n)
+    state["requested"] = [x for x in state["requested"] if x != n]
+    state["merged"].append(n)
+"""
+
+
+def git(*args, cwd):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def sdd(*args, cwd):
+    r = subprocess.run([sys.executable, str(SDD), *map(str, args)], cwd=cwd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return r.stdout
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Pings:
+    def __init__(self):
+        self.sent = []
+
+    def ping(self, text):
+        self.sent.append(text)
+
+
+class Call:
+    def __init__(self, role, prompt, cwd, model, session, resume):
+        self.role, self.prompt, self.cwd, self.model, self.session, self.resume = role, prompt, cwd, model, session, resume
+
+
+def role_of(prompt):
+    if prompt.startswith("You decide the disputed"):
+        return "judge"
+    if prompt.startswith("A step of an orchestrated run failed"):
+        return "triage"
+    if "The final fix" in prompt:
+        return "final-fix"
+    for role, name in (("worker", "role-worker.md"), ("rereview", "role-rereview.md"), ("review", "role-review.md"), ("fix", "role-fix.md")):
+        if name in prompt:
+            return role
+    raise AssertionError(f"unknown prompt: {prompt}")
+
+
+class Runner:
+    """Runs each agent's scripted behaviour at once; a behaviour returning None leaves no report."""
+
+    def __init__(self):
+        self.behaviours = {}
+        self.calls = []
+        self.running = set()
+        self.stopped = []
+
+    def start(self, prompt, cwd, log, model=None, session=None, resume=None):
+        call = Call(role_of(prompt), prompt, cwd, model, session or resume, resume)
+        self.calls.append(call)
+        pid = 1000 + len(self.calls)
+        behaviour = self.behaviours[call.role]
+        text = behaviour(call) if callable(behaviour) else behaviour.pop(0)(call)
+        if text == "RUNNING":
+            self.running.add(pid)
+        elif text is not None:
+            with open(log, "a") as f:
+                f.write(json.dumps({"type": "system", "subtype": "init"}) + "\n")
+                f.write(json.dumps({"type": "result", "result": text}) + "\n")
+        return pid
+
+    def alive(self, pid):
+        return pid in self.running
+
+    def stop(self, pid):
+        self.stopped.append(pid)
+        self.running.discard(pid)
+
+    def roles(self):
+        return [c.role for c in self.calls]
+
+
+class World:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.repo = tmp_path / "repo"
+        self.remote = tmp_path / "remote.git"
+        self.planner = tmp_path / "planner"
+        self.state = tmp_path / "host-state.json"
+        self.state.write_text(json.dumps({"open": {}, "comments": {}, "calls": [], "merged": [], "requested": [], "failed": {}, "wait": False,
+                                          "next_id": 501, "next_pr": 1}))
+        spec = importlib.util.spec_from_file_location("fakehost", tmp_path / "fakehost.py")
+        self.fake = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.fake)
+        self.repo.mkdir()
+        git("init", "-q", "-b", "main", cwd=self.repo)
+        sdd("init", cwd=self.repo)
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "set up", cwd=self.repo)
+        git("init", "-q", "--bare", "-b", "main", str(self.remote), cwd=tmp_path)
+        git("remote", "add", "origin", str(self.remote), cwd=self.repo)
+        git("push", "-q", "-u", "origin", "main", cwd=self.repo)
+        git("clone", "-q", str(self.remote), str(self.planner), cwd=tmp_path)
+        self.runner = Runner()
+        self.pings = Pings()
+        self.clock = Clock()
+        self.slept = []
+        self.on_sleep = None
+        self.runner.behaviours.update(worker=self.open_pr, review=self.review(), rereview=self.review())
+
+    # --- main, as other sessions change it ---
+
+    def on_main(self, fn, message="plan"):
+        git("pull", "-q", "--ff-only", cwd=self.planner)
+        fn(self.planner)
+        git("add", "-A", cwd=self.planner)
+        git("commit", "-q", "-m", message, cwd=self.planner)
+        git("push", "-q", "origin", "HEAD:main", cwd=self.planner)
+
+    def plan(self, *tasks):
+        def add(p):
+            for slug, *extra in tasks:
+                sdd("new", slug, "--title", slug.upper(), *extra, cwd=p)
+        self.on_main(add)
+
+    # --- the host ---
+
+    def host_state(self):
+        return json.loads(self.state.read_text())
+
+    def host_save(self, state):
+        self.state.write_text(json.dumps(state))
+
+    def host_calls(self, verb):
+        return [c for c in self.host_state()["calls"] if c[0] == verb]
+
+    def comment(self, number, body):
+        state = self.host_state()
+        cid, state["next_id"] = state["next_id"], state["next_id"] + 1
+        state["comments"].setdefault(str(number), []).append({"id": cid, "body": body})
+        self.host_save(state)
+        return cid
+
+    def host_does(self, fn):
+        state = self.host_state()
+        fn(state)
+        self.host_save(state)
+
+    # --- agents ---
+
+    def open_pr(self, call, held=None):
+        """A worker: claims the task on main, builds it on its branch, opens the PR."""
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        self.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+        wt = call.cwd
+        git("fetch", "-q", "origin", cwd=wt)
+        git("checkout", "-q", "-b", slug, "origin/main", cwd=wt)
+        (Path(wt) / f"{slug}.txt").write_text(f"{slug}\n")
+        done = Path(wt) / "docs/tasks/done/2026-01-01"
+        done.mkdir(parents=True, exist_ok=True)
+        os.rename(Path(wt) / f"docs/tasks/in-progress/{slug}.md", done / f"{slug}.md")
+        git("add", "-A", cwd=wt)
+        git("commit", "-q", "-m", f"build {slug}", cwd=wt)
+        git("push", "-q", "origin", slug, cwd=wt)
+        state = self.host_state()
+        number, state["next_pr"] = state["next_pr"], state["next_pr"] + 1
+        state["open"].setdefault(slug, []).append(number)
+        self.host_save(state)
+        head = git("rev-parse", "HEAD", cwd=wt)
+        return f"pr=https://github.com/o/r/pull/{number}\nchecks={head}" + (f"\nheld={held}" if held else "")
+
+    def review(self, findings="0/0/0/0", outside=0, risk="low", extra=""):
+        def reviewer(call):
+            number = int(call.prompt.split("PR ", 1)[1].split(",", 1)[0])
+            rnd = int(call.prompt.split("round: ", 1)[1].split(",", 1)[0].rstrip("."))
+            head = git("rev-parse", "HEAD", cwd=call.cwd)
+            cid = self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={head} findings={findings} outside={outside} risk={risk} -->\n\nReview.")
+            return f"review={cid}\nrisk={risk} floor=low residual={risk}\nfindings={findings} outside={outside}" + extra
+        return reviewer
+
+    def fix(self, extra=""):
+        def fixer(call):
+            number = int(call.prompt.split("PR ", 1)[1].split(",", 1)[0])
+            rnd = int(call.prompt.split("round: ", 1)[1].split(",", 1)[0].rstrip("."))
+            with open(Path(call.cwd) / "fix.txt", "a") as f:
+                f.write(f"round {rnd}\n")
+            git("add", "-A", cwd=call.cwd)
+            git("commit", "-q", "-m", f"fix round {rnd}", cwd=call.cwd)
+            git("push", "-q", "origin", "HEAD", cwd=call.cwd)
+            head = git("rev-parse", "HEAD", cwd=call.cwd)
+            reviews = [c for c in self.host_state()["comments"].get(str(number), []) if c["body"].startswith("<!-- sdd-review")]
+            if not reviews:
+                return f"checks={head}" + extra
+            source = " source=prompt" if "A finding that comes in the prompt" in call.prompt else ""
+            cid = self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={reviews[-1]['id']} commit={head}{source} -->\n\nDone.")
+            return f"checks={head}\ndecisions={cid}" + extra
+        return fixer
+
+    # --- the driver ---
+
+    def driver(self, run="state", **settings):
+        d = self.make_driver(run)
+        defaults = {"targets": [], "slugs": [], "concurrency": 1, "merge": "all", "approve": True, "budget": None, "replan_limit": 3,
+                    "models": dict(so.DEFAULT_MODELS)}
+        d.start({**defaults, **settings})
+        return d
+
+    def make_driver(self, run="state"):
+        return so.Driver(str(self.repo), so.Store(str(self.tmp / run)), runner=self.runner, notifier=self.pings, clock=self.clock, sleep=self.sleep)
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.clock.t += seconds
+        if self.on_sleep:
+            self.on_sleep()
+
+    def cut_remote(self):
+        os.rename(self.remote, self.remote.with_suffix(".away"))
+
+    def restore_remote(self):
+        os.rename(self.remote.with_suffix(".away"), self.remote)
+
+    def drive(self, d, ticks=60, step=so.REFRESH_SECONDS + 1):
+        for _ in range(ticks):
+            if d.tick():
+                return d
+            self.clock.t += step
+        raise AssertionError(f"the run didn't end; agents so far: {self.runner.roles()}")
+
+    def final(self, d):
+        return {slug: t["final"]["state"] if t["final"] else None for slug, t in d.run["tasks"].items()}
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    (tmp_path / "ghbin").mkdir()
+    (tmp_path / "ghbin" / "gh").write_text(FAKE_GH)
+    (tmp_path / "ghbin" / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'ghbin'}{os.pathsep}{os.environ['PATH']}")
+    (tmp_path / "fakehost.py").write_text(FAKE_HOST_LIB)
+    monkeypatch.setenv("FAKE_HOST_STATE", str(tmp_path / "host-state.json"))
+    monkeypatch.setenv("FAKE_HOST_REMOTE", str(tmp_path / "remote.git"))
+    monkeypatch.setenv("SDD_RETRY_SECONDS", "0")
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "Dev")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "dev@example.com")
+    return World(tmp_path)
+
+
+def test_a_task_goes_from_its_worker_through_review_to_merge_and_frees_its_dependent(world):
+    world.plan(("a",), ("b", "--after", "a"))
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "worker", "review"]
+    first, review = world.runner.calls[:2]
+    wt = os.path.join(d.wt_root, "a")
+    assert first.prompt == f"Follow {d.docs}/role-worker.md. Task a, worktree {wt}."
+    assert review.prompt.startswith(f"Follow {d.docs}/role-review.md. Task a, PR 1, round: 1, checks: ")
+    assert world.host_calls("pr-ready") == [["pr-ready", "1"], ["pr-ready", "2"]]
+    assert world.host_calls("pr-approve") == [["pr-approve", "1"], ["pr-approve", "2"]]
+    assert world.host_calls("pr-merge")[0] == ["pr-merge", "1", git("rev-parse", "refs/heads/a", cwd=world.remote)]
+    assert world.host_state()["merged"] == [1, 2]
+    assert world.final(d) == {"a": "merged", "b": "merged"}
+    assert not os.path.exists(wt)
+    assert d.run["finished"]["how"] == "done"
+    report = Path(d.store.file("report.md")).read_text()
+    assert "| a | #1 | low | merged: PR #1 merged at risk low |" in report
+
+
+def test_findings_go_to_a_fresh_fix_worker_and_then_a_re_review_of_the_fixes(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/1/0", risk="medium"), fix=world.fix())
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "fix", "rereview"]
+    worker, review, fix, rereview = world.runner.calls
+    assert fix.session != worker.session and fix.resume is None
+    assert "role-fix.md. Task a" in fix.prompt and "PR 1, round: 1, reviews: 501." in fix.prompt
+    assert "role-rereview.md. Task a, PR 1, round: 2" in rereview.prompt and ", range: " in rereview.prompt
+    assert "probes=" not in fix.prompt and rereview.prompt.endswith("\nprobes=in-place")  # what a worker left uncommitted isn't the driver's to reset
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_round_of_lows_goes_back_to_the_last_worker_and_lands_without_a_re_review(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix()})
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "final-fix"]
+    assert world.runner.calls[2].resume == world.runner.calls[0].session
+    assert world.final(d) == {"a": "merged"}
+    assert any(line.startswith("final_fix=round 1, review comment 501") for line in d.run["tasks"]["a"]["report"])
+
+
+def test_a_pr_rated_above_the_merge_policy_is_approved_and_left_to_the_user(world):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = world.review(risk="high")
+    d = world.driver(merge="medium")
+    world.drive(d)
+    assert world.host_calls("pr-merge") == []
+    assert world.host_calls("pr-approve") == [["pr-approve", "1"]]
+    assert d.run["tasks"]["a"]["final"]["reason"] == "approved; risk high is above merge=medium"
+
+
+def review_after_main_moved(world, path, text):
+    def reviewer(call):
+        world.on_main(lambda p: (p / path).write_text(text), "someone else's change")
+        return world.review()(call)
+    return reviewer
+
+
+def test_a_merge_the_host_holds_lands_when_it_does_and_one_a_required_check_fails_is_withdrawn_for_a_fix(world):
+    world.plan(("a",))
+    world.host_does(lambda s: s.update(wait=True))
+    world.runner.behaviours.update(fix=world.fix())
+    d = world.driver()
+    for _ in range(3):
+        d.tick()
+    assert world.host_state()["requested"] == [1]
+    assert d.status()["in_flight"][0]["step"] == "merging"
+
+    world.host_does(lambda s: s["failed"].update({"1": "failed unit-tests"}))
+    d.tick()
+    assert world.host_calls("pr-cancel-merge") == [["pr-cancel-merge", "1"]] and world.host_state()["requested"] == []
+    fix = world.runner.calls[2]
+    assert fix.role == "fix" and "a check the repo requires failed (unit-tests): read its output on the PR" in fix.prompt
+
+    world.host_does(lambda s: s["failed"].clear())
+    for _ in range(3):
+        d.tick()
+    assert world.runner.roles() == ["worker", "review", "fix", "rereview"] and world.host_state()["requested"] == [1]
+    world.host_does(lambda s: world.fake.land(s, 1))
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_an_agent_that_ends_without_a_report_is_tried_once_more_then_its_task_is_dropped(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "Done! The PR is up."
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "worker"]
+    assert d.run["tasks"]["a"]["final"] == {"state": "dropped", "reason": "the worker agent ended without a usable report, twice", "at": world.clock.t}
+
+
+def move_on_main(world, slug, src, dst):
+    def move(p):
+        (p / f"docs/tasks/{dst}").mkdir(parents=True, exist_ok=True)
+        os.rename(p / f"docs/tasks/{src}/{slug}.md", p / f"docs/tasks/{dst}/{slug}.md")
+    world.on_main(move, f"{slug} to {dst}")
+
+
+def stops_for_re_planning(world, slug, leave=None):
+    """A worker that claims, branches as `sdd start --branch` does, and stops; `leave` is uncommitted work it leaves behind."""
+    def worker(call):
+        move_on_main(world, slug, "todo", "in-progress")
+        git("fetch", "-q", "origin", cwd=call.cwd)
+        git("checkout", "-q", "-b", slug, "origin/main", cwd=call.cwd)
+        if leave:
+            (Path(call.cwd) / "draft.txt").write_text(leave)
+        return "stopped=needs re-planning: it overlaps a"
+    return worker
+
+
+def finish_running_worker(world, d, slug, call):
+    agent = d.run["tasks"][slug]["agent"]
+    report = world.open_pr(call)
+    with open(agent["log"], "a") as f:
+        f.write(json.dumps({"type": "result", "result": report}) + "\n")
+    world.runner.running.discard(agent["pid"])
+
+
+def test_a_task_whose_worker_stopped_for_re_planning_is_taken_again_by_the_run_once_main_releases_it(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = [world.open_pr, stops_for_re_planning(world, "c"), world.open_pr]
+    d = world.driver(concurrency=2, budget={"tasks": 2})
+    d.tick()
+    world.clock.t += 1
+    d.tick()  # drops c before a refresh has seen its claim: the run's view still has it ready
+    assert d.run["tasks"]["c"]["final"]["state"] == "dropped" and "skipped" not in d.run
+    assert "`sdd release c`: this run takes it again" in world.pings.sent[-1]
+    assert world.runner.roles() == ["worker", "worker", "review"]
+
+    move_on_main(world, "c", "in-progress", "todo")
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "c": "merged"} and d.run["picked"] == 2
+    assert any(n["text"] == "c: re-planned on main and ready again: the run takes it again" for n in d.run["notices"])
+    row = next(r for r in d.store.read("status.json")["done"] if r["slug"] == "c")
+    assert row["picked"] == 1_000_000.0 and [a["role"] for a in row["agents"]] == ["worker", "worker", "review"]
+    assert [e["reason"] for e in row["earlier"]] == ["worker stopped: needs re-planning: it overlaps a"]
+
+
+def test_a_task_released_on_main_while_in_flight_stays_dropped_until_its_prerequisites_change(world):
+    world.plan(("a",), ("c",))
+
+    def claims(call):
+        move_on_main(world, "c", "todo", "in-progress")
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING", claims, world.open_pr]
+    d = world.driver(concurrency=2)
+    for _ in range(2):  # the second refresh sees c claimed
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    move_on_main(world, "c", "in-progress", "todo")
+    d.tick()
+    assert d.run["tasks"]["c"]["final"]["reason"] == "the task was moved out of in-progress or removed on main by someone else"
+    assert world.runner.roles() == ["worker", "worker"]
+
+    world.on_main(lambda p: sdd("dep", "add", "c", "a", cwd=p), "c after a")
+    finish_running_worker(world, d, "a", world.runner.calls[0])
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "c": "merged"}
+    assert [c.role for c in world.runner.calls if "Task c," in c.prompt] == ["worker", "worker", "review"]
+
+
+def test_a_dropped_task_whose_worktree_kept_uncommitted_work_waits_for_the_user_to_clear_it_and_is_then_taken_again(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING", stops_for_re_planning(world, "c", leave="half done\n"), world.open_pr]
+    d = world.driver(concurrency=2)
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    wt = d.worktree("c")
+    assert d.run["tasks"]["c"]["final"]["state"] == "dropped" and os.path.isdir(wt)
+
+    move_on_main(world, "c", "in-progress", "todo")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    why = f"the worktree of an earlier attempt is still at {wt}: save what you need from it, then `git worktree remove --force {wt}`"
+    assert world.pings.sent[-1] == f"c: waits for you: {why}; this run takes it then, if it is still going"
+    assert [q["waits"] for q in d.store.read("status.json")["queue"] if q["slug"] == "c"] == [f"waits for you: {why}"]
+    assert "skipped" not in d.run and world.runner.roles() == ["worker", "worker"]
+
+    git("worktree", "remove", "--force", wt, cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert world.pings.sent[-1] == "c: waits for you: the local branch c of an earlier attempt is still there: save what you need from it, then `git branch -D c`; this run takes it then, if it is still going"
+
+    git("branch", "-D", "c", cwd=world.repo)
+    finish_running_worker(world, d, "a", world.runner.calls[0])
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "c": "merged"}
+
+
+def test_a_drop_whose_look_at_main_fails_still_drops_the_task_and_says_so(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+
+    def fails():
+        raise so.Failure(["sdd", "root"], "no root")
+
+    def step():
+        raise so.Failure(["git", "push"], "rejected")
+
+    monkeypatch.setattr(d, "data_rel", fails)
+    d.run["tasks"]["a"]["attempts"]["triage:step"] = 1
+    d.guard("a", step)  # its second failure drops the task, from guard's failure handler
+    assert d.run["tasks"]["a"]["final"]["state"] == "dropped" and d.run["tasks"]["a"]["dropped_on"] is None
+    assert world.pings.sent[-1] == "a: dropped: step failed again after triage: `git push` failed:"
+
+
+def test_a_task_dropped_before_the_run_read_main_is_not_taken_again_for_prerequisites_it_always_had(world):
+    world.plan(("b",), ("c", "--after", "b"))
+    move_on_main(world, "b", "todo", "done/2026-01-01")
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+    d.list = {}  # as after a resume with the remote out of reach
+    d.drop("c", "worker stopped: needs re-planning")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.refresh()
+    assert d.pick() is None
+
+
+def test_a_silent_agent_is_stopped_after_thirty_minutes_and_counts_as_a_failed_attempt(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING", world.open_pr]
+    d = world.driver()
+    d.tick()
+    world.clock.t += 29 * 60
+    d.tick()
+    assert world.runner.stopped == []
+    world.clock.t += 2 * 60
+    d.tick()
+    assert world.runner.stopped == [1001]
+    assert d.run["tasks"]["a"]["attempts"] == {"worker": 1}
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+
+
+@pytest.mark.parametrize("leave, in_place", [
+    (lambda wt: None, True),
+    (lambda wt: (Path(wt) / "notes.txt").write_text("not committed\n"), False),
+    (lambda wt: git("commit", "-q", "--allow-empty", "-m", "not pushed", cwd=wt), False),
+], ids=["the PR's head and nothing else", "uncommitted work", "an unpushed commit"])
+def test_a_review_is_told_to_probe_in_place_only_in_a_worktree_that_holds_exactly_the_prs_head(world, leave, in_place):
+    world.plan(("a",))
+
+    def worker(call):
+        report = world.open_pr(call)
+        leave(call.cwd)
+        return report
+
+    world.runner.behaviours.update(worker=worker, review=lambda call: "RUNNING")
+    d = world.driver()
+    d.tick()
+    d.tick()
+    review = world.runner.calls[1]
+    assert review.role == "review" and review.prompt.endswith("\nprobes=in-place") == in_place
+
+
+def test_what_a_stopped_review_left_changed_in_the_worktree_is_restored_before_the_next_agent_starts(world):
+    world.plan(("a",))
+    found = []
+
+    def stalls_on_a_probe(call):
+        (Path(call.cwd) / "a.txt").write_text("mutant\n")
+        git("add", "a.txt", cwd=call.cwd)
+        (Path(call.cwd) / "probe.log").write_text("1 failed\n")
+        return "RUNNING"
+
+    def reviewer(call):
+        found.append(git("status", "--porcelain", cwd=call.cwd))
+        return world.review()(call)
+
+    world.runner.behaviours["review"] = [stalls_on_a_probe, reviewer]
+    d = world.driver()
+    d.tick()
+    d.tick()
+    world.clock.t += 31 * 60
+    world.drive(d)
+    assert world.runner.stopped == [1002]
+    assert found == ["?? probe.log"]  # what a test run left isn't the driver's to delete
+    assert "note=the round 1 review left 1 changed file(s) in the worktree: restored" in d.run["tasks"]["a"]["report"]
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_review_that_left_the_worktree_on_another_commit_is_a_notice_and_nothing_there_is_reset(world):
+    world.plan(("a",))
+
+    def commits(call):
+        git("commit", "-q", "--allow-empty", "-m", "a reviewer's commit", cwd=call.cwd)
+        (Path(call.cwd) / "a.txt").write_text("not committed\n")
+        return "Reviewed."
+
+    world.runner.behaviours["review"] = [commits, lambda call: "RUNNING"]
+    d = world.driver()
+    for _ in range(3):
+        d.tick()
+    wt = os.path.join(d.wt_root, "a")
+    assert (Path(wt) / "a.txt").read_text() == "not committed\n"
+    assert [n["text"] for n in d.run["notices"] if "another commit" in n["text"]] == [
+        f"a: the round 1 review left {wt} on another commit than the one it reviewed ({git('rev-parse', 'HEAD~1', cwd=wt)[:12]}), "
+        "which a review never does: nothing was restored there"]
+
+
+def test_a_restarted_driver_reads_the_report_of_an_agent_that_ended_meanwhile(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+    agent = d.run["tasks"]["a"]["agent"]
+    report = world.open_pr(world.runner.calls[0])
+    with open(agent["log"], "a") as f:
+        f.write(json.dumps({"type": "result", "result": report}) + "\n")
+    world.runner.running.clear()
+
+    again = world.make_driver()
+    again.resume()
+    world.drive(again)
+    assert world.runner.roles() == ["worker", "review"]
+    assert world.final(again) == {"a": "merged"}
+
+
+def ask_q(p):
+    path = Path(sdd("ask", "q", "--title", "Per key?", "--task", "a", "--blocks", "a", cwd=p).strip())
+    text = path.read_text().replace("## Question\n", "## Question\n\nPer key?\n").replace("## Context\n", "## Context\n\nSee a.\n")
+    path.write_text(text)
+
+
+def answer_q(p):
+    path = p / "docs/questions/open/q.md"
+    path.write_text(path.read_text().replace("## Answer\n", "## Answer\n\nPer key.\n"))
+    sdd("answer", "q", cwd=p)
+
+
+def asks_and_holds(world):
+    def worker(call):
+        world.on_main(ask_q, "ask q")  # on main before the branch forks, as if the hold's ship already ran
+        return world.open_pr(call, held="q")
+    return worker
+
+
+def test_a_held_pr_frees_its_slot_and_a_fix_worker_takes_it_on_once_the_question_is_answered(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.open_pr], fix=world.fix())
+    d = world.driver()
+    for _ in range(4):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q"
+    assert world.pings.sent[0] == "a: PR #1 is held on question q; answer it to let the run go on"
+    assert world.runner.calls[1].role == "worker" and "Task c," in world.runner.calls[1].prompt
+
+    world.on_main(answer_q, "answer q")
+    world.drive(d)
+    fix = next(c for c in world.runner.calls if c.role == "fix")
+    assert "held question q is answered on main" in fix.prompt and "Task a," in fix.prompt
+    assert world.final(d) == {"a": "merged", "c": "merged"}
+
+
+def test_a_tasks_status_has_when_it_was_picked_up_its_agents_sessions_and_where_its_time_went(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix()})
+    d = world.driver()
+    world.drive(d, step=100)
+    row = d.store.read("status.json")["done"][0]
+    assert row["picked"] == 1_000_000.0
+    assert [(a["role"], a["session"], a["resumed"]) for a in row["agents"]] == [(c.role, c.session, c.resume is not None) for c in world.runner.calls]
+    assert row["agents"][2]["session"] == row["agents"][0]["session"]
+    time = row["time"]
+    assert time["agents"] == {"worker": 100, "review": 100, "final-fix": 100} and time["user"] == 0 and time["now"] is None
+    assert time["total"] == row["at"] - row["picked"] and time["waiting"] == time["total"] - 300
+
+
+def test_the_time_a_held_task_waited_on_its_answer_counts_as_on_the_user_and_its_agents_stay_with_it(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.open_pr], fix=world.fix())
+    d = world.driver()
+    for _ in range(4):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    held_since = d.run["tasks"]["a"]["held_since"]
+    assert held_since is not None and d.store.read("status.json")["held"][0]["time"]["now"] == "user"
+
+    world.clock.t += 3600
+    world.on_main(answer_q, "answer q")
+    world.drive(d)
+    row = next(r for r in d.store.read("status.json")["done"] if r["slug"] == "a")
+    assert row["picked"] == 1_000_000.0
+    assert [a["role"] for a in row["agents"]] == [c.role for c in world.runner.calls if "Task a," in c.prompt]
+    fix = next(a for a in row["agents"] if a["role"] == "fix")
+    assert row["time"]["user"] == fix["started"] - held_since
+
+
+def test_a_pr_left_to_the_user_that_the_same_run_takes_on_again_keeps_its_pickup_and_agents_and_counts_the_gap_as_on_the_user(world):
+    world.plan(("a",))
+    d = world.drive(world.driver(merge="none"))
+    old = d.run["tasks"]["a"]
+    world.clock.t += 600
+    task = d.take_on_pr("a", 1, "sent back")
+    assert (task["started"], task["agents"], task["user_seconds"]) == (old["started"], old["agents"], 600)
+
+
+def test_of_two_runs_only_the_first_to_push_the_resume_lock_takes_an_answered_hold_on(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), lambda call: "RUNNING"], fix=world.fix())
+    first = world.driver("one", concurrency=2)
+    for _ in range(3):
+        first.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert first.run["tasks"]["a"]["held"] == "q" and not first.run["finished"]  # c keeps it going
+
+    world.on_main(answer_q, "answer q")
+    second = world.driver("two", slugs=["a"])  # adopts the answered hold at its start
+    assert (second.run["tasks"]["a"]["pr"], second.run["tasks"]["a"]["owner_ref"]) == (1, "refs/sdd/owner/a")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    first.tick()
+    assert first.run["tasks"]["a"]["final"]["state"] == "taken"
+    assert world.runner.roles() == ["worker", "worker"]  # a's and c's: the first run started no fix worker on a
+
+    world.drive(second)
+    assert world.final(second) == {"a": "merged"}
+    assert git("ls-remote", str(world.remote), "refs/sdd/*", cwd=world.tmp) == ""
+
+
+def test_a_restarted_run_finds_the_lock_it_pushed_is_its_own(world):
+    world.plan(("a",))
+    d = world.driver()
+    assert d.take_owner("a", "held on q") is True
+    again = world.make_driver()
+    assert again.take_owner("a", "your round 2 review") is True
+    other = world.driver("other")
+    assert other.take_owner("a", "your round 2 review") is False
+
+
+def send_back(world, slug, pr, rnd):
+    """What `sdd orchestrate rework` leaves: the user's review on the PR and the request for a run to take it on."""
+    head = git("rev-parse", f"refs/heads/{slug}", cwd=world.remote)
+    world.comment(pr, f"<!-- sdd-review pr={pr} round={rnd} commit={head} findings=0/0/1/0 outside=0 source=user -->\n\n1. Rename x\n")
+    git("update-ref", f"refs/sdd/rework/{slug}/{rnd}", head, cwd=world.remote)
+
+
+def sdd_refs(world, pattern="refs/sdd/*"):
+    return git("ls-remote", str(world.remote), pattern, cwd=world.tmp)
+
+
+def test_a_sent_back_pr_waits_for_a_run_over_its_task_and_one_whose_target_waits_on_it_takes_it_on(world):
+    world.plan(("a",), ("b",), ("t", "--after", "a"))
+    world.runner.behaviours.update(review=world.review(risk="high"), fix=world.fix())
+    world.drive(world.driver("first", merge="none", slugs=["a"]))
+    send_back(world, "a", 1, 2)
+
+    other = world.drive(world.driver("other", slugs=["b"]))  # --merge all, over b only
+    assert world.final(other) == {"b": "merged"}
+    assert "fix" not in world.runner.roles() and sdd_refs(world, "refs/sdd/rework/*") != ""
+
+    target = world.drive(world.driver("target", targets=["t"]))
+    assert world.final(target) == {"a": "merged", "t": "merged"}
+    assert "round: 2" in next(c for c in world.runner.calls if c.role == "fix").prompt
+    assert sdd_refs(world) == ""
+
+
+def test_a_run_over_every_task_leaves_an_answered_hold_of_another_runs_task_alone(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = asks_and_holds(world)
+    first = world.drive(world.driver("first"))  # ends with the PR held
+    assert first.run["tasks"]["a"]["held"] == "q"
+    world.on_main(answer_q, "answer q")
+    every = world.driver("every")
+    assert every.run["tasks"] == {} and sdd_refs(world) == ""
+
+
+def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    world.drive(world.driver("first"))  # ends with the PR held
+    world.on_main(answer_q, "answer q")
+    send_back(world, "a", 1, 1)
+
+    landing = world.driver("landing", merge="none", slugs=["a"])  # takes the answered hold on at its start
+    other = world.driver("other", slugs=["a"])
+    other.tick()
+    assert other.run["tasks"] == {}
+    world.drive(landing)
+    assert world.runner.roles().count("fix") == 1 and world.final(landing) == {"a": "user"}
+    assert sdd_refs(world) == ""
+
+
+def test_a_run_holds_the_lock_of_a_pr_it_works_on_except_while_the_pr_is_held(world):
+    world.plan(("a",), ("c",))
+    other = world.driver("other", slugs=["a"])
+    seen = []
+
+    def watched(reviewer):
+        def review(call):
+            seen.append((sdd_refs(world, "refs/sdd/owner/*") != "", other.take_owner("a", "x")))
+            return reviewer(call)
+        return review
+
+    def fix_holding(call):
+        world.on_main(ask_q, "ask q")
+        return world.fix(extra="\nheld=q")(call)
+
+    world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",  # c keeps the run going
+                                   review=watched(world.review("0/0/1/0", risk="medium")), rereview=watched(world.review()),
+                                   fix=[fix_holding, world.fix()])
+    d = world.driver(concurrency=2)
+
+    def tick_until(done):
+        for _ in range(10):
+            d.tick()
+            world.clock.t += so.REFRESH_SECONDS + 1
+            if done(d.run["tasks"]["a"]):
+                return
+        raise AssertionError(f"agents so far: {world.runner.roles()}")
+
+    tick_until(lambda t: t["held"])
+    assert sdd_refs(world) == ""
+    world.on_main(answer_q, "answer q")
+    tick_until(lambda t: t["final"])
+    assert seen == [(True, False), (True, False)]
+    assert world.final(d)["a"] == "merged" and sdd_refs(world) == ""
+
+
+def test_a_lock_left_on_a_task_makes_the_run_that_opens_its_pr_wait_for_the_user_instead_of_dropping_it(world):
+    world.plan(("a",))
+    world.driver("gone", slugs=["a"]).take_owner("a", "PR #0")
+    d = world.driver()
+    for _ in range(3):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert world.final(d) == {"a": None} and world.runner.roles() == ["worker"]
+    assert world.pings.sent == [f"a: {so.socket.gethostname()}:gone holds the lock of PR #1, so this run waits; "
+                                "if that run is gone, `git push origin :refs/sdd/owner/a` frees it"]
+
+    git("update-ref", "-d", "refs/sdd/owner/a", cwd=world.remote)
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"} and world.runner.roles() == ["worker", "review"]
+    assert sdd_refs(world) == ""
+
+
+def test_a_lock_whose_delete_the_remote_refused_is_deleted_at_the_next_refresh(world, monkeypatch):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",  # c keeps the run going
+                                   review=world.review(risk="high"))
+    real, answers = so.git, [subprocess.CompletedProcess([], 1, "", "fatal: unable to access the remote")]
+
+    def git_answering(cwd, *args, check=True):
+        if args[-1] == ":refs/sdd/owner/a" and answers:
+            return answers.pop(0)
+        return real(cwd, *args, check=check)
+
+    monkeypatch.setattr(so, "git", git_answering)
+    d = world.driver(merge="none", concurrency=2)
+    for _ in range(3):
+        d.tick()
+    assert world.final(d)["a"] == "user" and not answers
+    assert sdd_refs(world, "refs/sdd/owner/*") != "" and d.run["tasks"]["a"]["owner_ref"]
+
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert sdd_refs(world, "refs/sdd/owner/*") == "" and not d.run["tasks"]["a"]["owner_ref"]
+
+    # A lock the user freed by hand meanwhile, on a remote that refuses to delete a missing ref (this git doesn't).
+    d.run["tasks"]["a"]["owner_ref"] = "refs/sdd/owner/a"
+    answers.append(subprocess.CompletedProcess([], 1, "", "error: unable to delete 'refs/sdd/owner/a': remote ref does not exist"))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert not answers and not d.run["tasks"]["a"]["owner_ref"]
+
+
+def test_a_target_removed_on_main_covers_nothing_and_the_run_goes_on(world):
+    world.plan(("a",), ("b",), ("t", "--after", "b"))
+    world.runner.behaviours.update(review=world.review(risk="high"))
+    world.drive(world.driver("first", merge="none", slugs=["a"]))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["t"], concurrency=2)  # a free slot, so the request reaches the scope check
+    d.tick()
+    world.on_main(lambda p: os.remove(p / "docs/tasks/todo/t.md"), "remove t")
+    send_back(world, "a", 1, 2)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["targets"]["t"]["paused"] and "a" not in d.run["tasks"]
+    assert sdd_refs(world, "refs/sdd/rework/*") != ""
+
+
+def test_a_second_run_leaves_alone_the_tasks_another_run_claimed_but_not_those_sharing_their_spec(world):
+    world.on_main(lambda p: sdd("spec", "store", "--title", "Store", cwd=p))
+    world.plan(("a", "--spec", "store"), ("b", "--spec", "store"))
+
+    def claims(call):
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        world.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = claims
+    first = world.driver("one")
+    first.tick()
+    second = world.driver("two", concurrency=3)
+    second.tick()
+    assert set(first.run["tasks"]) == {"a"} and set(second.run["tasks"]) == {"b"}
+    assert first.orch != second.orch
+
+
+def test_a_task_whose_claim_was_pushed_since_the_last_refresh_is_skipped_before_a_worker_starts(world):
+    world.plan(("a",), ("b",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    d.refresh()
+    git("push", "-q", "origin", "HEAD:refs/heads/claim/a", cwd=world.planner)
+    d.fill_slots()
+    assert set(d.run["tasks"]) == {"b"} and d.run["skipped"] == {"a": "claimed by another run or session"}
+    assert world.runner.roles() == ["worker"]
+
+
+def test_a_worker_whose_claim_another_run_won_ends_its_task_as_taken_not_failed(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "taken=a is in-progress, not todo/tech-debt/bug (already claimed?)"
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker"]
+    assert d.run["tasks"]["a"]["final"]["state"] == "taken"
+
+
+def test_the_status_graph_has_every_task_of_the_run_and_an_edge_from_each_prerequisite_to_its_dependent(world):
+    world.plan(("a",), ("b", "--after", "a"), ("c", "--after", "b"), ("d",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+    graph = d.status()["graph"]
+    assert {n["slug"]: (n["kind"], n["state"]) for n in graph["nodes"]} == {
+        "a": ("flight", "worker"), "b": ("queue", "prerequisite a"), "c": ("queue", "prerequisite b"), "d": ("queue", "next free slot")}
+    assert sorted(graph["edges"]) == [["a", "b"], ["b", "c"]]
+
+
+def test_targets_follow_the_graph_and_pause_when_the_plan_grows_past_the_limit(world):
+    world.plan(("a",), ("t", "--after", "a"), ("other",))
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING"]
+    d = world.driver(targets=["t"], replan_limit=1)
+    d.tick()
+
+    def grow(p):
+        for slug in ("x", "y"):
+            sdd("new", slug, "--title", slug, cwd=p)
+        sdd("dep", "add", "t", "x", "y", cwd=p)
+
+    world.on_main(grow)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    info = d.run["targets"]["t"]
+    assert info["paused"] and info["seen"] == [["x", "y"], []]
+    assert world.pings.sent == ["target t grew by 2 tasks since the start: paused until `sdd orchestrate continue --run state t`"]
+    assert list(d.candidates()) == []
+
+    d.store.update_control(lambda c: c.update({"continue": ["t"]}))
+    d.tick()
+    assert not d.run["targets"]["t"]["paused"]
+    assert {slug for slug, _, _ in d.candidates()} == {"x", "y"}
+    queue = {q["slug"]: q["waits"] for q in d.status()["queue"]}
+    assert queue == {"x": "next free slot", "y": "next free slot", "t": "prerequisite a; prerequisite x; prerequisite y"}
+
+
+def test_a_small_change_to_a_targets_plan_is_a_notice_and_the_run_goes_on(world):
+    world.plan(("a",), ("t", "--after", "a"))
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING"]
+    d = world.driver(targets=["t"])
+    d.tick()
+    world.on_main(lambda p: (sdd("new", "x", "--title", "x", cwd=p), sdd("dep", "add", "t", "x", cwd=p)))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert not d.run["targets"]["t"]["paused"] and world.pings.sent == []
+    assert d.run["notices"][-1]["text"] == "target t's plan changed since the start: added x; removed none"
+
+
+def test_a_target_another_run_has_is_left_to_it_and_pings_with_the_resume_command_while_its_driver_is_down(world):
+    world.plan(("t",), ("u",))
+    world.on_main(lambda p: os.rename(p / "docs/tasks/todo/t.md", p / "docs/tasks/in-progress/t.md"), "claim t")
+    other = so.Store(str(world.tmp / "other"))
+    other.write("run.json", {"pid": None, "finished": None, "tasks": {"t": {"pr": 7, "final": None}}})
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # keeps the run going
+    d = world.driver(targets=["t", "u"])
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert not d.run["targets"]["t"]["paused"] and set(d.run["tasks"]) == {"u"}
+    assert world.pings.sent == ["target t belongs to run other (PR #7), whose driver isn't running: `sdd orchestrate start --detach --run other` resumes it"]
+
+    other.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"t": {"pr": 7, "final": None}}})
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["notices"][-1]["text"] == "target t belongs to run other (PR #7), which is going: this run leaves it to that one"
+    assert len(world.pings.sent) == 1
+
+
+def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_review(world, monkeypatch, capsys):
+    world.plan(("a",))
+    world.runner.behaviours["fix"] = world.fix()
+    world.drive(world.driver(merge="none"))
+    monkeypatch.chdir(world.repo)
+
+    def rework():
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "rework", "a", "-m", "Rename x", "-m", "Drop y"])
+        so.main()
+
+    busy = so.Store(str(world.repo / ".git/sdd-orchestrate/busy"))
+    busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"a": {"pr": 1, "final": None}}})
+    with pytest.raises(SystemExit, match="a is in flight in run busy: rework is for a PR no run is working on"):
+        rework()
+    busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"a": {"pr": 1, "final": {"state": "user"}}}, "allowed": ["b"]})
+    rework()
+    out = capsys.readouterr().out
+    assert out.startswith("posted your round 2 review on PR #1")
+    assert out.endswith("; no going run covers a (busy doesn't): `sdd orchestrate start --detach a` takes it on\n")
+    base = str(world.repo / ".git/sdd-orchestrate")
+    for scope in ({"allowed": ["a"]}, {"targets": {"a": {}}}):
+        busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}, **scope})
+        assert so.rework_taker(str(world.repo), base, "a", "1") == "run busy takes it on at its next refresh"
+    busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}, "targets": {"removed": {}}})
+    assert so.rework_taker(str(world.repo), base, "a", "1").startswith("no going run covers a (busy doesn't)")
+    far = world.driver("far", slugs=["a"])
+    far.take_owner("a", "PR #1")
+    assert so.rework_taker(str(world.repo), base, "a", "1") == (
+        f"run far on {so.socket.gethostname()} is working on PR #1 and takes your review on; "
+        "if that run is gone, `git push origin :refs/sdd/owner/a` frees it")
+    git("push", "-q", "origin", ":refs/sdd/owner/a", cwd=world.repo)
+    review = world.host_state()["comments"]["1"][-1]["body"]
+    assert review.startswith("<!-- sdd-review pr=1 round=2 ") and " findings=0/0/2/0 outside=0 source=user -->" in review
+    assert "1. Rename x\n2. Drop y" in review
+    with pytest.raises(SystemExit, match="PR #1 has a review no fix answered yet"):
+        rework()
+
+    second = world.drive(world.driver("two", merge="none", slugs=["a"]))
+    assert world.runner.roles() == ["worker", "review", "fix", "rereview"]
+    assert "round: 2" in world.runner.calls[2].prompt
+    assert world.final(second) == {"a": "user"}
+    assert git("ls-remote", str(world.remote), "refs/sdd/*", cwd=world.tmp) == ""
+
+
+def test_a_run_from_before_runs_had_names_gets_the_commands_that_make_it_resumable(tmp_path):
+    base = tmp_path / "sdd-orchestrate"
+    (base / "agents").mkdir(parents=True)
+    (base / "driver.log").write_text("")
+    (base / "run.json").write_text(json.dumps({"pid": None, "finished": None, "settings": {"targets": ["t"]}}))
+    so.Store(str(base / "t")).write("run.json", {"pid": None, "finished": {"how": "done"}})
+    [(name, state)] = so.unfinished_states(str(base))
+    assert name is None
+    assert so.resume_hint(str(base), name, state) == (
+        f"its state is directly in {base}, from before runs had names: `cd {base} && mkdir t-2 && mv agents driver.log run.json t-2/`, "
+        "then `sdd orchestrate start --detach --run t-2` resumes it")
+
+
+def test_a_new_run_names_the_unfinished_runs_whose_driver_is_down(world, monkeypatch, capsys):
+    world.plan(("a",))
+    so.Store(str(world.repo / ".git/sdd-orchestrate/old")).write("run.json", {"pid": None, "finished": None, "tasks": {}})
+    so.Store(str(world.repo / ".git/sdd-orchestrate/live")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}})
+    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--ui-port", "0"])
+    so.main()
+    err = capsys.readouterr().err
+    assert "run old didn't end and its driver isn't running; this run leaves its tasks to it: `sdd orchestrate start --detach --run old` resumes it" in err
+    assert "run live" not in err
+
+
+def test_independent_tasks_that_change_one_spec_run_together(world):
+    world.on_main(lambda p: sdd("spec", "store", "--title", "Store", cwd=p))
+    world.plan(("a", "--spec", "store"), ("b", "--spec", "store"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "b"}
+
+
+def test_a_task_changed_on_main_reaches_its_next_fix_worker_but_its_own_claim_does_not(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=[world.open_pr], review=[world.review(), world.review()], fix=world.fix())
+    d = world.driver(merge="none")
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # the claim reached main: no change to report
+    assert world.runner.roles() == ["worker", "review"]
+
+    def change(p):
+        path = p / "docs/tasks/in-progress/a.md"
+        path.write_text(path.read_text() + "\n- Also log it.\n")
+
+    world.on_main(change)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    fix = next(c for c in world.runner.calls if c.role == "fix")
+    assert "task changed on main (docs/tasks/in-progress/a.md): fetch and implement against it" in fix.prompt
+
+
+def test_a_disputed_finding_is_decided_before_the_re_review_and_both_sides_hear_of_it(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(
+        review=[world.review("0/0/1/0", risk="medium")],
+        fix=world.fix(extra="\ndisputed=f1: the cache is per process, not shared"),
+        judge=lambda call: "decision=f1: drop: the cache is per process",
+        rereview=world.review())
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview"]
+    judge, rereview = world.runner.calls[3:5]
+    assert "f1: the cache is per process, not shared" in judge.prompt and "comment 501" in judge.prompt
+    assert "decision=f1: drop: the cache is per process" in rereview.prompt.splitlines()
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_step_that_fails_unexpectedly_goes_to_triage_which_can_drop_the_task(world):
+    world.plan(("a",))
+
+    def bad_review(call):
+        world.comment(1, "<!-- sdd-review pr=1 round=1 commit=x -->\n\nNo counts.")
+        return "review=1"
+
+    world.runner.behaviours.update(review=bad_review, triage=lambda call: "drop=the review marker has no counts")
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "triage"]
+    triage = world.runner.calls[2].prompt
+    log = triage.split("its output is in ", 1)[1].split(".log", 1)[0] + ".log"
+    assert "has no findings=" in Path(log).read_text()
+    assert d.run["tasks"]["a"]["final"]["reason"] == "triage: the review marker has no counts"
+
+
+def test_a_fetch_that_fails_is_tried_again_after_a_pause_and_the_run_goes_on_unnoticed(world):
+    world.plan(("a",))
+    d = world.driver()
+    world.cut_remote()
+    world.on_sleep = world.restore_remote
+    d.tick()
+    assert world.slept == [so.FETCH_RETRY_SECONDS[0]]
+    assert world.runner.roles() == ["worker"]
+    assert world.pings.sent == []
+
+
+def test_a_resume_with_the_remote_out_of_reach_pings_once_and_waits_for_it_without_starting_agents(world):
+    world.plan(("a",))
+    world.driver()
+    world.cut_remote()
+    d = world.make_driver()
+    d.resume()
+    d.tick()
+    assert world.slept == list(so.FETCH_RETRY_SECONDS) * 2
+    assert world.runner.roles() == []
+    [ping] = world.pings.sent
+    assert ping.startswith("origin is out of reach (fatal: ")
+    world.restore_remote()
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+    assert any(n["text"].startswith("origin is reachable again after ") for n in d.run["notices"])
+
+
+def test_an_agent_that_stopped_on_the_network_gets_the_same_step_again_once_the_remote_is_back(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: "unreachable=sdd start a --merge: error connecting to api.github.com",
+                                         lambda call: "stopped=claim PR open, unmerged: error connecting to api.github.com", world.open_pr]
+    d = world.driver()
+    d.tick()
+    assert world.runner.roles() == ["worker"]  # the remote is taken as out of reach until a fetch gets through
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+    workers = [c for c in world.runner.calls if c.role == "worker"]
+    assert len(workers) == 3 and len({c.prompt for c in workers}) == 1
+    assert "worker" not in d.run["tasks"]["a"]["attempts"]
+    assert [p for p in world.pings.sent if "out of reach" in p] == [  # one ping for both: the user hears of a flaky network once an hour
+        "origin is out of reach (sdd start a --merge: error connecting to api.github.com): the run starts nothing until a refresh can fetch again"]
+
+
+def test_a_fix_worker_that_stopped_on_the_network_gets_what_the_driver_sent_it_again(world):
+    world.plan(("a",))
+    world.runner.behaviours["fix"] = [lambda call: "unreachable=git push: Could not resolve host: github.com", world.fix()]
+    d = world.driver()
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # sees the claim on main, so what changes on main next is a change to the task
+
+    def change(p):  # a scope change reaches the task's next fix worker once: nothing on main says it again
+        task = p / "docs/tasks/in-progress/a.md"
+        task.write_text(task.read_text() + "\n- [ ] Also handles b.\n")
+
+    world.on_main(change)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    first, again = [c for c in world.runner.calls if c.role == "fix"][:2]
+    assert "task changed on main (" in first.prompt and again.prompt == first.prompt
+
+
+def test_an_agent_that_keeps_stopping_on_the_network_while_fetches_work_counts_as_failing(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "unreachable=gh: error connecting to api.github.com"
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker"] * (so.UNREACHABLE_REDOS + 2)
+    assert world.final(d) == {"a": "dropped"}
+    assert any(p.startswith("a: dropped: ") for p in world.pings.sent)  # its claim and branch wait on the user now
+
+
+def test_a_merge_request_the_network_cut_off_waits_for_the_remote_instead_of_going_to_the_user(world):
+    world.plan(("a",))
+    world.host_does(lambda s: s.update(down={"pr-merge": 2}))  # both of sdd's attempts
+    d = world.driver()
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+    assert "triage" not in world.runner.roles()
+    assert len(world.host_calls("pr-merge")) == 3 and any("out of reach" in n["text"] for n in d.run["notices"])
+
+
+def test_stop_lets_the_running_agent_finish_and_ends_the_run_without_a_next_step(world):
+    world.plan(("a",), ("b",))
+    d = world.driver()
+    d.tick()
+    d.store.update_control(lambda c: c.update(stop=True))
+    world.drive(d)
+    assert world.runner.roles() == ["worker"]
+    assert d.run["finished"]["how"] == "stopped"
+    assert d.run["tasks"]["a"]["final"]["state"] == "user"
+
+
+def test_a_branch_that_conflicts_with_main_goes_to_a_fix_worker_before_it_merges(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=[review_after_main_moved(world, "a.txt", "someone else\n")], fix=world.fix())
+    d = world.driver()
+    world.drive(d)
+    fixes = [c for c in world.runner.calls if c.role == "fix"]
+    assert "merge origin/main into the branch: it conflicts in a.txt" in fixes[0].prompt
+    # These fix workers never resolve it, so after the cap the PR goes to the user.
+    assert len(fixes) == so.MERGE_RETURN_CAP
+    assert d.run["tasks"]["a"]["final"]["reason"] == f"the host turned the merge back {so.MERGE_RETURN_CAP + 1} times, last: conflict"
+
+
+def test_two_in_flight_prs_that_conflict_with_each_other_are_one_notice(world):
+    world.on_main(lambda p: (p / "shared.txt").write_text("base\n"), "add shared.txt")
+    world.plan(("a",), ("b",))
+
+    def worker(call):
+        (Path(call.cwd) / "shared.txt").write_text(call.prompt.split("Task ", 1)[1].split(",", 1)[0] + "\n")
+        return world.open_pr(call)
+
+    world.runner.behaviours.update(worker=worker, review=lambda call: "RUNNING")
+    d = world.driver(concurrency=2)
+    for _ in range(3):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    d.status()
+    d.status()
+    assert [n["text"] for n in d.run["notices"] if "conflict in" in n["text"]] == [
+        "a and b conflict in shared.txt: the one that lands second comes back from the host for a fix"]
+
+
+def test_a_detached_start_sets_the_run_up_and_leaves_it_to_a_child_that_resumes_it(world, monkeypatch):
+    world.plan(("a",))
+    spawned = []
+    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: spawned.append((cmd, cwd)) or 4242)
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--merge", "low", "--ui-port", "0", "--agent-command", "fake-agent"])
+    so.main()
+    run_state = json.loads((world.repo / ".git/sdd-orchestrate/all/run.json").read_text())
+    assert (run_state["pid"], run_state["settings"]["merge"], run_state["allowed"]) == (None, "low", ["a"])
+    assert run_state["tasks"] == {}  # the parent started no agent
+    [(cmd, cwd)] = spawned
+    assert (cmd[1:], cwd) == ([str(BIN / "sdd-orchestrate"), "start", "--run", "all", "--ui-port", "0", "--agent-command", "fake-agent"], str(world.repo))
+
+
+def test_a_run_takes_its_models_from_the_flags_then_the_repos_config_then_the_defaults(world, monkeypatch):
+    world.plan(("a",))
+    sdd("init", "--model-default", "claude-opus-5-5", "--model-light", "haiku", cwd=world.repo)
+    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--model-light", "sonnet-5-5", "--ui-port", "0"])
+    so.main()
+    run_state = json.loads((world.repo / ".git/sdd-orchestrate/all/run.json").read_text())
+    assert run_state["settings"]["models"] == {"default": "claude-opus-5-5", "light": "sonnet-5-5", "stronger": so.DEFAULT_MODELS["stronger"]}
+
+
+def test_a_start_with_a_bad_input_fails_before_anything_detaches(world, monkeypatch):
+    monkeypatch.setattr(so, "detach", lambda *a: pytest.fail("detached"))
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--target", "nope"])
+    with pytest.raises(SystemExit, match="not tasks on main: nope"):
+        so.main()
+
+
+def test_wait_returns_on_the_first_blocking_notice_after_it_started_with_the_command_for_the_next_wait(tmp_path):
+    store = so.Store(str(tmp_path / "r"))
+    store.write("run.json", {"pid": 42, "finished": None, "tasks": {"a": {"pr": 7}},
+                             "notices": [{"at": 5, "text": "b: dropped: before the wait", "slug": "b", "blocking": True}]})
+
+    def later(_):
+        run = store.read("run.json")
+        run["notices"] += [{"at": 11, "text": "a: picked", "slug": "a", "blocking": False},
+                           {"at": 12, "text": "a: dropped: the worker agent stalled, twice", "slug": "a", "blocking": True}]
+        store.write("run.json", run)
+
+    assert so.watch(store, 10, sleep=later, is_alive=lambda pid: True) == (so.WAIT_NEEDS_YOU, [
+        "run r needs you:", "- a: dropped: the worker agent stalled, twice (PR #7)", "next: sdd orchestrate wait --run r --since 12"])
+
+
+def test_wait_tells_a_driver_that_died_from_a_run_that_ended(tmp_path):
+    store = so.Store(str(tmp_path / "r"))
+    store.write("run.json", {"pid": 42, "finished": None, "notices": []})
+    (tmp_path / "r" / "driver.log").write_text("tick\nTraceback (most recent call last):\nKeyError: 'pr'\n")
+    code, lines = so.watch(store, 0, is_alive=lambda pid: False)
+    assert code == so.WAIT_DRIVER_GONE and "  KeyError: 'pr'" in lines and "resume: sdd orchestrate start --detach --run r" in lines
+
+    def ends_as_it_exits(pid):  # the driver writes the run's end, then exits
+        store.write("run.json", {"pid": 42, "finished": {"at": 1, "how": "done"}, "notices": []})
+        return False
+
+    store.write("run.json", {"pid": 42, "finished": None, "notices": []})
+    assert so.watch(store, 0, is_alive=ends_as_it_exits) == (so.WAIT_ENDED, ["run r done", "report: sdd orchestrate report --run r"])
+
+    store.write("run.json", {"pid": None, "finished": None, "notices": []})  # a detached start, until its child resumes the run
+    clock = [0]
+    code, _ = so.watch(store, 0, sleep=lambda s: clock.__setitem__(0, clock[0] + 30), clock=lambda: clock[0], is_alive=lambda pid: True)
+    assert code == so.WAIT_DRIVER_GONE and clock[0] == so.STARTING_SECONDS + 30
+
+
+def test_the_commands_reach_a_run_through_its_control_file(world):
+    world.plan(("a",))
+    store_dir = world.repo / ".git" / "sdd-orchestrate" / "x"
+    store = so.Store(str(store_dir))
+    store.write("run.json", {"pid": None, "finished": None})
+    store.write("status.json", {"settings": {"merge": "none", "concurrency": 1}, "finished": None, "stopping": False, "pid": None,
+                                "in_flight": [{"slug": "a", "step": "worker", "round": None, "pr": None, "paused": False}], "held": [], "queue": [],
+                                "done": [], "notices": [{"text": "a: started", "blocking": False}]})
+
+    def orchestrate(*args):
+        r = subprocess.run([sys.executable, str(SDD), "orchestrate", *args], cwd=world.repo, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    orchestrate("pause", "a")
+    orchestrate("stop", "--now")
+    assert store.control() == {"paused": ["a"], "stop": True, "stop_now": True}
+    assert "a\tworker" in orchestrate("status") and "- a: started" in orchestrate("status")
