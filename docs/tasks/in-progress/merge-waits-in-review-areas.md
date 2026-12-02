@@ -5,6 +5,7 @@ arch: [2026-12-01-run-settings-default-per-repo-chosen-per-run]
 rules: []
 spec: [merge-review-areas]
 uses: [sdd-orchestrate]
+claimed: 2026-12-01T22:55:47-03:00 axel.lijdens@gmail.com e92e8b
 ---
 
 ## Goal
