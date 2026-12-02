@@ -1223,7 +1223,7 @@ def test_set_changes_the_title_and_areas_of_a_record_or_spec(repo):
 
     assert "nothing to set" in fails("set", a, cwd=repo)
     assert "--title can't be empty" in fails("set", a, "--title", " ", cwd=repo)
-    assert "unknown architecture decision, business rule or spec: nope" in fails("set", "nope", "--title", "X", cwd=repo)
+    assert "unknown architecture decision, business rule, spec or task: nope" in fails("set", "nope", "--title", "X", cwd=repo)
     (repo / "docs/arch/2020-01-01-legacy.md").write_text("# Legacy\n\n- Status: accepted\n")
     assert "has no frontmatter" in fails("set", "2020-01-01-legacy", "--title", "X", cwd=repo)
     run("spec", a, "--title", "Same name", cwd=repo)
@@ -1251,6 +1251,55 @@ def test_set_areas_without_values_clears_them(repo):
     run("set", a, "--areas", cwd=repo)
     assert "areas: []" in (repo / f"docs/arch/{a}.md").read_text()
     assert "nothing to set" in fails("set", a, cwd=repo)
+
+
+def test_tasks_carry_areas_and_set_replaces_them(repo):
+    path = Path(run("new", "form", "--title", "Form", "--areas", "web/ui/forms", "backend/api", cwd=repo).stdout.strip())
+    assert "title: Form\nareas: [web/ui/forms, backend/api]\n" in path.read_text()
+    assert "\nareas: web/ui/forms, backend/api\n" in run("show", "form", cwd=repo).stdout
+    run("new", "bare", "--title", "Bare", cwd=repo)
+    assert "\nareas:\n" in run("show", "bare", cwd=repo).stdout
+    assert run("set", "form", "--areas", "web/ui", cwd=repo).stdout == "updated form\n"
+    assert "title: Form\nareas: [web/ui]\n" in path.read_text()
+    before = path.read_text()
+    assert "--title doesn't apply to a task" in fails("set", "form", "--title", "Forms", "--areas", "web", cwd=repo)
+    assert path.read_text() == before
+
+
+def test_set_takes_as_when_a_task_shares_a_spec_name(repo):
+    spec = Path(run("spec", "export", "--title", "Export", "--areas", "cli", cwd=repo).stdout.strip())
+    task = Path(run("new", "export", "--title", "Export", cwd=repo).stdout.strip())
+    assert "export is both a spec and a task; pass --as spec|task" in fails("set", "export", "--areas", "web", cwd=repo)
+    run("set", "export", "--as", "task", "--areas", "web", cwd=repo)
+    assert "areas: [web]" in task.read_text() and "areas: [cli]" in spec.read_text()
+    assert "unknown adr: export" in fails("set", "export", "--as", "adr", "--areas", "web", cwd=repo)
+    run("set", "export", "--title", "Exports", cwd=repo)
+    assert "title: Exports\n" in spec.read_text() and "title: Export\n" in task.read_text()
+    assert "--title doesn't apply to a task" in fails("set", "export", "--as", "task", "--title", "X", cwd=repo)
+
+
+def test_areas_counts_tasks_in_every_state(repo, tmp_path):
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    run("spec", "ui", "--title", "UI", "--areas", "web/ui", cwd=repo)
+    for slug in ("shipped", "claimed", "planned"):
+        run("new", slug, "--title", slug, "--areas", "web/ui", cwd=repo)
+    run("new", "debt", "--title", "Debt", "--tech-debt", "--areas", "backend", cwd=repo)
+    run("start", "shipped", "claimed", cwd=repo)
+    run("done", "shipped", cwd=repo)
+    assert states(repo)["shipped"].startswith("done/") and states(repo)["claimed"] == "in-progress"
+    assert run("areas", cwd=repo).stdout == "1\tbackend\n4\tweb/ui\n"
+
+
+def test_validate_warns_about_existing_areas_with_whitespace(repo):
+    a = adr(repo, "store", "--title", "Store", "--areas", "backend")
+    run("spec", "ui", "--title", "UI", "--areas", "web", cwd=repo)
+    run("new", "form", "--title", "Form", "--areas", "web", cwd=repo)
+    assert "has whitespace" not in run("validate", cwd=repo).stdout
+    for path in (repo / f"docs/arch/{a}.md", repo / "docs/specs/ui.md", repo / "docs/tasks/todo/form.md"):
+        path.write_text(path.read_text().replace("areas: [", "areas: [web ui, ", 1))
+    out = run("validate", cwd=repo).stdout
+    for name in (a, "ui", "form"):
+        assert f"area 'web ui' has whitespace, which a review marker's `areas=` can't carry; replace it with `sdd set {name} --areas <area>...`" in out
 
 
 def rewritten_after_delete(repo, body):
@@ -1349,16 +1398,18 @@ def test_retire_delete_leaves_escaped_brackets_alone(repo):
     assert "links that don't resolve" not in run("validate", cwd=repo, check=False).stdout
 
 
-@pytest.mark.parametrize("area", ["backend, web", "", " ", "x]", "[x", "a\nb"])
-def test_areas_that_would_corrupt_the_list_are_refused(repo, area):
+@pytest.mark.parametrize("area", ["backend, web", "", " ", "x]", "[x", "a\nb", "web ui", "web\tui"])
+def test_areas_that_would_corrupt_the_list_or_a_review_marker_are_refused(repo, area):
     a = adr(repo, "store", "--title", "Store", "--areas", "backend")
     path = repo / f"docs/arch/{a}.md"
-    before = path.read_text()
+    idea = Path(run("idea", "seen", "--title", "Seen", "--areas", "backend", cwd=repo).stdout.strip())
+    before = path.read_text(), idea.read_text()
     assert "invalid area" in fails("set", a, "--areas", "web", area, cwd=repo)
-    assert path.read_text() == before
-    for cmd in (["adr", "other", "--title", "O"], ["rule", "other", "--title", "O"], ["spec", "other", "--title", "O"]):
+    for cmd in (["adr", "other", "--title", "O"], ["rule", "other", "--title", "O"], ["spec", "other", "--title", "O"],
+                ["new", "other", "--title", "O"], ["idea", "other", "--title", "O"], ["link", "seen"]):
         assert "invalid area" in fails(*cmd, "--areas", area, cwd=repo)
-    assert not list((repo / "docs").glob("*/*other*"))
+    assert (path.read_text(), idea.read_text()) == before
+    assert not list((repo / "docs").rglob("*other*"))
 
 
 def test_validate_checks_the_links_of_the_project_docs(repo):
@@ -2540,14 +2591,14 @@ def test_round_fails_on_areas_it_would_read_cut_short(repo, gh, areas):
 
 def test_list_ready_and_questions_print_json_for_scripts(repo):
     run("spec", "store", "--title", "Store", cwd=repo)
-    run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", cwd=repo)
+    run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", "--areas", "web/ui", cwd=repo)
     run("new", "b", "--title", "B", "--after", "a", "--light", cwd=repo)
     run("new", "t", "--title", "T", "--after", "b", cwd=repo)
     fill_question(Path(run("ask", "q", "--title", "Q", "--task", "b", "--blocks", "b", cwd=repo).stdout.strip()))
     listed = {t["slug"]: t for t in json.loads(run("list", "--json", cwd=repo).stdout)}
-    assert listed["a"] == {"slug": "a", "state": "todo", "date": None, "title": "A", "claimed": "", "after": [], "spec": ["store"], "uses": [],
-                           "needs": ["user"], "worker": ""}
-    assert (listed["b"]["after"], listed["b"]["worker"]) == (["a"], "light")
+    assert listed["a"] == {"slug": "a", "state": "todo", "date": None, "title": "A", "claimed": "", "areas": ["web/ui"], "after": [],
+                           "spec": ["store"], "uses": [], "needs": ["user"], "worker": ""}
+    assert (listed["b"]["areas"], listed["b"]["after"], listed["b"]["worker"]) == ([], ["a"], "light")
     assert json.loads(run("ready", "--json", cwd=repo).stdout) == {
         "cycle": None, "ready": [{"slug": "a", "state": "todo", "title": "A", "behind": 2, "needs": ["user"], "worker": ""}]}
     toward = json.loads(run("ready", "--for", "t", "--json", cwd=repo).stdout)

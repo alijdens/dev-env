@@ -30,6 +30,8 @@ What matters about a doc is not how long it is but what it costs across the task
 
 `sdd link` adds links to an existing file in any state, including done tasks and accepted records: `sdd link <task> --arch <adr>... --rule <rule>... --spec <spec>...`, `sdd link <question> --task <slug>... --blocks <slug>... --arch <adr>... --rule <rule>...`, `sdd link <spec> --arch ... --rule ...`, `sdd link <adr or rule> --supersedes <old>...` (the old ones get their back-links and status as at creation). Fixing a missing link is history, not re-planning. Repeated flags accumulate (`--task a --task b` equals `--task a b`).
 
+Tasks carry areas too, set when they are planned (`planning.md`, "Tasks"): `sdd set <task> --areas <area>...` replaces them in any state, and doesn't take a task's `--title`.
+
 ## Project docs
 
 The two project docs are the context every task belongs to: planning designs features to serve `goal.md` within `principles.md`, and reviews check changes against them. They are written and revised through the interview in `project-docs.md` (`sdd-setup-task-workflow` skill), never free-form; `sdd doc list` shows whether they exist.
