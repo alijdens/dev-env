@@ -2530,6 +2530,14 @@ def test_round_gives_an_empty_list_when_the_reviews_diff_fits_no_area(repo, gh):
     assert "areas:\n" in run("round", "a", cwd=repo).stdout
 
 
+@pytest.mark.parametrize("areas", ["web/ui, backend/api", " web/ui", "web/ui,,backend/api", "web/ui,"])
+def test_round_fails_on_areas_it_would_read_cut_short(repo, gh, areas):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    review = gh.review(number, 1, "c1", "0/0/0/0", areas=areas)
+    assert f"comment {review}: the sdd-review marker's areas={areas} must be <area>,<area>" in fails("round", "a", cwd=repo)
+
+
 def test_list_ready_and_questions_print_json_for_scripts(repo):
     run("spec", "store", "--title", "Store", cwd=repo)
     run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", cwd=repo)

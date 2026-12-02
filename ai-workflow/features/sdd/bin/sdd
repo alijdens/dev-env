@@ -3333,8 +3333,17 @@ def cmd_round(args):
         step["risk"] = reviews[-1].fields["risk"]
     if step["next"] == "approve" and "areas" in reviews[-1].fields:
         # A re-review reports the areas of its fix range only, so the PR's are those of all its reviews.
-        step["areas"] = sorted({a for m in reviews for a in m.fields.get("areas", "").split(",") if a})
-    here =os.path.dirname(os.path.realpath(__file__))
+        areas = set()
+        for m in (m for m in reviews if "areas" in m.fields):
+            raw = m.fields["areas"]
+            names = raw.split(",") if raw else []
+            # A space cuts the list at it and leaves a token without a key: a shorter list would read as a diff outside those areas.
+            stray = [t for t in MARKER_LINE_RE.match(m.body.split("\n", 1)[0].strip()).group(2).split() if "=" not in t]
+            if stray or "" in names:
+                raise Error(f"comment {m.id}: the sdd-review marker's areas={' '.join([raw, *stray])} must be <area>,<area> without spaces or empty names")
+            areas.update(names)
+        step["areas"] = sorted(areas)
+    here = os.path.dirname(os.path.realpath(__file__))
     installed = os.path.normpath(os.path.join(here, "..", "docs", "sdd", "dispatch.md"))
     step["rules"] = installed if os.path.isfile(installed) else "dispatch.md"
     if args.json:

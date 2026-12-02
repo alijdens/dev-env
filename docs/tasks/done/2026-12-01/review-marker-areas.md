@@ -1,7 +1,7 @@
 ---
 title: Reviews report the areas a diff touches, and sdd round unions them
 after: []
-arch: []
+arch: [2026-11-18-review-state-lives-in-pr-comments]
 rules: []
 spec: [merge-review-areas]
 claimed: 2026-12-01T21:56:43-03:00 axel.lijdens@gmail.com 4e4b8c
