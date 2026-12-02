@@ -4,8 +4,6 @@ A review checks that a PR delivers its task as planned, and nothing else. It is 
 
 The project's full check suite is the implementer's job and CI's, not the reviewer's: verify that the commit the checks ran on, given with the review request or named in the PR, is the head under review, and run only the targeted checks the findings need.
 
-When a check below is added or changed because something slipped through a review, the case goes in `lessons.md`, so the reason survives the edit.
-
 ## Load context
 
 1. Find the task: the PR's branch is named after its slug, and in shared mode the title carries it too. If neither matches a task, ask instead of guessing.
@@ -40,7 +38,7 @@ Only when `goal.md` and `principles.md` exist (`sdd doc list`); say which were a
 
 Each bullet `sdd checks` printed is verified against the diff like an acceptance criterion, and reported by the ADR, business rule or spec it comes from. A check the diff can't meet because the decision or rule no longer fits is a finding, not a reason to skip it: the fix is changing the record (`planning.md`, "Changing a record").
 
-When something slipped through a review and a project-specific check would have caught it, add the bullet to the `## Review checks` of the ADR, business rule or spec it belongs to, the way `lessons.md` does for these generic checks; when a test or a lint can enforce it, that is a tech-debt task instead of a check. A check that doesn't fit any record or spec's areas is a sign the rule is a principle, or the thing needs a spec.
+When something slipped through a review and a project-specific check would have caught it, add the bullet to the `## Review checks` of the ADR, business rule or spec it belongs to; when a test or a lint can enforce it, that is a tech-debt task instead of a check. A check that doesn't fit any record or spec's areas is a sign the rule is a principle, or the thing needs a spec.
 
 ### No unplanned breaking changes
 

@@ -1,0 +1,32 @@
+---
+title: Orchestrated runs
+areas: [sdd/orchestrate]
+arch: [2026-11-28-a-deterministic-driver-runs-orchestration, 2026-11-25-runs-share-a-repo-through-git, 2026-11-23-agents-get-role-files-and-report-in-lines, 2026-12-01-run-settings-default-per-repo-chosen-per-run]
+rules: [2026-10-31-the-user-owns-the-decisions]
+---
+
+# Orchestrated runs
+
+## Summary
+
+An orchestrated run takes ready tasks end to end with agents (claim, implement, review, fix, approve, merge by policy) while the user is elsewhere, and pings them only for what needs them: a held PR, a target paused on a re-plan, a run stuck or ended. The user chooses each run's scope (tasks or targets) and policy (merge by risk, approval, concurrency, models); the run applies the plan and doesn't change it. The how-to is `orchestrating.md`; how it is built is in the ADRs this spec links.
+
+## A run applies the plan; the user changes it
+
+What the user changes mid-run (a task's criteria, an answer) goes to main before the worker hears of it, and the driver forwards it to the task's next fix worker. A change that adds a prerequisite or splits a task is re-planning: the task leaves the run and is reported. A worker never writes a changed definition into its own task file inside its PR.
+
+Why: a planning session elsewhere must see the same task the worker builds, and a definition changed inside an implementation PR is invisible until it merges (2026-10-29: a PR changed a port another task implements, and that task's plan was fixed only after the merge).
+
+## A run's scope and its end are fixed
+
+A run's task set is fixed at its start (named tasks, every startable task, or a target's closure, which follows re-planning of that target); tasks added to main during the run wait for the next one. A run takes on only PRs of its own tasks, and applies to them the merge policy the user gave it.
+
+Why: a parallel planning session kept adding tasks, so a run over "the ready tasks" never ended (2026-10-31). A run over 30 tasks with `--merge all` merged two PRs of another run started with `--merge none` (2026-11-27).
+
+## Merges go by the review's risk
+
+The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
+
+## Limits
+
+At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task.
