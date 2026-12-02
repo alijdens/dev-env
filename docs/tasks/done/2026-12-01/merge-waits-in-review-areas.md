@@ -3,7 +3,7 @@ title: Runs leave PRs in the user's review areas to the user
 after: [task-areas, review-marker-areas]
 arch: [2026-12-01-run-settings-default-per-repo-chosen-per-run]
 rules: []
-spec: [merge-review-areas]
+spec: [merge-review-areas, sdd-orchestrate]
 uses: [sdd-orchestrate]
 claimed: 2026-12-01T22:55:47-03:00 axel.lijdens@gmail.com e92e8b
 ---

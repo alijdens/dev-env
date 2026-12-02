@@ -2109,10 +2109,30 @@ def test_init_records_the_models_of_orchestrated_runs_per_slot_and_config_reads_
     assert "older version" not in run("validate", cwd=repo).stdout
     run("init", "--model-stronger", "none", cwd=repo)
     assert json.loads(run("config", "--json", cwd=repo).stdout) == {
-        "host": "github", "merge_method": "squash", "auto_merge": False, "models": {"default": "claude-opus-5-5", "light": "haiku"}}
+        "host": "github", "merge_method": "squash", "auto_merge": False, "models": {"default": "claude-opus-5-5", "light": "haiku"}, "review_areas": []}
     agents = repo / "AGENTS.md"
     agents.write_text(agents.read_text().replace("light=haiku", "cheap=haiku"))  # by hand
     assert "give any of default=<model> light=<model> stronger=<model>" in fails("config", cwd=repo)
+
+
+def test_init_records_the_areas_the_user_reviews_and_config_reads_them(repo, tmp_path):
+    run("init", "--review-area", "web/ui", "ios", cwd=repo)
+    run("init", "--model-light", "haiku", cwd=repo)  # kept when not given
+    assert "sdd: docs\nsdd-models: light=haiku\nsdd-review-areas: web/ui ios\n\n" in (repo / "AGENTS.md").read_text()
+    assert "older version" not in run("validate", cwd=repo).stdout
+    assert json.loads(run("config", "--json", cwd=repo).stdout)["review_areas"] == ["web/ui", "ios"]
+    assert "review areas: web/ui ios" in run("config", cwd=repo).stdout
+    run("init", "--review-area", "backend", cwd=repo)
+    assert json.loads(run("config", "--json", cwd=repo).stdout)["review_areas"] == ["backend"]
+    assert "`none` alone" in fails("init", "--review-area", "none", "ios", cwd=repo)
+    assert "invalid area 'web ui'" in fails("init", "--review-area", "web ui", cwd=repo)
+    for slashed in ("web/ui/", "/web", "web//ui"):
+        assert f"invalid review area '{slashed}'" in fails("init", "--review-area", slashed, cwd=repo)
+    assert json.loads(run("config", "--json", cwd=repo).stdout)["review_areas"] == ["backend"]
+    run("init", "--review-area", "none", cwd=repo)
+    assert "sdd-review-areas" not in (repo / "AGENTS.md").read_text()
+    assert "review areas" not in run("config", cwd=repo).stdout
+    assert "only apply to shared mode" in fails("init", "--local", str(tmp_path / "data"), "--review-area", "ios", cwd=repo)
 
 
 def test_claims_wait_until_the_host_says_merged_and_delete_their_branch(shared, tmp_path, gh):

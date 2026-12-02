@@ -25,7 +25,7 @@ Why: a parallel planning session kept adding tasks, so a run over "the ready tas
 
 ## Merges go by the review's risk
 
-The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
+The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
 
 ## Limits
 
