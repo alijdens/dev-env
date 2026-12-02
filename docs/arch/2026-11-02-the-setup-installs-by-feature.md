@@ -1,6 +1,6 @@
 ---
 title: The setup is split into features, installed or left out as a whole
-status: proposed
+status: accepted
 date: 2026-11-02
 areas: [install]
 supersedes: []

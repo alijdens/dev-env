@@ -1,6 +1,6 @@
 ---
 title: A deterministic driver runs orchestration; models run only for the work and for judgement
-status: proposed
+status: accepted
 date: 2026-11-28
 areas: [sdd/orchestrate]
 supersedes: []

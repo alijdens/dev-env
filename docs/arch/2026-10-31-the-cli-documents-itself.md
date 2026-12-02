@@ -1,6 +1,6 @@
 ---
 title: The CLI documents itself; docs cover only the basic operations
-status: proposed
+status: accepted
 date: 2026-10-31
 areas: [sdd/cli]
 supersedes: []

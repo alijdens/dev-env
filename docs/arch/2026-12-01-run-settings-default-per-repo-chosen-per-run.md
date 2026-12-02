@@ -1,6 +1,6 @@
 ---
 title: A run's settings default per repo and are chosen per run
-status: proposed
+status: accepted
 date: 2026-12-01
 areas: [sdd/orchestrate]
 supersedes: []

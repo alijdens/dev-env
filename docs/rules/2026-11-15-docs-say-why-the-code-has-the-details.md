@@ -1,6 +1,6 @@
 ---
 title: Docs say why, and what at a high level; the code has the details
-status: proposed
+status: accepted
 date: 2026-11-15
 areas: [sdd]
 supersedes: []

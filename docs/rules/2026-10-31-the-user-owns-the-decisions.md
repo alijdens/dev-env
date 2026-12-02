@@ -1,6 +1,6 @@
 ---
 title: The user owns the decisions; agents build within them and bring the rest to the user
-status: proposed
+status: accepted
 date: 2026-10-31
 areas: [sdd]
 supersedes: []

@@ -1,6 +1,6 @@
 ---
 title: Several orchestrated runs share a repo, and what is pushed is the only lock between them
-status: proposed
+status: accepted
 date: 2026-11-25
 areas: [sdd/orchestrate]
 supersedes: []

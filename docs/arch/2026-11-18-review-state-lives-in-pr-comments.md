@@ -1,6 +1,6 @@
 ---
 title: A PR's review state lives in marked PR comments, and sdd round derives the next step from them
-status: proposed
+status: accepted
 date: 2026-11-18
 areas: [sdd/review, sdd/orchestrate]
 supersedes: []

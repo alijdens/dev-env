@@ -1,6 +1,6 @@
 ---
 title: Workflow state is files in git, and git synchronizes the agents that share it
-status: proposed
+status: accepted
 date: 2026-10-31
 areas: [sdd/cli, sdd/records]
 supersedes: []

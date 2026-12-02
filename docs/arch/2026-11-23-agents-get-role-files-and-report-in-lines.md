@@ -1,6 +1,6 @@
 ---
 title: Each agent gets a role file, a one-line prompt and one brief call, and reports in key=value lines
-status: proposed
+status: accepted
 date: 2026-11-23
 areas: [sdd/orchestrate]
 supersedes: []

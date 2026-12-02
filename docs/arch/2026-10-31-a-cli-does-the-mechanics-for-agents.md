@@ -1,6 +1,6 @@
 ---
 title: A CLI does the workflow's mechanics, so agents run a command instead of following steps
-status: proposed
+status: accepted
 date: 2026-10-31
 areas: [sdd/cli]
 supersedes: []

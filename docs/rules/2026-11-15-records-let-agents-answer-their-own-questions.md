@@ -1,6 +1,6 @@
 ---
 title: Records let agents act consistently and answer their own questions, and keep why things are the way they are
-status: proposed
+status: accepted
 date: 2026-11-15
 areas: [sdd]
 supersedes: []

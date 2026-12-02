@@ -1,6 +1,6 @@
 ---
 title: How a PR is checked and lands on main is the repo's, and the host is reached through sdd host
-status: proposed
+status: accepted
 date: 2026-11-25
 areas: [sdd/hosting]
 supersedes: []

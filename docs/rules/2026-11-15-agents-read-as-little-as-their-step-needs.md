@@ -1,6 +1,6 @@
 ---
 title: An agent reads as little as its step needs, and finds the rest when it needs it
-status: proposed
+status: accepted
 date: 2026-11-15
 areas: [sdd]
 supersedes: []
