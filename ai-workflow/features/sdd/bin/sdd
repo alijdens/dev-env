@@ -2100,6 +2100,9 @@ def cmd_set(args):
         raise Error(f"unknown {args.as_}: {args.name}")
     if not found:
         raise Error(f"unknown architecture decision, business rule, spec or task: {args.name}")
+    # A title is never a task's, so a task sharing the name doesn't make the call ambiguous.
+    if title is not None and len(found) > 1 and not args.as_:
+        found.pop("task", None)
     if len(found) > 1 and not args.as_:
         raise Error(f"{args.name} is both {' and '.join(SET_KINDS[k] for k in found)}; pass --as {'|'.join(found)}")
     kind = args.as_ or next(iter(found))

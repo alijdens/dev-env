@@ -1273,6 +1273,9 @@ def test_set_takes_as_when_a_task_shares_a_spec_name(repo):
     run("set", "export", "--as", "task", "--areas", "web", cwd=repo)
     assert "areas: [web]" in task.read_text() and "areas: [cli]" in spec.read_text()
     assert "unknown adr: export" in fails("set", "export", "--as", "adr", "--areas", "web", cwd=repo)
+    run("set", "export", "--title", "Exports", cwd=repo)
+    assert "title: Exports\n" in spec.read_text() and "title: Export\n" in task.read_text()
+    assert "--title doesn't apply to a task" in fails("set", "export", "--as", "task", "--title", "X", cwd=repo)
 
 
 def test_areas_counts_tasks_in_every_state(repo, tmp_path):
