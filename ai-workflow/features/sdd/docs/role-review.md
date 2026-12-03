@@ -21,7 +21,7 @@ The report goes on the PR, so the findings reach the worker as written and stay 
 
 ## Handback
 
-The report is these lines and nothing else, at most 15, each under 200 characters: the orchestrator re-reads it on every later turn of the run, and the comment holds the findings, their reasons and the checks that passed.
+The report is these lines and nothing else, at most 15, each under 200 characters: the orchestrator re-reads it on every later turn of the run, and the comment holds the findings, their reasons and the checks that passed. A key that doesn't apply is left out, never written as `none`.
 
 ```
 review=<review comment ID>

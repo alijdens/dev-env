@@ -44,6 +44,8 @@ elif a[:2] == ["pr", "view"]:
     verb, args = "pr-state", [a[2]]
 elif a[:2] == ["pr", "merge"]:
     verb, args = ("pr-cancel-merge", [a[2]]) if "--disable-auto" in a else ("pr-merge", [a[2]] + ([opt("--match-head-commit")] if "--match-head-commit" in a else []))
+elif a[:2] == ["pr", "create"]:
+    verb, args = "pr-create", [opt("--head")]
 elif a[:2] == ["pr", "ready"]:
     verb, args = "pr-ready", [a[2]]
 elif a[:2] == ["pr", "review"]:
@@ -63,6 +65,10 @@ if state.get("down", {}).get(verb):
     sys.exit("error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com")
 if verb == "pr-find":
     print(json.dumps([{"number": x} for x in state["open"].get(args[0], [])]))
+elif verb == "pr-create":
+    n, state["next_pr"] = state["next_pr"], state["next_pr"] + 1
+    state["open"].setdefault(args[0], []).append(n)
+    print(f"https://github.com/o/r/pull/{n}")
 elif verb == "comment-list":
     print(json.dumps(state["comments"].get(str(n), [])))
 elif verb == "comment-post":
@@ -759,8 +765,8 @@ def test_a_restarted_driver_reads_the_report_of_an_agent_that_ended_meanwhile(wo
     assert world.final(again) == {"a": "merged"}
 
 
-def ask_q(p):
-    path = Path(sdd("ask", "q", "--title", "Per key?", "--task", "a", "--blocks", "a", cwd=p).strip())
+def ask_q(p, blocks="a"):
+    path = Path(sdd("ask", "q", "--title", "Per key?", "--task", "a", "--blocks", blocks, cwd=p).strip())
     text = path.read_text().replace("## Question\n", "## Question\n\nPer key?\n").replace("## Context\n", "## Context\n\nSee a.\n")
     path.write_text(text)
 
@@ -794,6 +800,63 @@ def test_a_held_pr_frees_its_slot_and_a_fix_worker_takes_it_on_once_the_question
     fix = next(c for c in world.runner.calls if c.role == "fix")
     assert "held question q is answered on main" in fix.prompt and "Task a," in fix.prompt
     assert world.final(d) == {"a": "merged", "c": "merged"}
+
+
+def hands_back(world, role, extra, before=lambda call: None):
+    """Behaviours whose worker, or fix worker of a round of findings, runs `before` in its worktree, so what it
+    writes there rides in the PR, and ends its handback with `extra`; later fix workers just fix."""
+    def agent(call):
+        before(call)
+        return world.open_pr(call) + extra if role == "worker" else world.fix(extra)(call)
+    if role == "worker":
+        return {"worker": [agent], "fix": world.fix()}
+    return {"review": world.review("0/0/1/0", risk="medium"), "fix": [agent, world.fix()]}
+
+
+@pytest.mark.parametrize("role", ["worker", "fix"])
+def test_a_question_asked_on_the_pr_branch_that_blocks_the_task_holds_the_pr_until_answered_on_main(world, role):
+    world.plan(("a",))
+    world.runner.behaviours.update(hands_back(world, role, "\nheld=q", before=lambda call: ask_q(Path(call.cwd))))
+    first = world.drive(world.driver("first"))  # ends with the PR held
+    assert first.run["tasks"]["a"]["held"] == "q"
+    git("pull", "-q", "--ff-only", cwd=world.planner)
+    assert [q["slug"] for q in json.loads(sdd("questions", "--json", cwd=world.planner))] == ["q"]
+
+    world.on_main(answer_q, "answer q")
+    again = world.drive(world.driver("again", slugs=["a"]))  # takes the answered hold on at its start
+    assert world.final(again) == {"a": "merged"}
+
+
+@pytest.mark.parametrize("role", ["worker", "fix"])
+def test_a_question_that_blocks_only_a_later_task_rides_in_the_pr_and_holds_that_task_not_the_pr(world, role):
+    world.plan(("a",), ("b", "--after", "a"))
+    world.runner.behaviours.update(hands_back(world, role, "\nheld=q", before=lambda call: ask_q(Path(call.cwd), blocks="b")))
+    d = world.drive(world.driver())
+    assert world.final(d) == {"a": "merged"} and world.pings.sent == ["run done: 1 merged, 0 held"]
+    assert "not_held=q: the agent reported a hold that names no open question blocking a" in d.run["tasks"]["a"]["report"]
+    assert "## Questions raised during the run\n- q: Per key? (blocks b)" in Path(d.store.file("report.md")).read_text()
+
+    def ready(p):
+        return [t["slug"] for t in json.loads(sdd("ready", "--json", cwd=p))["ready"]]
+    git("pull", "-q", "--ff-only", cwd=world.planner)
+    assert ready(world.planner) == []
+    world.on_main(answer_q, "answer q")
+    assert ready(world.planner) == ["b"]
+
+
+@pytest.mark.parametrize("role", ["worker", "fix"])
+@pytest.mark.parametrize("held, line", [
+    ("none", None),
+    ("", None),
+    ("conflicts with #7 in a.txt", "not_held=conflicts with #7 in a.txt: the agent reported a hold that names no open question blocking a"),
+    ("nope", "not_held=nope: the agent reported a hold that names no open question blocking a"),
+])
+def test_a_hold_that_names_no_open_question_blocking_the_task_is_reported_and_the_pr_goes_on(world, role, held, line):
+    world.plan(("a",))
+    world.runner.behaviours.update(hands_back(world, role, f"\nheld={held}\nrejected=none\nfailed=none\nproposed="))
+    d = world.drive(world.driver())
+    assert world.final(d) == {"a": "merged"} and not any("held on" in p for p in world.pings.sent)
+    assert [r for r in d.run["tasks"]["a"]["report"] if not r.startswith("final_fix=")] == ([line] if line else [])
 
 
 def test_a_tasks_status_has_when_it_was_picked_up_its_agents_sessions_and_where_its_time_went(world):

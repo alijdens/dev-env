@@ -16,7 +16,7 @@ You implement one task and open its PR. The prompt names the task's slug and you
 
 ## Handback
 
-The report is these lines and nothing else, at most 10, each under 200 characters. The orchestrator re-reads it on every later turn of the run, and the PR already holds the rest: what was built, the judgement calls, the tests.
+The report is these lines and nothing else, at most 10, each under 200 characters. The orchestrator re-reads it on every later turn of the run, and the PR already holds the rest: what was built, the judgement calls, the tests. A key that doesn't apply is left out, never written as `none`. `held=` names a question that blocks this task; a question that blocks only other tasks rides in the PR and isn't reported.
 
 ```
 pr=<PR URL>

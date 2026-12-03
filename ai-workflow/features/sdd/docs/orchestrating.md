@@ -71,7 +71,7 @@ The run applies the plan; it doesn't change it. Three things are the user's, wha
 
 ### Held PRs
 
-1. The worker or fix worker holds the PR on a question that blocks the task (`role-fix.md`, "A hold").
+1. The worker or fix worker holds the PR on a question that blocks the task (`role-fix.md`, "A hold"). The driver holds it only when its `held=` names an open question, on the PR branch or on main, that blocks the task, since only that question's answer resumes it. Anything else (a note, an unknown slug, a question that blocks only other tasks) doesn't hold the PR: it goes on, and its report row says what the agent reported. A question that blocks only other tasks reaches main with the PR and holds those tasks there.
 2. The driver ships the question file to main (`sdd ship --title "Hold <slug>: <question>" --merge`), so `sdd blockers` and the decisions band show it while the PR waits. The task stays `in-progress`, its slot is freed, and the user gets a ping.
 3. Once the question is answered on main (checked on every refresh, and at the start of a later run over that task, named or one its targets wait on), a fix worker gets the answer and the loop goes on at step 3. A run over every task doesn't take on another run's held PR: its merge policy was set for the tasks it started.
 
