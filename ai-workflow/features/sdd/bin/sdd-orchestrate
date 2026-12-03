@@ -45,6 +45,7 @@ STALL_SECONDS = 30 * 60
 ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
 MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
 REPLAN_LIMIT = 3
+CONTROL_ON_REFRESH = ("targets", "continue", "add")  # what the commands ask that `Driver.apply_control` applies on a refresh
 FETCH_RETRY_SECONDS = (10, 30, 90)  # a network or GitHub blip passes within these; past them it's an outage
 UNREACHABLE_REDOS = 5  # an agent's step that stopped on the network runs again this often, after a fetch gets through, before it counts as failed
 RISKS = ("low", "medium", "high", "critical")
@@ -512,8 +513,9 @@ class Driver:
     def tick(self):
         """One pass: refresh what main says when due, read agents that ended, move every task one
         step, fill free slots. Returns True once the run is over."""
-        self.apply_control()
         control = self.store.control()
+        if any(k in control for k in CONTROL_ON_REFRESH):
+            self.last_refresh = None  # applied against main as it is now, so a task planned a moment ago is found
         if control.get("stop_now") and not self.run.get("stopping_now"):
             self.run["stopping_now"] = True
             for slug, t in self.tasks():
@@ -548,17 +550,17 @@ class Driver:
         return bool(control.get("stop") or control.get("stop_now"))
 
     def apply_control(self):
-        """Target changes the commands asked for; they are taken off `control.json` once applied."""
+        """Scope changes the commands asked for, against main as the refresh just read it, a pending `targets` before
+        a pending `add`; they are taken off `control.json` once applied."""
         taken = {}
 
         def take(c):
-            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []))
+            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []), added=c.pop("add", []))
 
         self.store.update_control(take)
-        if taken["targets"] is None and not taken["resumed"]:
+        if taken["targets"] is None and not taken["resumed"] and not taken["added"]:
             return
-        if self.list == {}:
-            self.load_data()
+        self.closures = {}
         if taken["targets"] is not None:
             old, new = self.run["targets"], {}
             for target in taken["targets"]:
@@ -580,7 +582,49 @@ class Driver:
                 self.notice(f"target {target} continues from its plan as it now stands")
             except Failure:
                 self.notice(f"continue {target}: it isn't a task on main")
-        self.last_refresh = None
+        if taken["added"]:
+            self.add(taken["added"])
+
+    def add(self, slugs):
+        """Tasks the user added (`sdd orchestrate add`), taken in as the run's start command would have: as targets
+        after its own, or into its task list. Only the user's command grows a run (adr: 2026-11-28-a-deterministic-driver-runs-orchestration)."""
+        if self.stopping():
+            self.notice(f"not added, the run is stopping: {', '.join(slugs)}")
+            return
+        added, refused = [], []
+        for slug in slugs:
+            why = self.not_addable(slug)
+            if why:
+                refused.append(f"{slug} {why}")
+            elif self.run["targets"]:
+                self.run["targets"][slug] = {"baseline": self.closure(slug), "seen": None, "paused": False, "reached": False}
+                self.settings["targets"].append(slug)
+                added.append(slug)
+            else:
+                self.run["allowed"] = (self.run["allowed"] or []) + [slug]
+                self.run.setdefault("added", []).append(slug)  # as if named at start: its `needs` don't skip it
+                added.append(slug)
+        kind = (" as targets" if len(added) > 1 else " as a target") if self.run["targets"] else ""
+        lines = [f"added {', '.join(added)}{kind}"] if added else []
+        if refused:
+            lines.append(f"not added: {'; '.join(refused)}")
+        if added and self.over_budget():
+            lines.append("the run's budget is spent: the added tasks won't start")
+        self.notice(". ".join(lines[:1] + [line[0].upper() + line[1:] for line in lines[1:]]))
+        if added:
+            self.adopt_answered_holds()
+
+    def not_addable(self, slug):
+        task = self.list.get(slug)
+        if not task:
+            return "isn't a task on main"
+        if task["state"] == "done":
+            return "is done already"
+        if slug in self.run["tasks"] or slug in self.run["targets"] or self.covers(slug):
+            return "is in the run already"
+        if task["state"] == "in-progress":
+            return self.held_outside(slug, task)["text"]
+        return None
 
     def guard(self, slug, fn, *args):
         """Runs one step of a task; a command failing in it goes to triage instead of stopping the run."""
@@ -614,6 +658,7 @@ class Driver:
         git(self.orch, "reset", "-q", "--hard", new)
         self.run["main_seen"] = new
         self.load_data()
+        self.apply_control()
         obstructed = self.run.get("obstructed", {})
         for slug, old in list(obstructed.items()):
             why = self.in_the_way(slug)
@@ -1246,7 +1291,7 @@ class Driver:
 
     def candidates(self):
         """(slug, why it can't start or None), in pick order."""
-        named = set(self.settings["slugs"])
+        named = set(self.settings["slugs"]) | set(self.run.get("added", []))
         rows = []
         if self.run["targets"]:
             for target, info in self.run["targets"].items():
@@ -1324,6 +1369,8 @@ class Driver:
         new_on_main = []
         if self.run["allowed"] is not None and not self.settings["slugs"]:
             new_on_main = sorted(s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug") and s not in self.run["allowed"])
+        # A finished run takes nothing in: the command is for one still going.
+        add_new = f"sdd orchestrate add --run {self.name} {' '.join(new_on_main)}" if new_on_main and not self.run["finished"] else None
         conflicts = []
         with contextlib.suppress(Failure):
             conflicts = self.conflicts()
@@ -1353,7 +1400,7 @@ class Driver:
                                "paused": slug in control.get("paused", [])})
         return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
                 "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
-                "conflicts": conflicts, "new_on_main": new_on_main, "blocking_questions": blockers["blockers"], "raised_questions": [q for q in raised if q["state"] == "open"],
+                "conflicts": conflicts, "new_on_main": new_on_main, "add_new_on_main": add_new, "blocking_questions": blockers["blockers"], "raised_questions": [q for q in raised if q["state"] == "open"],
                 "notices": self.run["notices"][-50:]}
 
     def timing(self, t):
@@ -1450,7 +1497,10 @@ def report(status, escalations):
     if skipped:
         lines += ["", "## Skipped for their needs", *[f"- {q['slug']}: {q['waits']}" for q in skipped]]
     if status.get("new_on_main"):
-        lines += ["", "## Added to main during the run (for the next one)", *[f"- {s}" for s in status["new_on_main"]]]
+        lines += ["", "## New on main since the run started"]
+        if status.get("add_new_on_main"):
+            lines += [f"`{status['add_new_on_main']}` takes them in.", ""]
+        lines += [f"- {s}" for s in status["new_on_main"]]
     for target, info in status["targets"].items():
         state = ("reached" if info["reached"] else f"paused, it {info['paused']}" if isinstance(info["paused"], str) else "paused" if info["paused"]
                  else f"not reached, it {info['outside']['text']}" if info.get("outside") else "not reached")
@@ -1801,6 +1851,9 @@ def print_status(store, as_json):
         print(f"  next: {q['slug']}\t{q['waits']}")
     for d in status["done"]:
         print(f"  {d['slug']}\t{d['state']}: {d['reason']}")
+    if status.get("new_on_main"):
+        print(f"  new on main: {', '.join(status['new_on_main'])}"
+              + (f" (`{status['add_new_on_main']}` takes them in)" if status.get("add_new_on_main") else ""))
     for n in status["notices"][-5:]:
         print(f"  {'!' if n['blocking'] else '-'} {n['text']}")
 
@@ -1838,6 +1891,28 @@ def set_targets(c, args):
 
 def set_continue(c, args):
     c.setdefault("continue", []).append(args.target)
+
+
+def cmd_add(args):
+    """Asks a run going to take tasks in at its next pass. The slugs are checked against main here, so a typo fails
+    in the user's terminal; the driver decides the rest on its own fresh view of main."""
+    repo, _ = repo_and_runs()
+    store = going_run(args)
+    name = os.path.basename(store.dir)
+    local = "mode: local" in sdd(repo, "root").stdout
+    on_main = {t["slug"] for t in sdd_json(repo, *([] if local else ["--main"]), "list")}  # the user's checkout may be behind
+    unknown = [s for s in args.slugs if s not in on_main]
+    if unknown:
+        raise Error(f"not tasks on main: {', '.join(unknown)}")
+    slugs = list(dict.fromkeys(args.slugs))
+
+    def add(c):
+        if c.get("stop") or c.get("stop_now"):
+            raise Error(f"run {name} is stopping")
+        c["add"] = list(dict.fromkeys(c.get("add", []) + slugs))
+
+    store.update_control(add)
+    print(f"asked run {name} to add {', '.join(slugs)}; it takes them at its next pass")
 
 
 def cmd_rework(args):
@@ -2062,6 +2137,12 @@ def main():
     s.add_argument("target")
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.set_defaults(fn=control_cmd(set_continue))
+
+    s = sub.add_parser("add", help="add tasks to the run at its next pass: in a run with targets as targets after its own, "
+                       "else to its tasks (their `needs` don't skip them)")
+    s.add_argument("slugs", nargs="+", metavar="SLUG")
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=cmd_add)
 
     s = sub.add_parser("ui", help="serve a run's progress page on its own (a run serves it too, unless started with --ui-port 0)")
     s.add_argument("--port", type=int, default=UI_PORT)

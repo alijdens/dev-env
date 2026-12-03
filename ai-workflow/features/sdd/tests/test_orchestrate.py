@@ -1473,3 +1473,165 @@ def test_the_commands_reach_a_run_through_its_control_file(world):
     orchestrate("stop", "--now")
     assert store.control() == {"paused": ["a"], "stop": True, "stop_now": True}
     assert "a\tworker" in orchestrate("status") and "- a: started" in orchestrate("status")
+
+
+def add(d, *slugs):
+    """What `sdd orchestrate add` leaves for the driver."""
+    d.store.update_control(lambda c: c.update(add=c.get("add", []) + list(slugs)))
+
+
+def added_notices(d):
+    return [n["text"] for n in d.run["notices"] if n["text"].startswith(("added", "not added", "Not added"))]
+
+
+def test_add_checks_the_slugs_against_main_and_reaches_a_going_run_through_its_control_file(world, monkeypatch, capsys):
+    monkeypatch.chdir(world.repo)
+    store = so.Store(str(world.repo / ".git/sdd-orchestrate/r"))
+    store.write("run.json", {"pid": None, "finished": None})
+    world.plan(("a",), ("b",), ("c",))  # on main, not in the user's checkout
+
+    def orchestrate(*args):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
+        so.main()
+
+    with pytest.raises(SystemExit, match="not tasks on main: nope"):
+        orchestrate("add", "b", "nope")
+    assert store.control() == {}
+    orchestrate("add", "b")
+    orchestrate("add", "c", "b", "--run", "r")
+    assert store.control() == {"add": ["b", "c"]}
+    assert capsys.readouterr().out.splitlines() == ["asked run r to add b; it takes them at its next pass",
+                                                    "asked run r to add c, b; it takes them at its next pass"]
+    store.update_control(lambda c: c.update(stop=True))
+    with pytest.raises(SystemExit, match="run r is stopping"):
+        orchestrate("add", "a")
+    store.write("run.json", {"pid": None, "finished": {"at": 1, "how": "done"}})
+    with pytest.raises(SystemExit, match="run r is finished"):
+        orchestrate("add", "a")
+    assert store.control() == {"add": ["b", "c"], "stop": True}
+
+
+def test_added_targets_follow_the_runs_own_with_what_they_wait_on_and_their_re_plan_limit_counts_from_the_add(world):
+    world.plan(("a",), ("t", "--after", "a"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["t"], replan_limit=1)
+    d.tick()
+    world.plan(("x",), ("y",), ("u", "--after", "x", "y"))  # after the run's last refresh, and past the limit already
+    add(d, "u", "a")
+    d.tick()
+    assert (list(d.run["targets"]), d.settings["targets"]) == (["t", "u"], ["t", "u"])
+    assert d.run["targets"]["u"]["baseline"] == ["u", "x", "y"] and not d.run["targets"]["u"]["paused"]
+    assert {slug: target for slug, target, _ in d.candidates()} == {"x": "u", "y": "u"}
+    assert added_notices(d) == ["added u as a target. Not added: a is in the run already"]
+
+    world.on_main(lambda p: (sdd("new", "z1", "--title", "z1", cwd=p), sdd("new", "z2", "--title", "z2", cwd=p), sdd("dep", "add", "u", "z1", "z2", cwd=p)))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["targets"]["u"]["paused"]
+
+    world.plan(("w",))
+    d.store.update_control(lambda c: c.update(targets=["t"], add=["w"]))
+    d.tick()
+    assert list(d.run["targets"]) == ["t", "w"]
+
+
+def test_tasks_added_to_a_run_over_named_tasks_join_its_list_and_their_needs_dont_skip_them(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(slugs=["a"], concurrency=3)
+    d.tick()
+    world.plan(("n", "--needs", "user"), ("m",))
+    add(d, "n")
+    add(d, "m")
+    d.tick()
+    assert d.run["allowed"] == ["a", "n", "m"] and set(d.run["tasks"]) == {"a", "n", "m"}
+    assert d.settings["slugs"] == ["a"]
+
+
+def test_an_add_leaves_out_tasks_done_in_the_run_or_in_progress_outside_it_but_takes_one_another_run_also_covers(world):
+    world.plan(("h",), ("d",), ("a",), ("z",))
+    world.runner.behaviours["review"] = world.review(risk="high")
+    world.drive(world.driver("first", merge="none", slugs=["h"]))  # leaves h's PR to the user
+    world.on_main(lambda p: ((p / "docs/tasks/done/2026-01-01").mkdir(parents=True),
+                             os.rename(p / "docs/tasks/todo/d.md", p / "docs/tasks/done/2026-01-01/d.md")), "d done")
+    world.driver("other", slugs=["z"])  # going, over z
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(slugs=["a"], concurrency=2)
+    d.tick()
+    add(d, "d", "a", "h", "z", "gone")
+    d.tick()
+    assert d.run["allowed"] == ["a", "z"] and set(d.run["tasks"]) == {"a", "z"}
+    assert added_notices(d) == ["added z. Not added: d is done already; a is in the run already; h is in-progress outside any run on this machine: "
+                                "this run leaves it to whoever has it; gone isn't a task on main"]
+
+    d.store.update_control(lambda c: c.update(stop=True, add=["x"]))
+    d.tick()
+    assert added_notices(d)[-1] == "not added, the run is stopping: x"
+
+
+def test_tasks_added_once_the_budget_is_spent_dont_start_and_the_notice_says_so(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(budget={"tasks": 1}, concurrency=2)
+    d.tick()
+    world.plan(("b",))
+    add(d, "b")
+    d.tick()
+    assert added_notices(d) == ["added b. The run's budget is spent: the added tasks won't start"]
+    assert world.runner.roles() == ["worker"] and "b" not in d.run["tasks"]
+
+
+def test_a_pr_of_an_added_task_that_the_user_sends_back_is_taken_on_by_the_run(world):
+    world.plan(("c",))
+    world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",  # c keeps the run going
+                                   fix=world.fix())
+    d = world.driver(merge="none", slugs=["c"], concurrency=2)
+    d.tick()
+    world.plan(("a",))
+    add(d, "a")
+    for _ in range(4):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert world.final(d)["a"] == "user"
+
+    send_back(world, "a", 1, 2)
+    d.tick()
+    assert "round: 2" in next(c for c in world.runner.calls if c.role == "fix").prompt
+    assert sdd_refs(world, "refs/sdd/rework/*") == ""
+
+
+def test_a_target_added_to_a_run_takes_on_the_answered_hold_it_waits_on_as_a_start_would(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), lambda call: "RUNNING"], fix=world.fix())
+    world.drive(world.driver("first", slugs=["a"]))  # ends with a's PR held
+    world.on_main(answer_q, "answer q")
+    world.plan(("t", "--after", "a"))
+    d = world.driver(targets=["c"])
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    add(d, "t")
+    d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
+
+
+def test_a_run_over_every_task_lists_the_tasks_new_on_main_with_the_add_that_takes_them_in_until_they_are_added(world, capsys):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+    world.plan(("n", "--needs", "user"), ("m",))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    status = d.store.read("status.json")
+    assert (status["new_on_main"], status["add_new_on_main"]) == (["m", "n"], "sdd orchestrate add --run state m n")
+    assert "\n## New on main since the run started\n`sdd orchestrate add --run state m n` takes them in.\n\n- m\n- n\n" in so.report(status, [])
+    so.print_status(d.store, False)
+    assert "  new on main: m, n (`sdd orchestrate add --run state m n` takes them in)\n" in capsys.readouterr().out
+
+    add(d, "n")
+    d.tick()
+    status = d.store.read("status.json")
+    assert (status["new_on_main"], status["add_new_on_main"]) == (["m"], "sdd orchestrate add --run state m")
+    assert {q["slug"]: q["waits"] for q in status["queue"]} == {"n": "next free slot"}
+    d.run["finished"] = {"at": world.clock(), "how": "done"}
+    assert d.status()["add_new_on_main"] is None
