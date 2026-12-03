@@ -28,7 +28,7 @@ The orchestrator used to be a model session that read `orchestrating.md` and ran
 - Models run as headless agents, one per step: worker, reviewer, fix worker. Two short-lived ones handle what needs judgement: deciding a disputed finding, and triaging a failure the driver can't classify.
 - The user talks to the run from an ordinary session, which starts the driver and answers from `sdd orchestrate status`. A change of scope or an answer reaches the driver through main, not through that session.
 - The driver is safe to kill and restart: it derives its state again from git and the host, and keeps only what nothing else holds (settings, live agents, handback lines) in a small run file.
-- A run's task set is fixed when it starts; tasks added to main during the run are left for the next one.
+- A run's task set is the user's: given when it starts, and grown while it runs only by their command. Tasks planning adds to main during the run aren't taken on by themselves, so a run still ends; adding to a run is the user's deliberate choice, not a way for agents to keep one going.
 
 ## Alternatives considered
 
