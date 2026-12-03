@@ -3420,7 +3420,7 @@ def cmd_round(args):
                 step = {"round": rnd, "next": "approve"}
                 if low:
                     step["unreviewed"] = fixes_range(markers)
-            elif low and not above and rnd > ROUND_CAP:
+            elif low and not above and rnd > ROUND_CAP and last.fields.get("source") != "prompt":
                 # Lows alone always get their final fix, but past the cap one that can't land unreviewed would start another round.
                 step = {"round": rnd, "next": "stop"}
             else:
@@ -3442,6 +3442,8 @@ def cmd_round(args):
         step["decisions"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-decisions")
         step["range"] = fixes_range(markers) if step["next"] == "review" else None
     reviews = [m for m in markers if m.kind == "sdd-review"]
+    if step["next"] == "approve" and markers:
+        step["commit"] = marker_field(markers[-1], "commit")  # what was reviewed or decided: a later push is neither
     if step["next"] == "approve" and reviews[-1].fields.get("risk") in RISKS:
         step["risk"] = reviews[-1].fields["risk"]
     if step["next"] == "approve" and "areas" in reviews[-1].fields:
@@ -3462,7 +3464,7 @@ def cmd_round(args):
     if args.json:
         print(json.dumps({"pr": number, **{k: v for k, v in step.items() if v not in (None, "")}}))
         return
-    order = ("round", "next", "agent", "model", "escalate", "risk", "areas", "reviews", "decisions", "range", "unreviewed", "rules")
+    order = ("round", "next", "agent", "model", "escalate", "risk", "areas", "reviews", "decisions", "range", "unreviewed", "commit", "rules")
     print(f"pr: {number}")
     for key in order:
         if step.get(key) not in (None, ""):
@@ -3681,6 +3683,7 @@ def main():
 
     s = sub.add_parser("round", help="what to do next on a task's PR, from its sdd-review and sdd-decisions comments: pr, round, next (review, fix, final-fix, approve, stop), "
                        "agent, model, escalate, risk, areas, reviews, decisions, range, unreviewed (the final fix's commits that land without a re-review), "
+                       "commit (at approve, the commit the last review or decisions cover: the one to merge), "
                        "rules (needs `gh`)")
     s.add_argument("slug")
     s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")

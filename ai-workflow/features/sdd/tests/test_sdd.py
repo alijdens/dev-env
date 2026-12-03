@@ -2488,7 +2488,7 @@ def parsed(out):
 # fix's decisions that land unreviewed need real commits to measure: `test_round_lets_only_a_small_final_fix_land_without_a_re_review`.
 ROUNDS = [
     ([], {"round": "1", "next": "review", "agent": "fresh", "model": "default"}),
-    ([("r", 1, "0/0/0/0")], {"round": "1", "next": "approve"}),
+    ([("r", 1, "0/0/0/0")], {"round": "1", "next": "approve", "commit": "r0"}),
     ([("r", 1, "0/0/0/2")], {"round": "1", "next": "final-fix", "agent": "resume"}),
     ([("r", 5, "0/0/0/2")], {"round": "5", "next": "final-fix", "agent": "resume"}),
     ([("r", 6, "0/0/0/2")], {"round": "6", "next": "final-fix", "agent": "resume"}),
@@ -2676,6 +2676,14 @@ def test_round_prints_its_lines_in_order_and_leaves_out_what_does_not_apply(repo
     assert run("round", "a", cwd=repo).stdout == (
         f"pr: 12\nround: 3\nnext: review\nagent: fresh\nmodel: default\nreviews: {r1} {r2}\ndecisions: {d1} {d2}\nrange: c3..c4\nrules: dispatch.md\n")
     assert run("round", "a", cwd=repo).stdout.count("\n") == 9
+
+
+def test_round_sends_a_fix_whose_finding_came_in_the_prompt_past_the_cap_to_review_not_to_the_user(repo, gh):
+    run("new", "a", "--title", "A", cwd=repo)
+    number = gh.pr("a", 12)
+    r6 = gh.review(number, 6, "c1", "0/0/0/1")  # its final fix landed, then a failed check came in
+    gh.comment(number, f"<!-- sdd-decisions pr={number} round=6 review={r6} commit=c2 source=prompt -->\n\nFixed the failed check.")
+    assert parsed(run("round", "a", cwd=repo).stdout)["next"] == "review"
 
 
 def test_round_sends_a_fix_whose_finding_came_in_the_prompt_to_review_even_after_a_clean_review(repo, gh):

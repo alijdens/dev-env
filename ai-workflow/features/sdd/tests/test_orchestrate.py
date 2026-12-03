@@ -425,6 +425,25 @@ def test_a_round_of_lows_goes_back_to_the_last_worker_and_a_small_fix_lands_with
         "landed without a re-review"]
 
 
+def test_a_commit_pushed_past_the_approved_one_is_not_merged(world):
+    world.plan(("a",))
+    fix = world.fix(path="a.txt", unfixed=0)
+
+    def fix_then_push_more(call):
+        text = fix(call)
+        (Path(call.cwd) / "more.txt").write_text("unreviewed\n")
+        git("add", "-A", cwd=call.cwd)
+        git("commit", "-q", "-m", "after the decisions", cwd=call.cwd)
+        git("push", "-q", "origin", "HEAD", cwd=call.cwd)
+        return text
+
+    world.runner.behaviours.update(review=world.review("0/0/0/1", risk="low"), **{"final-fix": fix_then_push_more})
+    d = world.driver()
+    world.drive(d)
+    assert world.host_calls("pr-merge") == [] and world.final(d) == {"a": "user"}
+    assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+
+
 def test_a_final_fix_that_left_a_low_unfixed_goes_to_a_re_review(world):
     world.plan(("a",))
     world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix(path="a.txt", unfixed=1)})

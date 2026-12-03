@@ -1078,6 +1078,7 @@ class Driver:
                 if a.returncode != 0:
                     t["report"].append(f"failed=approve: {last_line(a)}")
             t["approved"] = True
+        t["approved_head"] = r.get("commit")
         risk = t["risk"] = r.get("risk")
         review_areas = self.settings.get("review_areas") or []
         if not risk_allowed(self.settings["merge"], risk):
@@ -1100,6 +1101,11 @@ class Driver:
         what came of it from the PR's state."""
         self.fetch(t["worktree"])
         head = git(t["worktree"], "rev-parse", f"{REMOTE}/{slug}").stdout.strip()
+        approved = t.get("approved_head")
+        if approved and git(t["worktree"], "rev-parse", "--verify", "-q", f"{approved}^{{commit}}", check=False).stdout.strip() != head:
+            # The host merges the head it is given, so a commit pushed past the reviewed or decided one would land unseen.
+            self.hand_to_user(slug, f"the branch moved past the approved commit {approved[:12]} to {head[:12]}: no review covers the rest")
+            return
         r = offline(host(self.orch, "pr-merge", t["pr"], head, check=False))
         if r.returncode != 0:
             state = host(self.orch, "pr-state", t["pr"]).stdout.strip()
