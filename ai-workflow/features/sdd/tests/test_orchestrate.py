@@ -1569,6 +1569,24 @@ def test_an_add_leaves_out_tasks_done_in_the_run_or_in_progress_outside_it_but_t
     assert added_notices(d)[-1] == "not added, the run is stopping: x"
 
 
+def test_an_add_leaves_out_tasks_in_the_runs_scope_that_havent_started(world):
+    world.plan(("b",), ("a", "--after", "b"), ("t", "--after", "a"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["t"])
+    d.tick()
+    add(d, "a", "t")
+    d.tick()
+    assert set(d.run["tasks"]) == {"b"} and list(d.run["targets"]) == ["t"] and d.settings["targets"] == ["t"]
+    assert added_notices(d) == ["not added: a is in the run already; t is in the run already"]
+
+    world.plan(("c",))
+    d = world.driver("named", slugs=["c", "a"])
+    d.tick()
+    add(d, "a")
+    d.tick()
+    assert "a" not in d.run["tasks"] and d.run["allowed"] == ["c", "a"] and "added" not in d.run
+
+
 def test_tasks_added_once_the_budget_is_spent_dont_start_and_the_notice_says_so(world):
     world.plan(("a",))
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
