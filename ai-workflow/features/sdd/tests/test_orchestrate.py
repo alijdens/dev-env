@@ -296,22 +296,23 @@ class World:
         head = git("rev-parse", "HEAD", cwd=wt)
         return f"pr=https://github.com/o/r/pull/{number}\nchecks={head}" + (f"\nheld={held}" if held else "")
 
-    def review(self, findings="0/0/0/0", outside=0, risk="low", extra="", areas=""):
+    def review(self, findings="0/0/0/0", risk="low", extra="", areas=""):
         """A reviewer; `areas=None` leaves the field out of its marker, as a review from before markers had it."""
         def reviewer(call):
             number = int(call.prompt.split("PR ", 1)[1].split(",", 1)[0])
             rnd = int(call.prompt.split("round: ", 1)[1].split(",", 1)[0].rstrip("."))
             head = git("rev-parse", "HEAD", cwd=call.cwd)
             named = "" if areas is None else f" areas={areas}"
-            cid = self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={head} findings={findings} outside={outside} risk={risk}{named} -->\n\nReview.")
-            return f"review={cid}\nrisk={risk} floor=low residual={risk}\nfindings={findings} outside={outside}" + extra
+            cid = self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={head} findings={findings} risk={risk}{named} -->\n\nReview.")
+            return f"review={cid}\nrisk={risk} floor=low residual={risk}\nfindings={findings}" + extra
         return reviewer
 
-    def fix(self, extra=""):
+    def fix(self, extra="", path="fix.txt", unfixed=None):
+        """A fix worker appending to `path`; `unfixed` is the count a final fix's decisions carry."""
         def fixer(call):
             number = int(call.prompt.split("PR ", 1)[1].split(",", 1)[0])
             rnd = int(call.prompt.split("round: ", 1)[1].split(",", 1)[0].rstrip("."))
-            with open(Path(call.cwd) / "fix.txt", "a") as f:
+            with open(Path(call.cwd) / path, "a") as f:
                 f.write(f"round {rnd}\n")
             git("add", "-A", cwd=call.cwd)
             git("commit", "-q", "-m", f"fix round {rnd}", cwd=call.cwd)
@@ -321,6 +322,7 @@ class World:
             if not reviews:
                 return f"checks={head}" + extra
             source = " source=prompt" if "A finding that comes in the prompt" in call.prompt else ""
+            source += "" if unfixed is None else f" unfixed={unfixed}"
             cid = self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={reviews[-1]['id']} commit={head}{source} -->\n\nDone.")
             return f"checks={head}\ndecisions={cid}" + extra
         return fixer
@@ -410,15 +412,27 @@ def test_findings_go_to_a_fresh_fix_worker_and_then_a_re_review_of_the_fixes(wor
     assert world.final(d) == {"a": "merged"}
 
 
-def test_a_round_of_lows_goes_back_to_the_last_worker_and_lands_without_a_re_review(world):
+def test_a_round_of_lows_goes_back_to_the_last_worker_and_a_small_fix_lands_without_a_re_review(world):
     world.plan(("a",))
-    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix()})
+    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix(path="a.txt", unfixed=0)})
     d = world.driver()
     world.drive(d)
     assert world.runner.roles() == ["worker", "review", "final-fix"]
     assert world.runner.calls[2].resume == world.runner.calls[0].session
     assert world.final(d) == {"a": "merged"}
-    assert any(line.startswith("final_fix=round 1, review comment 501") for line in d.run["tasks"]["a"]["report"])
+    assert [line for line in d.run["tasks"]["a"]["report"] if line.startswith("final_fix=")] == [
+        f"final_fix=round 1, review comment 501, commits {git('rev-parse', 'a~1', cwd=world.remote)}..{git('rev-parse', 'a', cwd=world.remote)}: "
+        "landed without a re-review"]
+
+
+def test_a_final_fix_that_left_a_low_unfixed_goes_to_a_re_review(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix(path="a.txt", unfixed=1)})
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "final-fix", "rereview"]
+    assert world.final(d) == {"a": "merged"}
+    assert not any(line.startswith("final_fix=") for line in d.run["tasks"]["a"]["report"])
 
 
 def test_a_pr_rated_above_the_merge_policy_is_approved_and_left_to_the_user(world):
@@ -798,7 +812,7 @@ def test_a_held_pr_frees_its_slot_and_a_fix_worker_takes_it_on_once_the_question
 
 def test_a_tasks_status_has_when_it_was_picked_up_its_agents_sessions_and_where_its_time_went(world):
     world.plan(("a",))
-    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix()})
+    world.runner.behaviours.update(review=world.review("0/0/0/2", risk="low"), **{"final-fix": world.fix(path="a.txt", unfixed=0)})
     d = world.driver()
     world.drive(d, step=100)
     row = d.store.read("status.json")["done"][0]
@@ -874,7 +888,7 @@ def test_a_restarted_run_finds_the_lock_it_pushed_is_its_own(world):
 def send_back(world, slug, pr, rnd):
     """What `sdd orchestrate rework` leaves: the user's review on the PR and the request for a run to take it on."""
     head = git("rev-parse", f"refs/heads/{slug}", cwd=world.remote)
-    world.comment(pr, f"<!-- sdd-review pr={pr} round={rnd} commit={head} findings=0/0/1/0 outside=0 source=user -->\n\n1. Rename x\n")
+    world.comment(pr, f"<!-- sdd-review pr={pr} round={rnd} commit={head} findings=0/0/1/0 source=user -->\n\n1. Rename x\n")
     git("update-ref", f"refs/sdd/rework/{slug}/{rnd}", head, cwd=world.remote)
 
 
@@ -1162,7 +1176,7 @@ def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_re
         "if that run is gone, `git push origin :refs/sdd/owner/a` frees it")
     git("push", "-q", "origin", ":refs/sdd/owner/a", cwd=world.repo)
     review = world.host_state()["comments"]["1"][-1]["body"]
-    assert review.startswith("<!-- sdd-review pr=1 round=2 ") and " findings=0/0/2/0 outside=0 source=user -->" in review
+    assert review.startswith("<!-- sdd-review pr=1 round=2 ") and " findings=0/0/2/0 source=user -->" in review
     assert "1. Rename x\n2. Drop y" in review
     with pytest.raises(SystemExit, match="PR #1 has a review no fix answered yet"):
         rework()
@@ -1243,6 +1257,61 @@ def test_a_disputed_finding_is_decided_before_the_re_review_and_both_sides_hear_
     assert "f1: the cache is per process, not shared" in judge.prompt and "comment 501" in judge.prompt
     assert "decision=f1: drop: the cache is per process" in rereview.prompt.splitlines()
     assert world.final(d) == {"a": "merged"}
+
+
+def test_a_judges_fix_decision_keeps_the_pr_from_approval_until_a_fix_applies_it(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(
+        review=[world.review("0/0/1/0", risk="medium")],
+        fix=[world.fix(extra="\ndisputed=f1: the cache is per process, not shared"), world.fix()],
+        judge=lambda call: "decision=f1: fix: the cache is shared through redis",
+        rereview=world.review())  # a re-review that doesn't raise f1 again
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "rereview"]
+    fix = world.runner.calls[5]
+    assert "A finding that comes in the prompt" in fix.prompt and "decision=f1: fix: the cache is shared through redis" in fix.prompt.splitlines()
+    assert ", decisions: 502 " in fix.prompt or ", decisions: 502." in fix.prompt  # where the finding the decision is on is spelled out
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_hold_on_a_low_reaches_the_final_fix(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=[world.review("0/0/0/1", extra="\nhold=f1: whether to drop the old API")],
+                                   **{"final-fix": world.fix(path="a.txt", unfixed=0)})
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "final-fix"]
+    assert "hold=f1: whether to drop the old API" in world.runner.calls[2].prompt.splitlines()
+
+
+@pytest.mark.parametrize("findings, role", [("0/0/1/0", "fix"), ("0/0/0/1", "final-fix")])
+def test_what_comes_in_while_a_review_waits_for_its_fix_goes_with_that_fix_and_to_a_review(world, findings, role):
+    world.plan(("a",))
+    failed = "a check the repo requires failed (lint): read its output on the PR and fix the cause"
+
+    def review_then_a_failed_check(call):
+        text = world.review(findings, risk="medium")(call)
+        d.run["tasks"]["a"]["inbox"].append(failed)
+        return text
+
+    world.runner.behaviours.update(review=[review_then_a_failed_check], **{role: world.fix(path="a.txt", unfixed=0)})
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", role, "rereview"]  # a final fix small enough to land still gets its review
+    fix = world.runner.calls[2]
+    assert failed in fix.prompt.splitlines() and so.PROMPT_FINDINGS in fix.prompt.splitlines()
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_fix_attempt_that_fails_hands_its_lines_to_the_next(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=[world.review("0/0/0/1", extra="\nhold=f1: whether to drop the old API")],
+                                   **{"final-fix": [lambda call: None, world.fix(path="a.txt", unfixed=0)]})
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "final-fix", "final-fix"]
+    assert all("hold=f1: whether to drop the old API" in c.prompt.splitlines() for c in world.runner.calls[2:])
 
 
 def test_a_step_that_fails_unexpectedly_goes_to_triage_which_can_drop_the_task(world):

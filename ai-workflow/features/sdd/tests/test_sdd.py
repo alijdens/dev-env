@@ -109,12 +109,13 @@ class FakeGh:
         self.save(state)
         return cid
 
-    def review(self, number, rnd, commit, findings="0/0/0/0", outside=0, text="The review.", risk=None, areas=None):
+    def review(self, number, rnd, commit, findings="0/0/0/0", text="The review.", risk=None, areas=None):
         rated = (f" risk={risk}" if risk else "") + ("" if areas is None else f" areas={areas}")
-        return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings} outside={outside}{rated} -->\n\n{text}")
+        return self.comment(number, f"<!-- sdd-review pr={number} round={rnd} commit={commit} findings={findings}{rated} -->\n\n{text}")
 
-    def decisions(self, number, rnd, review, commit, text="The decisions."):
-        return self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={review} commit={commit} -->\n\n{text}")
+    def decisions(self, number, rnd, review, commit, text="The decisions.", unfixed=None):
+        counted = "" if unfixed is None else f" unfixed={unfixed}"
+        return self.comment(number, f"<!-- sdd-decisions pr={number} round={rnd} review={review} commit={commit}{counted} -->\n\n{text}")
 
     def clear_comments(self):
         state = self.load()
@@ -2483,22 +2484,27 @@ def parsed(out):
 
 
 # (the PR's markers in order, what `sdd round` says besides pr, reviews, decisions and rules): one row per row of the
-# decision table. A review is (round, findings, outside), its commit r<position>; a decisions marker is (round,), commit d<position>.
+# decision table. A review is (round, findings), its commit r<position>; a decisions marker is (round,), commit d<position>. A final
+# fix's decisions that land unreviewed need real commits to measure: `test_round_lets_only_a_small_final_fix_land_without_a_re_review`.
 ROUNDS = [
     ([], {"round": "1", "next": "review", "agent": "fresh", "model": "default"}),
-    ([("r", 1, "0/0/0/0", 0)], {"round": "1", "next": "approve"}),
-    ([("r", 1, "0/0/0/2", 0)], {"round": "1", "next": "final-fix", "agent": "resume"}),
-    ([("r", 1, "0/0/0/2", 1)], {"round": "1", "next": "final-fix", "agent": "resume"}),
-    ([("r", 1, "0/0/0/2", 2)], {"round": "1", "next": "approve"}),
-    ([("r", 1, "0/0/1/3", 0)], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
-    ([("r", 1, "1/0/0/0", 0)], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
-    ([("r", 3, "0/1/0/0", 0)], {"round": "3", "next": "fix", "agent": "fresh", "model": "default"}),
-    ([("r", 4, "0/1/0/0", 0)], {"round": "4", "next": "fix", "agent": "fresh", "model": "stronger"}),
-    ([("r", 5, "0/0/1/0", 0)], {"round": "5", "next": "fix", "agent": "fresh", "model": "stronger"}),
-    ([("r", 6, "0/0/1/0", 0)], {"round": "6", "next": "stop"}),
-    ([("r", 1, "0/0/0/1", 0), ("d", 1)], {"round": "1", "next": "approve"}),
-    ([("r", 1, "0/0/1/1", 0), ("d", 1)], {"round": "2", "next": "review", "agent": "fresh", "model": "default", "range": "r0..d1"}),
-    ([("r", 1, "0/0/1/0", 0), ("d", 1), ("r", 2, "0/0/1/0", 0), ("d", 2), ("r", 3, "0/1/0/0", 0), ("d", 3)],
+    ([("r", 1, "0/0/0/0")], {"round": "1", "next": "approve"}),
+    ([("r", 1, "0/0/0/2")], {"round": "1", "next": "final-fix", "agent": "resume"}),
+    ([("r", 5, "0/0/0/2")], {"round": "5", "next": "final-fix", "agent": "resume"}),
+    ([("r", 6, "0/0/0/2")], {"round": "6", "next": "final-fix", "agent": "resume"}),
+    # a final fix that can't land unreviewed (its decisions don't count what it left unfixed) gets a re-review up to the cap, not past it
+    ([("r", 5, "0/0/0/1"), ("d", 5)], {"round": "6", "next": "review", "agent": "fresh", "model": "stronger", "range": "r0..d1"}),
+    ([("r", 6, "0/0/0/1"), ("d", 6)], {"round": "6", "next": "stop"}),
+    ([("r", 1, "0/0/1/3")], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 1, "1/0/0/0")], {"round": "1", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 3, "0/1/0/0")], {"round": "3", "next": "fix", "agent": "fresh", "model": "default"}),
+    ([("r", 4, "0/1/0/0")], {"round": "4", "next": "fix", "agent": "fresh", "model": "stronger"}),
+    ([("r", 5, "0/0/1/0")], {"round": "5", "next": "fix", "agent": "fresh", "model": "stronger"}),
+    ([("r", 6, "0/0/1/0")], {"round": "6", "next": "stop"}),
+    # a final fix whose decisions don't count its rejections (posted before they did) can't show it rejected none
+    ([("r", 1, "0/0/0/1"), ("d", 1)], {"round": "2", "next": "review", "agent": "fresh", "model": "default", "range": "r0..d1"}),
+    ([("r", 1, "0/0/1/1"), ("d", 1)], {"round": "2", "next": "review", "agent": "fresh", "model": "default", "range": "r0..d1"}),
+    ([("r", 1, "0/0/1/0"), ("d", 1), ("r", 2, "0/0/1/0"), ("d", 2), ("r", 3, "0/1/0/0"), ("d", 3)],
      {"round": "4", "next": "review", "agent": "fresh", "model": "stronger", "range": "r4..d5"}),
 ]
 
@@ -2507,7 +2513,7 @@ def markers_of(gh, number, spec):
     ids = {"r": [], "d": []}
     for i, (kind, rnd, *rest) in enumerate(spec):
         if kind == "r":
-            ids["r"].append(gh.review(number, rnd, f"r{i}", rest[0], rest[1]))
+            ids["r"].append(gh.review(number, rnd, f"r{i}", rest[0]))
         else:
             ids["d"].append(gh.decisions(number, rnd, ids["r"][-1], f"d{i}"))
     return ids
@@ -2526,10 +2532,135 @@ def test_round_says_what_the_orchestrator_does_next(repo, gh, spec, expected):
     assert out == expected
 
 
+def write_files(repo, files):
+    """Each path's text appended, or its bytes written."""
+    for name, content in files.items():
+        path = repo / name
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text((path.read_text() if path.exists() else "") + content)
+
+
+def lows_and_final_fix(gh, repo, fixes, unfixed=0, between=None):
+    """A review with only lows of the repo's HEAD, then (after `between()`) the decisions of a final fix that commits `fixes`."""
+    number = gh.pr("a")
+    reviewed = git("rev-parse", "HEAD", cwd=repo)
+    # outside= is from reviews posted before the final fix took every low: they still read
+    review = gh.comment(number, f"<!-- sdd-review pr={number} round=1 commit={reviewed} findings=0/0/0/2 outside=2 -->\n\nTwo lows.")
+    if between:
+        between()
+    if fixes:
+        write_files(repo, fixes)
+        commit_all(repo, "final fix")
+    fixed = git("rev-parse", "HEAD", cwd=repo)
+    gh.decisions(number, 1, review, fixed, unfixed=unfixed)
+    return f"{reviewed}..{fixed}"
+
+
+def built(repo):
+    run("new", "a", "--title", "A", cwd=repo)
+    write_files(repo, {".gitattributes": "*.gen linguist-generated\n", "a.txt": "a\n", "b.txt": "b\n", "catalog.gen": "old\n", "logo.bin": b"\0old"})
+    commit_all(repo, "build")
+
+
+def assert_lands(repo, fix_range, lands):
+    out = parsed(run("round", "a", cwd=repo).stdout)
+    if lands:
+        assert (out["round"], out["next"], out["unreviewed"]) == ("1", "approve", fix_range)
+    else:
+        assert (out["round"], out["next"], out["range"]) == ("2", "review", fix_range) and "unreviewed" not in out
+
+
+@pytest.mark.parametrize("fixes, unfixed, lands", [
+    ({"a.txt": "x\n" * 20}, 0, True),
+    ({"a.txt": "x\n" * 21}, 0, False),
+    ({"a.txt": "x\n"}, 1, False),
+    ({"a.txt": "x\n", "new.txt": "new\n"}, 0, False),
+    ({"a.txt": "x\n", "logo.bin": b"\0new"}, 0, False),
+    ({"a.txt": "x\n" * 20, "catalog.gen": "y\n" * 50, "split.gen": "z\n"}, 0, True),
+    ({".gitattributes": "*.txt linguist-generated\n", "a.txt": "x\n" * 30}, 0, False),
+    ({}, 0, False),
+], ids=["20-lines", "21-lines", "a-low-unfixed", "a-new-file", "a-binary", "generated-files-left-out", "the-fix-marks-itself-generated",
+        "nothing-changed"])
+def test_round_lets_only_a_small_final_fix_land_without_a_re_review(repo, gh, fixes, unfixed, lands):
+    built(repo)
+    assert_lands(repo, lows_and_final_fix(gh, repo, fixes, unfixed), lands)
+
+
+@pytest.mark.parametrize("merge, lands", [("main", True), ("main-resolved-by-hand", False), ("main-taking-one-side", False), ("a-side-branch", False)])
+def test_round_leaves_out_only_what_a_clean_merge_of_main_brought_into_a_final_fix(repo, gh, tmp_path, merge, lands):
+    built(repo)
+    add_remote(repo, tmp_path / "remote.git")
+    git("checkout", "-q", "-b", "a", cwd=repo)
+    (repo / "a.txt").write_text("branch\n")
+    commit_all(repo, "the PR")
+    merged = "side" if merge == "a-side-branch" else "main"
+
+    def merge_in():
+        git("checkout", "-q", "-b" if merged == "side" else "-q", merged, cwd=repo)
+        write_files(repo, {"merged.txt": "new\n", "b.txt": "merged\n" * 50})
+        if merge != "main" and merged == "main":
+            (repo / "a.txt").write_text("main\n")
+        commit_all(repo, f"on {merged}")
+        if merged == "main":
+            git("push", "-q", "origin", "main", cwd=repo)
+        git("checkout", "-q", "a", cwd=repo)
+        if subprocess.run(["git", "merge", "-q", "--no-ff", "--no-edit", merged], cwd=repo, capture_output=True).returncode:
+            if merge == "main-taking-one-side":
+                git("checkout", "--theirs", "a.txt", cwd=repo)
+            else:
+                (repo / "a.txt").write_text("both\n")
+            commit_all(repo, f"merge {merged}")
+
+    assert_lands(repo, lows_and_final_fix(gh, repo, {"b.txt": "x\n"}, between=merge_in), lands)
+
+
+def test_round_sends_a_final_fix_whose_commit_it_cannot_get_to_a_re_review(repo, gh):
+    built(repo)
+    number = gh.pr("a")
+    reviewed = git("rev-parse", "HEAD", cwd=repo)
+    review = gh.review(number, 1, reviewed, "0/0/0/1")
+    gh.decisions(number, 1, review, "0" * 40, unfixed=0)
+    assert_lands(repo, f"{reviewed}..{'0' * 40}", False)
+
+
+def test_round_sends_a_final_fix_on_a_rewritten_branch_to_a_re_review(repo, gh):
+    built(repo)
+    write_files(repo, {"a.txt": "reviewed\n"})
+    commit_all(repo, "reviewed")
+    amend = lambda: git("commit", "-q", "--amend", "-m", "reviewed, reworded", cwd=repo)  # noqa: E731
+    assert_lands(repo, lows_and_final_fix(gh, repo, {"a.txt": "x\n"}, between=amend), False)
+
+
+def test_round_sends_a_final_fix_to_a_re_review_when_git_cannot_read_the_attributes_of_the_reviewed_commit(repo, gh, tmp_path, monkeypatch):
+    built(repo)
+    old = tmp_path / "oldgit"
+    old.mkdir()
+    (old / "git").write_text(f"#!/bin/sh\n[ \"$1\" = check-attr ] && {{ echo 'error: unknown option `source=...`' >&2; exit 129; }}\nexec {shutil.which('git')} \"$@\"\n")
+    (old / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{old}{os.pathsep}{os.environ['PATH']}")
+    assert_lands(repo, lows_and_final_fix(gh, repo, {"a.txt": "x\n"}), False)
+
+
+def test_round_fetches_a_final_fix_it_does_not_have(repo, gh, tmp_path):
+    run("new", "a", "--title", "A", cwd=repo)
+    (repo / "a.txt").write_text("a\n")
+    commit_all(repo, "build")
+    add_remote(repo, tmp_path / "remote.git")
+    worker = tmp_path / "worker"
+    git("clone", "-q", str(tmp_path / "remote.git"), str(worker), cwd=tmp_path)
+    git("config", "user.email", "dev@example.com", cwd=worker)
+    git("config", "user.name", "Dev", cwd=worker)
+    fix_range = lows_and_final_fix(gh, worker, {"a.txt": "x\n"})
+    git("push", "-q", "origin", "HEAD:a", cwd=worker)
+    assert parsed(run("round", "a", cwd=repo).stdout)["unreviewed"] == fix_range
+
+
 def test_round_sends_the_users_own_review_to_a_fix_even_past_the_round_cap(repo, gh):
     run("new", "a", "--title", "A", cwd=repo)
     number = gh.pr("a", 12)
-    gh.comment(number, f"<!-- sdd-review pr={number} round=6 commit=c findings=0/0/1/0 outside=0 source=user -->\n\nThe user's review.")
+    gh.comment(number, f"<!-- sdd-review pr={number} round=6 commit=c findings=0/0/1/0 source=user -->\n\nThe user's review.")
     assert parsed(run("round", "a", cwd=repo).stdout)["next"] == "fix"
 
 
@@ -2643,7 +2774,7 @@ def test_round_asks_a_light_task_to_escalate_only_the_first_time(repo, tmp_path,
     assert out["next"] == "fix" and out["model"] == "default" and "escalate" not in out
 
     gh.pr("b", 2)
-    gh.review(2, 2, "c2", "0/0/0/2", 0)  # lows only: the resumed worker keeps its model, nothing is escalated
+    gh.review(2, 2, "c2", "0/0/0/2")  # lows only: the resumed worker keeps its model, nothing is escalated
     out = parsed(run("round", "b", "--pr", 2, cwd=repo).stdout)
     assert out["next"] == "final-fix" and "model" not in out and "escalate" not in out
 
@@ -2757,7 +2888,7 @@ def test_brief_fix_needs_the_review_of_the_checked_out_commit(repo, gh):
     err = fails("brief", "a", "--fix", cwd=repo)
     assert "0123abc" in err and head in err
     fails("brief", "a", "--fix", "--review", cwd=repo)
-    gh.comment(number, "<!-- sdd-review pr=7 round=2 findings=0/0/1/0 outside=0 -->")
+    gh.comment(number, "<!-- sdd-review pr=7 round=2 findings=0/0/1/0 -->")
     assert "the sdd-review marker has no commit=" in fails("brief", "a", "--fix", cwd=repo)
 
 

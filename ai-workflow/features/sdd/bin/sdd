@@ -1367,14 +1367,14 @@ def marker_round(m):
 
 
 def review_counts(m):
-    """(critical, high, medium, low, outside) of a review marker."""
+    """(critical, high, medium, low) of a review marker."""
     raw = m.fields.get("findings")
     if raw is None:
         raise Error(f"comment {m.id}: the sdd-review marker has no findings= (a review posted before `sdd round` counted them)")
     counts = raw.split("/")
-    if len(counts) != 4 or not all(c.isdigit() for c in counts) or not m.fields.get("outside", "0").isdigit():
-        raise Error(f"comment {m.id}: the sdd-review marker's findings={raw} outside={m.fields.get('outside')} must be <critical>/<high>/<medium>/<low> and a number")
-    return (*map(int, counts), int(m.fields.get("outside", "0")))
+    if len(counts) != 4 or not all(c.isdigit() for c in counts):
+        raise Error(f"comment {m.id}: the sdd-review marker's findings={raw} must be <critical>/<high>/<medium>/<low>")
+    return tuple(map(int, counts))
 
 
 def decided_review(markers, decisions):
@@ -1392,6 +1392,52 @@ def fixes_range(markers):
     if not markers or markers[-1].kind != "sdd-decisions":
         return None
     return f"{marker_field(decided_review(markers, markers[-1]), 'commit')}..{marker_field(markers[-1], 'commit')}"
+
+
+# Lows aren't worth a review round of their own, but a fix of them that grows past this is no longer small enough to land unreviewed.
+FINAL_FIX_LINES = 20
+
+
+def small_final_fix(repo, review, decisions):
+    """Whether a final fix lands without a re-review: it left no low unfixed, changed something, adds no file and changes at most
+    `FINAL_FIX_LINES` lines, leaving out the files `.gitattributes` marks `linguist-generated` (a regenerated catalog is the checks'
+    work, not the fix's). Anything it can't tell goes to a re-review."""
+    if decisions.fields.get("unfixed") != "0":
+        return False
+    base, head = marker_field(review, "commit"), marker_field(decisions, "commit")
+    missing = [c for c in (base, head) if git("cat-file", "-e", f"{c}^{{commit}}", cwd=repo, check=False).returncode]
+    if missing:
+        net_git("fetch", "-q", REMOTE, *missing, cwd=repo, check=False)  # a commit still missing fails the ancestry check below
+    if git("merge-base", "--is-ancestor", base, head, cwd=repo, check=False).returncode:
+        return False  # a rewritten branch, or a commit out of reach: what the fix changed can't be told from the rest
+    counts, new, main = [], set(), None
+    for commit in git("rev-list", "--first-parent", f"{base}..{head}", cwd=repo).stdout.split():
+        parents = git("rev-list", "--parents", "-n", "1", commit, cwd=repo).stdout.split()[1:]
+        if len(parents) > 1:
+            # Merging main in brings main's changes, not the fix's, but only when it is main that is merged and git merges it to
+            # the same tree on its own: another branch merged, or a conflict resolved by hand (even by taking one side), is the fix's.
+            main = main or f"{REMOTE}/{default_branch(repo)}"
+            if len(parents) != 2 or git("merge-base", "--is-ancestor", parents[1], main, cwd=repo, check=False).returncode:
+                return False
+            redone = git("merge-tree", "--write-tree", "--no-messages", *parents, cwd=repo, check=False)  # git 2.38 on
+            if redone.returncode or redone.stdout.split()[:1] != [git("rev-parse", f"{commit}^{{tree}}", cwd=repo).stdout.strip()]:
+                return False
+            continue
+        numstat = git("diff", "--no-renames", "--numstat", "-z", parents[0], commit, cwd=repo).stdout.split("\0")
+        counts += [e.split("\t", 2) for e in numstat if e]
+        new |= set(git("diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", parents[0], commit, cwd=repo).stdout.split("\0")) - {""}
+    if not counts:
+        return False
+    # The reviewed commit's attributes: a fix can't take its own lines out of the count by marking them generated.
+    attrs = git("check-attr", "-z", f"--source={base}", "linguist-generated", "--", *{path for _, _, path in counts}, cwd=repo, check=False)
+    if attrs.returncode:
+        return False  # git before 2.40 has no --source
+    fields = attrs.stdout.split("\0")
+    generated = {fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] in ("set", "true")}
+    counted = [(a, d) for a, d, path in counts if path not in generated]
+    if new - generated or not all(a.isdigit() and d.isdigit() for a, d in counted):  # a binary file counts as "-"
+        return False
+    return sum(int(a) + int(d) for a, d in counted) <= FINAL_FIX_LINES
 
 
 def slugify(text, limit=40):
@@ -3365,17 +3411,25 @@ def cmd_round(args):
     if last is not None:
         rnd = marker_round(last)
         review = last if last.kind == "sdd-review" else decided_review(markers, last)
-        critical, high, medium, low, outside = review_counts(review)
+        critical, high, medium, low = review_counts(review)
         above = critical + high + medium
         if last.kind == "sdd-decisions":
             # A fix whose finding came in the prompt (a failed check, a held question's answer) changed what no review has seen.
-            reviewed = not above and last.fields.get("source") != "prompt"
-            step = {"round": rnd, "next": "approve"} if reviewed else {"round": rnd + 1, "next": "review", "agent": "fresh"}
+            unreviewed = not above and last.fields.get("source") != "prompt" and (not low or small_final_fix(repo, review, last))
+            if unreviewed:
+                step = {"round": rnd, "next": "approve"}
+                if low:
+                    step["unreviewed"] = fixes_range(markers)
+            elif low and not above and rnd > ROUND_CAP:
+                # Lows alone always get their final fix, but past the cap one that can't land unreviewed would start another round.
+                step = {"round": rnd, "next": "stop"}
+            else:
+                step = {"round": rnd + 1, "next": "review", "agent": "fresh"}
         elif above:
             # The cap hands a PR that doesn't converge to the user; the user's own review is them taking it back.
             fixing = rnd <= ROUND_CAP or last.fields.get("source") == "user"
             step = {"round": rnd, "next": "fix", "agent": "fresh"} if fixing else {"round": rnd, "next": "stop"}
-        elif low > outside:
+        elif low:
             step = {"round": rnd, "next": "final-fix", "agent": "resume"}
         else:
             step = {"round": rnd, "next": "approve"}
@@ -3408,7 +3462,7 @@ def cmd_round(args):
     if args.json:
         print(json.dumps({"pr": number, **{k: v for k, v in step.items() if v not in (None, "")}}))
         return
-    order = ("round", "next", "agent", "model", "escalate", "risk", "areas", "reviews", "decisions", "range", "rules")
+    order = ("round", "next", "agent", "model", "escalate", "risk", "areas", "reviews", "decisions", "range", "unreviewed", "rules")
     print(f"pr: {number}")
     for key in order:
         if step.get(key) not in (None, ""):
@@ -3626,7 +3680,8 @@ def main():
     s.set_defaults(fn=cmd_brief)
 
     s = sub.add_parser("round", help="what to do next on a task's PR, from its sdd-review and sdd-decisions comments: pr, round, next (review, fix, final-fix, approve, stop), "
-                       "agent, model, escalate, risk, areas, reviews, decisions, range, rules (needs `gh`)")
+                       "agent, model, escalate, risk, areas, reviews, decisions, range, unreviewed (the final fix's commits that land without a re-review), "
+                       "rules (needs `gh`)")
     s.add_argument("slug")
     s.add_argument("--pr", type=int, metavar="NUMBER", help="the PR, instead of the open one whose head branch is the slug")
     s.add_argument("--json", action="store_true", help="print the same fields as one object; at approve, risk is the last review's and areas the ones all the PR's reviews named, "

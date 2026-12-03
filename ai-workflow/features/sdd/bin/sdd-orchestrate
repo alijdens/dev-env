@@ -60,6 +60,7 @@ NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error con
                         r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")
 EXIT_UNREACHABLE = 75  # what `sdd` exits with once the remote or the host stayed out of reach through its retries
 UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
+PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A finding that comes in the prompt\"), and add source=prompt to the decisions marker:"
 ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
 DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
 UI_PORT = 8765
@@ -765,7 +766,7 @@ class Driver:
 
     # --- agents ------------------------------------------------------------------------------
 
-    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None):
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None):
         t = self.run["tasks"][slug]
         session = resume or str(uuid.uuid4())
         key = f"{role}:{rnd}" if rnd is not None else role
@@ -777,7 +778,7 @@ class Driver:
                                 session=None if resume else session, resume=resume)
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
-                      "probe_base": probe_base}
+                      "probe_base": probe_base, "carried": carried or {}}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
 
@@ -824,6 +825,7 @@ class Driver:
             return
         if self.run.get("stopping_now"):
             self.agent_ended(slug, t)
+            self.hand_back(t, agent)
             t["report"].append(f"stopped={agent['role']} stopped with the run")
             return
         if self.runner.alive(agent["pid"]):
@@ -857,12 +859,19 @@ class Driver:
         if t["attempts"][key] > UNREACHABLE_REDOS:
             self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
             return
-        t["redo"] = {k: agent[k] for k in ("role", "prompt", "cwd", "model", "round", "resume")}
+        t["redo"] = {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried")}
         self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
         self.unreachable(Unreachable([agent["role"]], why))
         self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
 
+    @staticmethod
+    def hand_back(t, agent):
+        """Puts back the lines `carry` took for an agent that didn't do its step, so the next attempt gets them too."""
+        for k, lines in (agent.get("carried") or {}).items():
+            t[k] = lines + t[k]
+
     def failed_attempt(self, slug, t, agent, why):
+        self.hand_back(t, agent)
         key = agent["key"]
         t["attempts"][key] = t["attempts"].get(key, 0) + 1
         self.notice(f"{slug}: the {agent['role']} agent {why}", slug=slug)
@@ -970,7 +979,8 @@ class Driver:
             t.pop("owner_blocked", None)
         redo = t.pop("redo", None)
         if redo:
-            self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"])
+            self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"],
+                          carried=redo.get("carried"))
             return
         cwd = t["worktree"]
         if not t["pr"]:
@@ -985,43 +995,57 @@ class Driver:
             self.dispatch(slug, "judge", self.judge_prompt(slug, t, reviews[-1] if reviews else "?", decisions[-1] if decisions else "?"), cwd,
                           model=self.model("default"))
             return
-        if t["inbox"]:
-            lines = t["inbox"] + t["for_fix"]
+        nxt = r["next"]
+        # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
+        # waits to be applied (a hold, a judge's fix) lets the PR be approved.
+        if (t["inbox"] and nxt not in ("fix", "final-fix")) or (t["for_fix"] and nxt == "approve"):
+            carried = self.carry(t, "inbox", "for_fix")
+            lines = carried["inbox"] + carried["for_fix"]
             if not r.get("reviews"):
                 lines.append("The PR has no review yet: post no decisions comment, the first review covers this fix.")
             prompt = (f"Follow {self.docs}/role-fix.md (\"A finding that comes in the prompt\"). Task {slug}, worktree {cwd}, PR {t['pr']}, "
-                      f"round: {r['round']}, reviews: {r.get('reviews', '')}.\n" + "\n".join(lines))
-            t["inbox"], t["for_fix"] = [], []
-            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+                      f"round: {r['round']}, reviews: {r.get('reviews', '')}" + (f", decisions: {r['decisions']}" if r.get("decisions") else "") +
+                      ".\n" + "\n".join(lines))
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
             return
-        nxt = r["next"]
+        extra, carried = "", {}
+        if nxt in ("fix", "final-fix") and (t["inbox"] or t["for_fix"]):
+            carried = self.carry(t, "inbox", "for_fix")
+            extra = "".join(f"\n{line}" for line in carried["for_fix"])
+            if r.get("decisions") and any(line.startswith("decision=") for line in carried["for_fix"]):
+                extra = f"\ndecisions: {r['decisions']}" + extra
+            if carried["inbox"]:
+                extra += f"\n{PROMPT_FINDINGS}\n" + "\n".join(carried["inbox"])
         if nxt == "review":
             role = ROLE_FILE["review" if r["round"] == 1 else "rereview"]
             prompt = f"Follow {self.docs}/{role}. Task {slug}, PR {t['pr']}, round: {r['round']}, checks: {t['checks'] or 'unknown'}"
             prompt += "".join(f", {k}: {r[k]}" for k in ("reviews", "decisions", "range") if r.get(k)) + "."
-            if t["for_review"]:
-                prompt += "\n" + "\n".join(t["for_review"])
-                t["for_review"] = []
-            self.dispatch(slug, "review", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+            carried = self.carry(t, "for_review")
+            prompt += "".join(f"\n{line}" for line in carried["for_review"])
+            self.dispatch(slug, "review", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
         elif nxt == "fix":
             prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}"
-            prompt += (f", escalate: {r['escalate']}" if r.get("escalate") else "") + "."
-            if t["for_fix"]:
-                prompt += "\n" + "\n".join(t["for_fix"])
-                t["for_fix"] = []
-            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"])
+            prompt += (f", escalate: {r['escalate']}" if r.get("escalate") else "") + "." + extra
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
         elif nxt == "final-fix":
-            message = f"Final fix: follow {self.docs}/role-fix.md, \"The final fix\". PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}."
+            message = f"Final fix: follow {self.docs}/role-fix.md, \"The final fix\". PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}.{extra}"
             if t["session"] and not t["attempts"].get(f"final-fix:{r['round']}"):
-                self.dispatch(slug, "final-fix", message, cwd, resume=t["session"], rnd=r["round"])
+                self.dispatch(slug, "final-fix", message, cwd, resume=t["session"], rnd=r["round"], carried=carried)
             else:
                 prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}.\n{message}"
-                self.dispatch(slug, "final-fix", prompt, cwd, model=self.model("default"), rnd=r["round"])
-            t["report"].append(f"final_fix=round {r['round']}, review comment {r.get('reviews', '').split()[-1]}: landed without a re-review")
+                self.dispatch(slug, "final-fix", prompt, cwd, model=self.model("default"), rnd=r["round"], carried=carried)
         elif nxt == "approve":
             self.approve(slug, t, r)
         elif nxt == "stop":
             self.hand_to_user(slug, f"{r['round']} rounds with findings still open")
+
+    @staticmethod
+    def carry(t, *keys):
+        """Takes the task's lines under `keys` for one agent's prompt; `failed_attempt` hands them back."""
+        carried = {k: t[k] for k in keys}
+        for k in keys:
+            t[k] = []
+        return carried
 
     def model(self, name):
         return self.settings["models"].get(name, self.settings["models"].get("default"))
@@ -1031,7 +1055,9 @@ class Driver:
                 f"the worker's decisions (comment {decisions}) with `sdd host comment-get {t['pr']} <id>`, and the task "
                 f"with `sdd brief {slug}`. The worker rejected these findings again after the re-review re-raised them:\n" + "\n".join(t["disputed"]) +
                 "\nFor each, decide whether it stands (the next fix worker applies it) or is dropped (the next re-review doesn't raise it again), "
-                "by whether the finding or the reason holds, never by which costs less. Change nothing. Reply with only one line per finding: "
+                "by whether the finding or the reason holds, never by which costs less. A rejection as out of scope of a real problem holds only "
+                "when the decision names a task that records it (`sdd show <slug>` finds it): without one, decide fix, with recording that task "
+                "as the fix. Change nothing. Reply with only one line per finding: "
                 "decision=<finding>: fix|drop: <reason in one line>")
 
     def triage_prompt(self, slug, step, cmd, log):
@@ -1041,6 +1067,10 @@ class Driver:
                 "user=<what the user must do or decide>.")
 
     def approve(self, slug, t, r):
+        if r.get("unreviewed"):
+            line = f"final_fix=round {r['round']}, review comment {r['reviews'].split()[-1]}, commits {r['unreviewed']}: landed without a re-review"
+            if line not in t["report"]:
+                t["report"].append(line)
         if not t["approved"]:
             host(self.orch, "pr-ready", t["pr"], check=False)
             if self.settings["approve"]:
@@ -1940,7 +1970,7 @@ def cmd_rework(args):
         count = max(1, len(re.findall(r"^(?:[-*]|\d+[.)])\s", text, re.M)))
     else:
         text, count = "\n".join(f"{i}. {m}" for i, m in enumerate(args.message, 1)), len(args.message)
-    body = (f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 outside=0 source=user -->\n"
+    body = (f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 source=user -->\n"
             f"## Review: {args.slug}, round {rnd}, by the user\n\n"
             "Each finding is to be fixed: one that can't be done as asked, or looks wrong, is a hold, not a rejection (`role-fix.md`).\n\n"
             f"{text}\n")
