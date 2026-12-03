@@ -126,8 +126,10 @@ def docs_dir():
 
 
 def parse_report(text):
-    """The `key=value` lines of a handback, in order; anything else in the message is ignored."""
-    return [(m.group(1), m.group(2).strip()) for m in re.finditer(r"^([a-z_]+)=(.*)$", text or "", re.M)]
+    """The `key=value` lines of a handback, in order; anything else in the message is ignored, and so is a key
+    whose value is empty or `none`: agents fill in keys that don't apply."""
+    pairs = ((m.group(1), m.group(2).strip()) for m in re.finditer(r"^([a-z_]+)=(.*)$", text or "", re.M))
+    return [(k, v) for k, v in pairs if v and v.lower() != "none"]
 
 
 def values(report, key):
@@ -910,8 +912,20 @@ class Driver:
             self.notice(f"{slug}: planning PR {url} " + ("handed to the host to merge" if r and r.returncode == 0 else f"not merged: {last_line(r) if r else 'no PR number'}"),
                         slug=slug)
         held = first(report, "held")
-        if held:
+        if held and self.blocks_task(slug, t, held):
             self.hold(slug, t, held)
+        elif held:
+            # Only an answer to a question that blocks the task resumes a held PR, so a hold on anything else would
+            # strand it; a question that blocks another task rides in the PR to main, where it holds that task.
+            t["report"].append(f"not_held={held}: the agent reported a hold that names no open question blocking {slug}")
+            self.notice(f"{slug}: reported held={held}, which names no open question blocking it: PR #{t['pr']} goes on", slug=slug)
+
+    def blocks_task(self, slug, t, q):
+        """Whether `q` is an open question that blocks the task, on the PR branch (just asked there) or on main."""
+        branch = []
+        with contextlib.suppress(Failure, ValueError):
+            branch = sdd_json(t["worktree"], "questions", "--all")
+        return any(x["slug"] == q and x["state"] == "open" and slug in x["blocks"] for x in [*branch, *self.questions.values()])
 
     def handle_review(self, slug, t, agent, report):
         if first(report, "stopped") and not first(report, "review"):
@@ -1063,7 +1077,7 @@ class Driver:
     def triage_prompt(self, slug, step, cmd, log):
         return (f"A step of an orchestrated run failed and the driver can't tell why. Task {slug}, step {step}, command `{' '.join(cmd)}`; "
                 f"its output is in {log}. Look at the repository's state if you need to, change nothing, and reply with only one line: "
-                "retry (transient: running the step again will work), drop=<reason> (the task can't go on in this run), or "
+                "retry=<why it is transient> (running the step again will work), drop=<reason> (the task can't go on in this run), or "
                 "user=<what the user must do or decide>.")
 
     def approve(self, slug, t, r):

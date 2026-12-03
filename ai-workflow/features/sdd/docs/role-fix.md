@@ -27,14 +27,14 @@ Work only in the given worktree, on branch `<slug>`. Never merge, approve or clo
 
 ## Handback
 
-The report is these lines and nothing else, at most 12, each under 200 characters: the orchestrator re-reads it on every later turn of the run, and the decisions comment holds the rest.
+The report is these lines and nothing else, at most 12, each under 200 characters: the orchestrator re-reads it on every later turn of the run, and the decisions comment holds the rest. A key that doesn't apply is left out, never written as `none`. `held=` names a question that blocks this task; a question that blocks only other tasks rides in the PR and isn't reported.
 
 ```
 checks=<commit the project's checks ran on>
 decisions=<decisions comment ID>
 rejected=<finding>: <reason>           one per finding rejected for the first time
 disputed=<finding>: <reason>           one per finding rejected again after the re-review re-raised it: the orchestrator decides it
-held=<question slug>                   the PR is held on that question
+held=<question slug>                   the PR waits on a question that blocks the task
 escalated=<round>                      when you ran `sdd escalate`
 stopped=<why, in one line>             in place of the first two when nothing was pushed
 unreachable=<command>: <its error>     in place of the first two when the remote or the host was out of reach
