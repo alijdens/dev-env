@@ -146,7 +146,7 @@ A round after fixes follows `role-rereview.md`: it verifies the fixes and the hu
 
 ## Report
 
-List the findings grouped by check, most severe first, each with its severity (`low` to `critical`, the scale of the risk level below), its file and line, what's wrong and a concrete suggestion. A `low` one also says whether its fix stays within the lines it names (a test, a doc line, a guard): only then can a last round's lows land without a re-review. Flag a finding `hold` when it changes an accepted decision, breaks a principle or shows a criterion the code can't meet (`orchestrating.md`, "What the orchestrator doesn't decide"), and `other task` when what it asks for belongs to another task. Say explicitly which checks passed, and which couldn't be done (e.g. the task can't be found), instead of leaving them out.
+List the findings grouped by check, most severe first, each with its severity (`low` to `critical`, the scale of the risk level below), its file and line, what's wrong and a concrete suggestion. Flag a finding `hold` when it changes an accepted decision, breaks a principle or shows a criterion the code can't meet (`orchestrating.md`, "What the orchestrator doesn't decide"), and `other task` when what it asks for belongs to another task. Say explicitly which checks passed, and which couldn't be done (e.g. the task can't be found), instead of leaving them out.
 
 Name the areas the diff touches, the ones step 4 picked for `sdd checks --area`, or say that it fits none: they describe the diff, whatever areas the task or the PR names. A re-review names those of its fix range.
 
