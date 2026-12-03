@@ -1051,7 +1051,7 @@ class Driver:
     def triage_prompt(self, slug, step, cmd, log):
         return (f"A step of an orchestrated run failed and the driver can't tell why. Task {slug}, step {step}, command `{' '.join(cmd)}`; "
                 f"its output is in {log}. Look at the repository's state if you need to, change nothing, and reply with only one line: "
-                "retry (transient: running the step again will work), drop=<reason> (the task can't go on in this run), or "
+                "retry=<why it is transient> (running the step again will work), drop=<reason> (the task can't go on in this run), or "
                 "user=<what the user must do or decide>.")
 
     def approve(self, slug, t, r):
