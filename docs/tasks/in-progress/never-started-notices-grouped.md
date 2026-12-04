@@ -5,6 +5,7 @@ after: []
 arch: [2026-11-28-a-deterministic-driver-runs-orchestration]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-03T22:51:06-03:00 axel.lijdens@gmail.com 1a082c
 ---
 
 ## Goal
