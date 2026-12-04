@@ -1234,7 +1234,7 @@ def never_started(d):
     return [n["text"] for n in d.run["notices"] if n["blocking"] and " never started: " in n["text"]]
 
 
-def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with_a_notice_each_in_wait_the_ping_and_the_report(world):
+def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with_a_notice_for_the_one_to_act_on_and_all_in_the_ping_and_report(world):
     world.plan(("a",), ("x",), ("b", "--after", "x"), ("c", "--after", "b"))
     claim_on_main(world, "x")
     so.Store(str(world.tmp / "earlier")).write("run.json", {"pid": None, "finished": None, "tasks": {"x": {"pr": 7, "final": None}}})
@@ -1243,7 +1243,7 @@ def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with
     held = "prerequisite x belongs to run earlier (PR #7), whose driver isn't running: `sdd orchestrate start --detach --run earlier` resumes it"
     behind = "waits on b, which never started either"
     assert so.watch(d.store, 0, is_alive=lambda pid: False) == (so.WAIT_ENDED, [
-        "run state done", f"- b never started: {held}", f"- c never started: {behind}", "report: sdd orchestrate report --run state"])
+        "run state done", f"- b never started: {held}", "report: sdd orchestrate report --run state"])
     assert world.pings.sent == ["run done: 1 merged, 0 held, 2 never started"]
     assert f"## Never started\n- b: {held}\n- c: {behind}\n" in Path(d.store.file("report.md")).read_text()
 
@@ -1260,16 +1260,41 @@ def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_ho
     assert world.pings.sent == ["run done: 0 merged, 0 held, 1 never started"]
 
 
-@pytest.mark.parametrize("tasks, behaviours, settings, notices", [
-    ([("a",), ("b", "--after", "a")], lambda world: hands_back(world, "worker", "\nheld=q", before=lambda call: ask_q(Path(call.cwd))), {},
-     ["b never started: prerequisite a is held on question q"]),
-    ([("s", "--needs", "secret"), ("b", "--after", "s")], lambda world: {}, {}, ["b never started: prerequisite s is skipped: it needs secret"]),
-    ([("a",), ("c",)], lambda world: {}, {"budget": {"tasks": 1}}, ["c never started: the run's budget was spent before it started"]),
+def holds_on_q(world):
+    return hands_back(world, "worker", "\nheld=q", before=lambda call: ask_q(Path(call.cwd)))
+
+
+@pytest.mark.parametrize("prerequisite, behaviours, settings, reason", [
+    ("a", holds_on_q, {}, "prerequisite a is held on question q"),
+    ("a", lambda world: {"review": world.review(risk="high")}, {"merge": "medium"}, "prerequisite a is left to you in this run"),
+    ("a", lambda world: {"worker": lambda call: "Done! The PR is up."}, {}, "prerequisite a was dropped in this run"),
+    (("a", "--needs", "secret"), lambda world: {}, {}, "prerequisite a is skipped: it needs secret"),
 ])
-def test_a_task_behind_one_the_run_held_or_skipped_or_left_for_a_spent_budget_says_so(world, tasks, behaviours, settings, notices):
-    world.plan(*tasks)
+def test_a_task_behind_one_the_run_held_left_to_the_user_dropped_or_skipped_gets_a_notice_and_a_report_line_saying_so(
+        world, prerequisite, behaviours, settings, reason):
+    world.plan(prerequisite if isinstance(prerequisite, tuple) else (prerequisite,), ("b", "--after", "a"))
     world.runner.behaviours.update(behaviours(world))
-    assert never_started(world.drive(world.driver(**settings))) == notices
+    d = world.drive(world.driver(**settings))
+    assert never_started(d) == [f"b never started: {reason}"]
+    assert f"## Never started\n- b: {reason}\n" in Path(d.store.file("report.md")).read_text()
+
+
+def test_a_run_over_every_task_that_spends_its_budget_reports_the_tasks_it_never_started_without_a_notice_for_them(world):
+    world.plan(("a",), ("b",), ("c", "--after", "b"), ("d", "--after", "c"))
+    d = world.drive(world.driver(budget={"tasks": 1}))
+    assert world.final(d) == {"b": "merged"} and never_started(d) == []
+    spent = "the run's budget was spent before it started"
+    assert f"## Never started\n- a: {spent}\n- c: {spent}\n- d: waits on c, which never started either\n" in Path(d.store.file("report.md")).read_text()
+    assert world.pings.sent == ["run done: 1 merged, 0 held, 3 never started"]
+
+
+def test_tasks_behind_the_same_held_prerequisite_share_one_notice(world):
+    world.plan(("a",), ("b", "--after", "a"), ("c", "--after", "a"))
+    world.runner.behaviours.update(holds_on_q(world))
+    d = world.drive(world.driver())
+    assert never_started(d) == ["b, c never started: prerequisite a is held on question q"]
+    assert "## Never started\n- b: prerequisite a is held on question q\n- c: prerequisite a is held on question q\n" in Path(
+        d.store.file("report.md")).read_text()
 
 
 def test_a_run_over_every_task_reports_the_one_an_open_question_blocks_and_one_skipped_for_its_needs_only_as_skipped(world):
