@@ -19,7 +19,7 @@ Why: a planning session elsewhere must see the same task the worker builds, and 
 
 ## A run's scope is the user's, grown only by their command
 
-A run's task set is the user's: given at its start (named tasks, every startable task, or a target's closure, which follows re-planning of that target), and grown while it runs only by their `sdd orchestrate add`, which takes tasks in as the start command would have. Tasks planning adds to main during the run don't join it by themselves, so a run still ends; a session adds tasks only when the user asks, never to keep a run going. A run takes on only PRs of its own tasks, and applies to them the merge policy the user gave it.
+A run's task set is the user's: given at its start (named tasks, every startable task, or a target's closure, which follows re-planning of that target), and grown while it runs only by their `sdd orchestrate add`, which takes tasks in as the start command would have. Tasks planning adds to main during the run don't join it by themselves, so a run still ends; a session adds tasks only when the user asks, never to keep a run going. A run takes on only PRs of its own tasks, and applies to them the merge policy the user gave it. It ends once nothing of its own can move rather than wait on work it doesn't own, and says which of its tasks never started and what holds each, so the user learns what didn't happen and what would start it.
 
 Why: a parallel planning session kept adding tasks, so a run over "the ready tasks" never ended (2026-10-31); yet a task the user planned mid-run had to wait for the run to end or for another run. A run over 30 tasks with `--merge all` merged two PRs of another run started with `--merge none` (2026-11-27).
 
