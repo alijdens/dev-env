@@ -865,7 +865,7 @@ def test_a_question_that_blocks_only_a_later_task_rides_in_the_pr_and_holds_that
     world.plan(("a",), ("b", "--after", "a"))
     world.runner.behaviours.update(hands_back(world, role, "\nheld=q", before=lambda call: ask_q(Path(call.cwd), blocks="b")))
     d = world.drive(world.driver())
-    assert world.final(d) == {"a": "merged"} and world.pings.sent == ["run done: 1 merged, 0 held"]
+    assert world.final(d) == {"a": "merged"} and world.pings.sent == ["run done: 1 merged, 0 held, 1 never started"]
     assert "not_held=q: the agent reported a hold that names no open question blocking a" in d.run["tasks"]["a"]["report"]
     assert "## Questions raised during the run\n- q: Per key? (blocks b)" in Path(d.store.file("report.md")).read_text()
 
@@ -1226,6 +1226,48 @@ def test_a_target_another_run_has_is_left_to_it_and_pings_with_the_resume_comman
     assert len(world.pings.sent) == 1
 
 
+def claim_on_main(world, slug):
+    world.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+
+
+def never_started(d):
+    return [n["text"] for n in d.run["notices"] if n["blocking"] and " never started: " in n["text"]]
+
+
+def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with_a_notice_each_in_wait_the_ping_and_the_report(world):
+    world.plan(("a",), ("x",), ("b", "--after", "x"), ("c", "--after", "b"))
+    claim_on_main(world, "x")
+    so.Store(str(world.tmp / "earlier")).write("run.json", {"pid": None, "finished": None, "tasks": {"x": {"pr": 7, "final": None}}})
+    d = world.drive(world.driver(slugs=["a", "b", "c"]))
+    assert world.final(d) == {"a": "merged"}
+    held = "prerequisite x belongs to run earlier (PR #7), whose driver isn't running: `sdd orchestrate start --detach --run earlier` resumes it"
+    behind = "waits on b, which never started either"
+    assert so.watch(d.store, 0, is_alive=lambda pid: False) == (so.WAIT_ENDED, [
+        "run state done", f"- b never started: {held}", f"- c never started: {behind}", "report: sdd orchestrate report --run state"])
+    assert world.pings.sent == ["run done: 1 merged, 0 held, 2 never started"]
+    assert f"## Never started\n- b: {held}\n- c: {behind}\n" in Path(d.store.file("report.md")).read_text()
+
+
+@pytest.mark.parametrize("setup, slugs, notices", [
+    (lambda world: world.plan(("p",), ("b", "--after", "p")), ["b"], ["b never started: prerequisite p isn't in this run"]),
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t")), ["t"],
+     ["t never started: it is in-progress outside any run on this machine: this run leaves it to whoever has it"]),
+])
+def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_holds_it(world, setup, slugs, notices):
+    setup(world)
+    d = world.drive(world.driver(slugs=slugs))
+    assert world.runner.roles() == [] and never_started(d) == notices
+    assert world.pings.sent == ["run done: 0 merged, 0 held, 1 never started"]
+
+
+def test_a_run_over_every_task_reports_the_one_an_open_question_blocks_and_one_skipped_for_its_needs_only_as_skipped(world):
+    world.plan(("a",), ("c",), ("s", "--needs", "secret"))
+    world.on_main(ask_q, "ask q")
+    d = world.drive(world.driver())
+    assert world.final(d) == {"c": "merged"} and never_started(d) == ["a never started: question q"]
+    assert "## Skipped for their needs\n- s: needs secret\n\n## Never started\n- a: question q\n" in Path(d.store.file("report.md")).read_text()
+
+
 def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_review(world, monkeypatch, capsys):
     world.plan(("a",))
     world.runner.behaviours["fix"] = world.fix()
@@ -1505,6 +1547,7 @@ def test_stop_lets_the_running_agent_finish_and_ends_the_run_without_a_next_step
     assert world.runner.roles() == ["worker"]
     assert d.run["finished"]["how"] == "stopped"
     assert d.run["tasks"]["a"]["final"]["state"] == "user"
+    assert never_started(d) == []  # b: the user ended the run
 
 
 def test_a_branch_that_conflicts_with_main_goes_to_a_fix_worker_before_it_merges(world):

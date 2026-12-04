@@ -476,10 +476,10 @@ class Driver:
     def save(self):
         self.store.write("run.json", self.run)
 
-    def notice(self, text, slug=None, blocking=False):
+    def notice(self, text, slug=None, blocking=False, ping=None):
         self.run["notices"].append({"at": self.clock(), "text": text, "slug": slug, "blocking": blocking})
         del self.run["notices"][:-200]
-        if blocking:
+        if blocking if ping is None else ping:
             self.notifier.ping(text)
 
     def new_task(self, slug, wt):
@@ -747,12 +747,12 @@ class Driver:
                 info["paused"] = f"grew by {len(added)} tasks since the start: paused until `sdd orchestrate continue --run {self.name} {target}`"
                 self.notice(f"target {target} {info['paused']}", blocking=True)
 
-    def held_outside(self, target, task):
-        """Who has a target that is in progress outside this run, and how it goes on; blocking when only the
+    def held_outside(self, slug, task):
+        """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again."""
         base = os.path.dirname(self.store.dir)
         for name, state in unfinished_states(base):
-            t = (state.get("tasks") or {}).get(target)
+            t = (state.get("tasks") or {}).get(slug)
             if not t or t.get("final"):
                 continue
             where = (f"run {name}" if name else "an unnamed run") + (f" (PR #{t['pr']})" if t.get("pr") else "")
@@ -1451,7 +1451,7 @@ class Driver:
         return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
                 "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
                 "conflicts": conflicts, "new_on_main": new_on_main, "add_new_on_main": add_new, "blocking_questions": blockers["blockers"], "raised_questions": [q for q in raised if q["state"] == "open"],
-                "notices": self.run["notices"][-50:]}
+                "never_started": self.run.get("never_started") or {}, "notices": self.run["notices"][-50:]}
 
     def timing(self, t):
         """Seconds since the run picked the task up: its agents' by role, those it waited on the user (held, or left to them
@@ -1503,7 +1503,56 @@ class Driver:
             return False
         if movable or self.pick():
             return False
+        self.report_never_started()
         return self.end("done")
+
+    def report_never_started(self):
+        """One blocking notice per task of the list the run never started, with what holds it: the run ends rather than wait
+        on work it doesn't own (adr: 2026-11-28-a-deterministic-driver-runs-orchestration). The end's ping counts them.
+        A run with targets has no list: its targets' notices say what holds them."""
+        allowed = self.run["allowed"] or []
+        waits = {slug: why for slug, _, why in self.candidates()}
+        unstarted = [s for s in allowed if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
+        never = {}
+        for s in unstarted:
+            if (waits.get(s) or "").startswith("needs "):
+                continue  # the report's own section
+            info = self.list.get(s)
+            if not info:
+                never[s] = ["it isn't a task on main any more"]
+                continue
+            if info["state"] == "in-progress":
+                never[s] = [f"it {self.held_outside(s, info)['text']}"]
+                continue
+            reasons = []
+            with contextlib.suppress(Failure):
+                reasons += sdd_json(self.orch, "ready", "--for", s)["stuck"].get(s, [])
+            for p in info["after"]:
+                pre, t = self.list.get(p), self.run["tasks"].get(p)
+                if not pre or pre["state"] == "done":
+                    continue  # an unknown one is in `stuck`
+                if p in unstarted:
+                    reasons.append(f"prerequisite {p} is skipped: it {waits[p]}" if (waits.get(p) or "").startswith("needs ")
+                                   else f"waits on {p}, which never started either")
+                elif t and t["held"]:
+                    reasons.append(f"prerequisite {p} is held on question {t['held']}")
+                elif t and t["final"] and t["final"]["state"] != "taken":
+                    words = {"user": "is left to you", "dropped": "was dropped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
+                    reasons.append(f"prerequisite {p} {words} in this run")
+                elif pre["state"] == "in-progress":
+                    reasons.append(f"prerequisite {p} {self.held_outside(p, pre)['text']}")
+                else:
+                    reasons.append(f"prerequisite {p} isn't in this run")
+            if s in self.run.get("obstructed", {}):
+                reasons.append(f"waits for you: {self.run['obstructed'][s]}")
+            if s in self.run.get("skipped", {}):
+                reasons.append(f"skipped: {self.run['skipped'][s]}")
+            if not reasons:
+                reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
+            never[s] = reasons
+        self.run["never_started"] = never
+        for s, reasons in never.items():
+            self.notice(f"{s} never started: {'; '.join(reasons)}", slug=s, blocking=True, ping=False)
 
     def end(self, how):
         self.run["finished"] = {"at": self.clock(), "how": how}
@@ -1514,7 +1563,9 @@ class Driver:
         self.store.write("status.json", status)
         self.save()
         git(self.repo, "worktree", "remove", "--force", self.orch, check=False)
-        self.notifier.ping(f"run {how}: {sum(1 for d in status['done'] if d['state'] == 'merged')} merged, {len(status['held'])} held")
+        never = len(status["never_started"])
+        self.notifier.ping(f"run {how}: {sum(1 for d in status['done'] if d['state'] == 'merged')} merged, {len(status['held'])} held"
+                           + (f", {never} never started" if never else ""))
         return True
 
     def loop(self):
@@ -1546,6 +1597,8 @@ def report(status, escalations):
     skipped = [q for q in status["queue"] if q["waits"].startswith("needs")]
     if skipped:
         lines += ["", "## Skipped for their needs", *[f"- {q['slug']}: {q['waits']}" for q in skipped]]
+    if status.get("never_started"):
+        lines += ["", "## Never started", *[f"- {s}: {'; '.join(reasons)}" for s, reasons in status["never_started"].items()]]
     if status.get("new_on_main"):
         lines += ["", "## New on main since the run started"]
         if status.get("add_new_on_main"):
