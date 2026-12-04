@@ -1260,6 +1260,18 @@ def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_ho
     assert world.pings.sent == ["run done: 0 merged, 0 held, 1 never started"]
 
 
+@pytest.mark.parametrize("tasks, behaviours, settings, notices", [
+    ([("a",), ("b", "--after", "a")], lambda world: hands_back(world, "worker", "\nheld=q", before=lambda call: ask_q(Path(call.cwd))), {},
+     ["b never started: prerequisite a is held on question q"]),
+    ([("s", "--needs", "secret"), ("b", "--after", "s")], lambda world: {}, {}, ["b never started: prerequisite s is skipped: it needs secret"]),
+    ([("a",), ("c",)], lambda world: {}, {"budget": {"tasks": 1}}, ["c never started: the run's budget was spent before it started"]),
+])
+def test_a_task_behind_one_the_run_held_or_skipped_or_left_for_a_spent_budget_says_so(world, tasks, behaviours, settings, notices):
+    world.plan(*tasks)
+    world.runner.behaviours.update(behaviours(world))
+    assert never_started(world.drive(world.driver(**settings))) == notices
+
+
 def test_a_run_over_every_task_reports_the_one_an_open_question_blocks_and_one_skipped_for_its_needs_only_as_skipped(world):
     world.plan(("a",), ("c",), ("s", "--needs", "secret"))
     world.on_main(ask_q, "ask q")
