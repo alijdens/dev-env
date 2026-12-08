@@ -283,11 +283,25 @@ class World:
 
     def open_pr(self, call, held=None):
         """A worker: claims the task on main, builds it on its branch, opens the PR."""
+        self.claim_and_branch(call)
+        return self.push_pr(call, held)
+
+    def claim_and_branch(self, call):
+        """A worker's first half: claims the task on main and branches from main, as `sdd start --branch` does."""
         slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
         self.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+        git("fetch", "-q", "origin", cwd=call.cwd)
+        git("checkout", "-q", "-b", slug, "origin/main", cwd=call.cwd)
+
+    def runs_on(self, call):
+        """A worker that claimed and branched and is still at work: `finish_running_worker` ends it."""
+        self.claim_and_branch(call)
+        return "RUNNING"
+
+    def push_pr(self, call, held=None):
+        """A worker's second half: builds the task on its branch, pushes it and opens the PR."""
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
         wt = call.cwd
-        git("fetch", "-q", "origin", cwd=wt)
-        git("checkout", "-q", "-b", slug, "origin/main", cwd=wt)
         (Path(wt) / f"{slug}.txt").write_text(f"{slug}\n")
         done = Path(wt) / "docs/tasks/done/2026-01-01"
         done.mkdir(parents=True, exist_ok=True)
@@ -587,7 +601,7 @@ def stops_for_re_planning(world, slug, leave=None):
 
 def finish_running_worker(world, d, slug, call):
     agent = d.run["tasks"][slug]["agent"]
-    report = world.open_pr(call)
+    report = world.push_pr(call)
     with open(agent["log"], "a") as f:
         f.write(json.dumps({"type": "result", "result": report}) + "\n")
     world.runner.running.discard(agent["pid"])
@@ -620,7 +634,7 @@ def test_a_task_released_on_main_while_in_flight_stays_dropped_until_its_prerequ
         move_on_main(world, "c", "todo", "in-progress")
         return "RUNNING"
 
-    world.runner.behaviours["worker"] = [lambda call: "RUNNING", claims, world.open_pr]
+    world.runner.behaviours["worker"] = [world.runs_on, claims, world.open_pr]
     d = world.driver(concurrency=2)
     for _ in range(2):  # the second refresh sees c claimed
         d.tick()
@@ -639,7 +653,7 @@ def test_a_task_released_on_main_while_in_flight_stays_dropped_until_its_prerequ
 
 def test_a_dropped_task_whose_worktree_kept_uncommitted_work_waits_for_the_user_to_clear_it_and_is_then_taken_again(world):
     world.plan(("a",), ("c",))
-    world.runner.behaviours["worker"] = [lambda call: "RUNNING", stops_for_re_planning(world, "c", leave="half done\n"), world.open_pr]
+    world.runner.behaviours["worker"] = [world.runs_on, stops_for_re_planning(world, "c", leave="half done\n"), world.open_pr]
     d = world.driver(concurrency=2)
     d.tick()
     world.clock.t += 1
@@ -1402,6 +1416,71 @@ def test_a_task_changed_on_main_reaches_its_next_fix_worker_but_its_own_claim_do
     world.drive(d)
     fix = next(c for c in world.runner.calls if c.role == "fix")
     assert "task changed on main (docs/tasks/in-progress/a.md): fetch and implement against it" in fix.prompt
+
+
+def change_spec(world, *specs):
+    def change(p):
+        for spec in specs:
+            path = p / f"docs/specs/{spec}.md"
+            path.write_text(path.read_text() + "\n- Also log it.\n")
+    world.on_main(change, f"change {', '.join(specs)}")
+
+
+def changed_notices(d):
+    return [n for n in d.run["notices"] if "changed on main" in n["text"]]
+
+
+def test_a_spec_change_merged_before_the_claim_and_first_seen_with_it_sends_no_fix_round(world):
+    world.on_main(lambda p: sdd("spec", "store", "--title", "Store", cwd=p))
+    world.plan(("a", "--spec", "store"))
+
+    def worker(call):  # another task's PR changed the spec and merged just before this claim
+        change_spec(world, "store")
+        return world.runs_on(call)
+
+    world.runner.behaviours.update(worker=worker, fix=world.fix())
+    d = world.driver()
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # sees the claim and the change while the worker is still at work, its branch not pushed
+    finish_running_worker(world, d, "a", world.runner.calls[0])
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review"] and world.final(d) == {"a": "merged"}
+    assert changed_notices(d) == []
+
+
+def test_a_spec_change_merged_while_the_worker_had_not_pushed_reaches_the_fix_round_after_its_pr(world):
+    world.on_main(lambda p: sdd("spec", "store", "--title", "Store", cwd=p))
+    world.plan(("a", "--spec", "store"))
+    world.runner.behaviours.update(worker=world.runs_on, fix=world.fix())
+    d = world.driver(merge="none")
+    d.tick()
+    change_spec(world, "store")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # sees the claim and the change, before the branch is pushed
+    finish_running_worker(world, d, "a", world.runner.calls[0])
+    world.drive(d)
+    assert world.runner.roles()[:2] == ["worker", "fix"]
+    assert "task changed on main (docs/specs/store.md): fetch and implement against it" in world.runner.calls[1].prompt
+    assert [n["text"] for n in changed_notices(d)] == ["a: its task or spec changed on main; a fix worker gets the change"]
+
+
+def test_a_fix_round_names_only_the_changed_files_the_branch_does_not_have(world):
+    world.on_main(lambda p: (sdd("spec", "s1", "--title", "S1", cwd=p), sdd("spec", "s2", "--title", "S2", cwd=p)))
+    world.plan(("a", "--spec", "s1", "--spec", "s2"))
+
+    def worker(call):
+        change_spec(world, "s1")
+        return world.open_pr(call)
+
+    world.runner.behaviours.update(worker=worker, fix=world.fix())
+    d = world.driver(merge="none")
+    d.tick()
+    change_spec(world, "s2")  # after the push: the branch has s1's change, not this one
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)  # its first refresh sees both changes
+    fix = world.runner.calls[1]
+    assert fix.role == "fix" and "task changed on main (docs/specs/s2.md): fetch and implement against it" in fix.prompt
 
 
 def test_a_disputed_finding_is_decided_before_the_re_review_and_both_sides_hear_of_it(world):
