@@ -486,7 +486,7 @@ class Driver:
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
                 "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
                 "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
-                "held_since": None, "user_seconds": 0}
+                "held_since": None, "user_seconds": 0, "changed_on_main": {}}
         self.run["tasks"][slug] = task
         return task
 
@@ -670,14 +670,14 @@ class Driver:
             elif why != old:
                 self.obstruct(slug, why)
         for slug, t in list(self.tasks()):
-            self.check_task_on_main(slug, t, changed, rel)
+            self.check_task_on_main(slug, t, changed, rel, new)
         for t in self.run["tasks"].values():
             if t["final"] or t["held"]:
                 self.release_owner(t)
         self.take_reworks()
         self.check_targets()
 
-    def check_task_on_main(self, slug, t, changed, rel):
+    def check_task_on_main(self, slug, t, changed, rel, main):
         info = self.list.get(slug)
         if info and info["state"] == "in-progress":
             t["seen_in_progress"] = True
@@ -691,10 +691,10 @@ class Driver:
             self.drop(slug, f"it gained unfinished prerequisites on main ({', '.join(unmet)}): that is re-planning")
             return
         mine = {f"{rel}/tasks/in-progress/{slug}.md"} | {f"{rel}/specs/{s}.md" for s in info["spec"]}
-        touched = sorted(mine & set(changed))
-        if touched:
-            t["inbox"].append(f"task changed on main ({', '.join(touched)}): fetch and implement against it")
-            self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
+        # Whether the branch has a change is known only once the worker has pushed it: `forward_changes` decides at dispatch.
+        changes = t.setdefault("changed_on_main", {})
+        for path in mine & set(changed):
+            changes[path] = git(self.orch, "log", "-1", "--format=%H", main, "--", path, check=False).stdout.strip()
         q = t["held"]
         if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
             taken = self.take_owner(slug, f"held on {q}, now answered")
@@ -713,6 +713,21 @@ class Driver:
 
     def answer_line(self, q):
         return f"held question {q} is answered on main: its Answer section (`sdd show {q}` names the file) is the decision to apply"
+
+    def forward_changes(self, slug, t):
+        """Sends a fix worker the changes on main to the task's file and specs that the PR's head doesn't have: a change
+        merged before the branch started is in it already, and a fix round for it finds nothing to do (2026-12-07).
+        By commit, not by content: a task may change a spec it links. Once sent, a change is an inbox line."""
+        changes = t.get("changed_on_main")
+        if not changes:
+            return
+        t["changed_on_main"] = {}
+        # A worker's push updates the ref here without a fetch; when git can't tell (no branch, no commit), the change is sent.
+        missing = sorted(path for path, commit in changes.items()
+                         if git(self.orch, "merge-base", "--is-ancestor", commit, f"{REMOTE}/{slug}", check=False).returncode != 0)
+        if missing:
+            t["inbox"].append(f"task changed on main ({', '.join(missing)}): fetch and implement against it")
+            self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
 
     def check_targets(self):
         for target, info in self.run["targets"].items():
@@ -1030,6 +1045,7 @@ class Driver:
             model = self.model("light" if light else "default")
             self.dispatch(slug, "worker", f"Follow {self.docs}/role-worker.md. Task {slug}, worktree {cwd}.{claimed}", cwd, model=model)
             return
+        self.forward_changes(slug, t)
         r = sdd_json(self.orch, "round", slug, "--pr", str(t["pr"]))
         if t["disputed"]:
             reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
