@@ -5,6 +5,7 @@ after: []
 arch: [2026-11-23-agents-get-role-files-and-report-in-lines]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-08T14:50:45-03:00 axel.lijdens@gmail.com cdcdef
 ---
 
 ## Goal
