@@ -27,6 +27,12 @@ Why: a parallel planning session kept adding tasks, so a run over "the ready tas
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
 
+## A fix round resolves a conflict with main it finds
+
+Every fix round, whatever its findings, merges main when the branch conflicts with it and resolves the conflict, and the re-review reviews that resolution. A branch only behind main isn't merged for this.
+
+Why: on 2026-12-07 (run `all-4`), a PR conflicted with main after another task's PR landed; the two fix agents sent to it for a spec change saw the conflict and left it, as their findings didn't need it, so the run learned of it only when the host turned the merge back, one fix round and one re-review later.
+
 ## Limits
 
 At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task. A fix round that finds the findings in its prompt need no change ends the round, and isn't a failed attempt.
