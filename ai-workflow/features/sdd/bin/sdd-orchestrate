@@ -768,7 +768,9 @@ class Driver:
 
     # --- agents ------------------------------------------------------------------------------
 
-    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None):
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None):
+        """`prompt_only` is the branch's head when the round has only findings that came in the prompt: what a
+        `noop=` report is checked against."""
         t = self.run["tasks"][slug]
         session = resume or str(uuid.uuid4())
         key = f"{role}:{rnd}" if rnd is not None else role
@@ -780,7 +782,7 @@ class Driver:
                                 session=None if resume else session, resume=resume)
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
-                      "probe_base": probe_base, "carried": carried or {}}
+                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
 
@@ -861,7 +863,7 @@ class Driver:
         if t["attempts"][key] > UNREACHABLE_REDOS:
             self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
             return
-        t["redo"] = {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried")}
+        t["redo"] = {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only")}
         self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
         self.unreachable(Unreachable([agent["role"]], why))
         self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
@@ -946,10 +948,35 @@ class Driver:
         if first(report, "stopped") and not first(report, "checks"):
             self.failed_attempt(slug, t, agent, f"stopped: {first(report, 'stopped')}")
             return
+        noop = first(report, "noop")
+        if noop is not None:
+            refused = self.noop_refused(slug, t, agent)
+            if refused:
+                self.failed_attempt(slug, t, agent, f"reported noop={noop}, but {refused}")
+                return
+            # What the round carried is done with: the agent decided it needs no change.
+            t["report"].append(f"noop={noop}")
+            self.notice(f"{slug}: the fix agent found the findings in its prompt need no change: {noop}", slug=slug)
+            return
         t["checks"] = first(report, "checks")
         t["session"] = agent["session"]
         t["disputed"] = values(report, "disputed")
         self.after_work(slug, t, report)
+
+    @staticmethod
+    def noop_refused(slug, t, agent):
+        """Why a fix agent's `noop=` doesn't end its round, or None when it does."""
+        start = agent.get("prompt_only")
+        if not start:
+            return "the round wasn't one of findings that came in the prompt alone"
+        carried = (agent.get("carried") or {}).get("for_fix", [])
+        # A hold must hold the PR, and a judge decided its finding needs a fix.
+        if any(line.startswith("hold=") or (line.startswith("decision=") and re.search(r":\s*fix\s*:", line)) for line in carried):
+            return "the round carried a hold or a judge's fix decision"
+        heads = {git(t["worktree"], "rev-parse", ref, check=False).stdout.strip() for ref in ("HEAD", f"{REMOTE}/{slug}")}
+        if heads != {start}:
+            return f"the branch's head moved from {start[:12]}"
+        return None
 
     handle_final_fix = handle_fix
 
@@ -994,7 +1021,7 @@ class Driver:
         redo = t.pop("redo", None)
         if redo:
             self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"],
-                          carried=redo.get("carried"))
+                          carried=redo.get("carried"), prompt_only=redo.get("prompt_only"))
             return
         cwd = t["worktree"]
         if not t["pr"]:
@@ -1020,7 +1047,9 @@ class Driver:
             prompt = (f"Follow {self.docs}/role-fix.md (\"A finding that comes in the prompt\"). Task {slug}, worktree {cwd}, PR {t['pr']}, "
                       f"round: {r['round']}, reviews: {r.get('reviews', '')}" + (f", decisions: {r['decisions']}" if r.get("decisions") else "") +
                       ".\n" + "\n".join(lines))
-            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
+            head = git(cwd, "rev-parse", f"{REMOTE}/{slug}", check=False).stdout.strip()
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried,
+                          prompt_only=head or None)
             return
         extra, carried = "", {}
         if nxt in ("fix", "final-fix") and (t["inbox"] or t["for_fix"]):
