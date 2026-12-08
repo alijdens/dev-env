@@ -1549,6 +1549,21 @@ def test_a_noop_from_a_round_it_doesnt_fit_is_a_failed_attempt_and_the_next_fix_
     assert "noop=the check passes on the branch's head" not in holder["d"].run["tasks"]["a"]["report"]
 
 
+def test_a_noop_from_a_round_that_carried_a_judges_fix_decision_is_a_failed_attempt(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(
+        review=[world.review("0/0/1/0", risk="medium")],
+        fix=[world.fix(extra="\ndisputed=f1: the cache is per process, not shared"), noop(world), world.fix()],
+        judge=lambda call: "decision=f1: fix: the cache is shared through redis",
+        rereview=world.review())
+    d = world.driver()
+    world.drive(d)
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "fix", "rereview"]
+    assert world.runner.calls[6].prompt == world.runner.calls[5].prompt
+    [notice] = noop_notices(d)
+    assert "but the round carried a hold or a judge's fix decision" in notice
+
+
 def test_a_prompt_only_round_that_stopped_on_the_network_keeps_its_kind_when_run_again(world):
     world.plan(("a",))
     holder = {}
