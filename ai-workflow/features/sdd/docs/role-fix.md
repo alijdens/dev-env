@@ -19,7 +19,7 @@ You apply one round's review findings to a PR that is already open. The task is 
 
 **A hold.** When the prompt says to hold the PR on a finding: apply the findings that don't depend on it, record the decision as a question with `sdd ask <question> --title "..." --task <slug> --blocks <slug>` on the branch (Question and Context per `overview.md`, "Questions"), push, post the decisions, and mark the PR draft with a comment naming the question.
 
-**A finding that comes in the prompt** rather than in a review (a held question's answer, a failed check, a task changed on main, a conflict with main): read `sdd brief <slug>` and the PR description in place of `--fix`, name the round's last review in the decisions' `review=` and add `source=prompt` to the marker, so `sdd round` sends the fix to a review even when that review found nothing. When the PR has no review yet, post no decisions comment: the first review covers the fix. When such findings come with a round's review (the prompt says to apply them too), do both in one fix: read what the round needs as for any review (Read, above: `--fix`, or only the review when resumed), answer the review in the decisions as usual and add `source=prompt` to its marker.
+**A finding that comes in the prompt** rather than in a review (a held question's answer, a failed check, a task changed on main, a conflict with main): read `sdd brief <slug>` and the PR description in place of `--fix`, name the round's last review in the decisions' `review=` and add `source=prompt` to the marker, so `sdd round` sends the fix to a review even when that review found nothing. When the PR has no review yet, post no decisions comment: the first review covers the fix. When such findings come with a round's review (the prompt says to apply them too), do both in one fix: read what the round needs as for any review (Read, above: `--fix`, or only the review when resumed), answer the review in the decisions as usual and add `source=prompt` to its marker. When the prompt's findings are all there is and none needs a change (the branch has it already, the check passes now), push nothing, post no decisions comment, and report `noop=` with `checks=` naming the branch's head, unchanged. A round that answers a review never reports `noop=`: it rejects what needs no change in its decisions, as step 1 says. Nor does one with a `hold=` line (it holds the PR, as "A hold" says) or a judge's `decision=` line (it is applied).
 
 ## Rules
 
@@ -36,7 +36,8 @@ rejected=<finding>: <reason>           one per finding rejected for the first ti
 disputed=<finding>: <reason>           one per finding rejected again after the re-review re-raised it: the orchestrator decides it
 held=<question slug>                   the PR waits on a question that blocks the task
 escalated=<round>                      when you ran `sdd escalate`
-stopped=<why, in one line>             in place of the first two when nothing was pushed
+noop=<why, in one line>                with checks= alone: the prompt's findings, the round's only ones, need no change
+stopped=<why, in one line>             in place of the first two when you couldn't do the round
 unreachable=<command>: <its error>     in place of the first two when the remote or the host was out of reach
 failed=<step>: <reason>                one per step that failed
 ```

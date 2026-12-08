@@ -29,4 +29,6 @@ The merge policy says up to which risk a reviewed PR merges unattended; above it
 
 ## Limits
 
-At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task.
+At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task. A fix round that finds the findings in its prompt need no change ends the round, and isn't a failed attempt.
+
+Why: on 2026-12-07 (run `all-4`), two fix agents each found that a "task changed on main" round for a change the branch already had needed nothing, and two such stops dropped the task, blocking five dependents.
