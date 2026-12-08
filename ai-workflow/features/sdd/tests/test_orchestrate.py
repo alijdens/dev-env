@@ -1475,6 +1475,91 @@ def test_a_fix_attempt_that_fails_hands_its_lines_to_the_next(world):
     assert all("hold=f1: whether to drop the old API" in c.prompt.splitlines() for c in world.runner.calls[2:])
 
 
+FAILED_CHECK = "a check the repo requires failed (lint): read its output on the PR and fix the cause"
+
+
+def review_then_inbox(world, d, findings="0/0/0/0", extra=""):
+    """A review whose round gets a finding in the prompt meanwhile: with no findings of its own, a prompt-only round."""
+    def reviewer(call):
+        text = world.review(findings, risk="medium", extra=extra)(call)
+        d().run["tasks"]["a"]["inbox"].append(FAILED_CHECK)
+        return text
+    return reviewer
+
+
+def noop(world, d=None, push=False, inbox=None):
+    """A fix agent that reports its prompt's findings need no change; `push` has it push a commit anyway, `inbox` puts a
+    finding in the task's inbox for the next round."""
+    def fixer(call):
+        if push:
+            (Path(call.cwd) / "noop.txt").write_text("x\n")
+            git("add", "-A", cwd=call.cwd)
+            git("commit", "-q", "-m", "x", cwd=call.cwd)
+            git("push", "-q", "origin", "HEAD", cwd=call.cwd)
+        if inbox:
+            d().run["tasks"]["a"]["inbox"].append(inbox)
+        return f"checks={git('rev-parse', 'HEAD', cwd=call.cwd)}\nnoop=the check passes on the branch's head"
+    return fixer
+
+
+def noop_notices(d):
+    return [n["text"] for n in d.run["notices"] if "noop=" in n["text"] or "need no change" in n["text"]]
+
+
+def test_prompt_only_fix_rounds_that_report_noop_twice_end_their_rounds_and_the_pr_goes_on(world):
+    world.plan(("a",))
+    holder = {}
+    d = lambda: holder["d"]  # noqa: E731
+    world.runner.behaviours.update(review=[review_then_inbox(world, d)], fix=[noop(world, d, inbox="a second failed check"), noop(world)])
+    holder["d"] = world.driver()
+    world.drive(holder["d"])
+    assert world.runner.roles() == ["worker", "review", "fix", "fix"]
+    assert "a second failed check" in world.runner.calls[3].prompt.splitlines()
+    assert world.final(holder["d"]) == {"a": "merged"}
+    assert holder["d"].run["tasks"]["a"]["report"].count("noop=the check passes on the branch's head") == 2
+    assert noop_notices(holder["d"]) == ["a: the fix agent found the findings in its prompt need no change: the check passes on the branch's head"] * 2
+
+
+def test_a_fix_agent_that_stops_twice_still_drops_the_task(world):
+    world.plan(("a",))
+    holder = {}
+    world.runner.behaviours.update(review=[review_then_inbox(world, lambda: holder["d"])], fix=lambda call: "stopped=nothing to do")
+    holder["d"] = world.driver()
+    world.drive(holder["d"])
+    assert world.runner.roles() == ["worker", "review", "fix", "fix"]
+    assert holder["d"].run["tasks"]["a"]["final"]["reason"] == "the fix agent stopped: nothing to do, twice"
+
+
+@pytest.mark.parametrize("findings, extra, push, why", [
+    ("0/0/1/0", "", False, "the round wasn't one of findings that came in the prompt alone"),
+    ("0/0/0/0", "\nhold=f1: whether to drop the old API", False, "the round carried a hold or a judge's fix decision"),
+    ("0/0/0/0", "", True, "the branch's head moved from "),
+])
+def test_a_noop_from_a_round_it_doesnt_fit_is_a_failed_attempt_and_the_next_fix_gets_the_lines_again(world, findings, extra, push, why):
+    world.plan(("a",))
+    holder = {}
+    world.runner.behaviours.update(review=[review_then_inbox(world, lambda: holder["d"], findings, extra)], fix=[noop(world, push=push), world.fix()])
+    holder["d"] = world.driver()
+    world.drive(holder["d"])
+    assert world.runner.roles() == ["worker", "review", "fix", "fix", "rereview"]
+    first, again = world.runner.calls[2:4]
+    assert again.prompt == first.prompt and FAILED_CHECK in again.prompt.splitlines()
+    [notice] = noop_notices(holder["d"])
+    assert notice.startswith("a: the fix agent reported noop=the check passes on the branch's head, but " + why)
+    assert "noop=the check passes on the branch's head" not in holder["d"].run["tasks"]["a"]["report"]
+
+
+def test_a_prompt_only_round_that_stopped_on_the_network_keeps_its_kind_when_run_again(world):
+    world.plan(("a",))
+    holder = {}
+    world.runner.behaviours.update(review=[review_then_inbox(world, lambda: holder["d"])],
+                                   fix=[lambda call: "unreachable=git fetch: Could not resolve host: github.com", noop(world)])
+    holder["d"] = world.driver()
+    world.drive(holder["d"])
+    assert world.runner.roles() == ["worker", "review", "fix", "fix"]
+    assert world.final(holder["d"]) == {"a": "merged"}
+
+
 def test_a_step_that_fails_unexpectedly_goes_to_triage_which_can_drop_the_task(world):
     world.plan(("a",))
 
