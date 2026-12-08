@@ -13,9 +13,9 @@ An orchestrated run takes ready tasks end to end with agents (claim, implement, 
 
 ## A run applies the plan; the user changes it
 
-What the user changes mid-run (a task's criteria, an answer) goes to main before the worker hears of it, and the driver forwards it to the task's next fix worker. A change that adds a prerequisite or splits a task is re-planning: the task leaves the run and is reported. A worker never writes a changed definition into its own task file inside its PR.
+What the user changes mid-run (a task's criteria, an answer) goes to main before the worker hears of it, and the driver forwards it to the task's next fix worker, unless the task's branch already has it. A change that adds a prerequisite or splits a task is re-planning: the task leaves the run and is reported. A worker never writes a changed definition into its own task file inside its PR.
 
-Why: a planning session elsewhere must see the same task the worker builds, and a definition changed inside an implementation PR is invisible until it merges (2026-10-29: a PR changed a port another task implements, and that task's plan was fixed only after the merge).
+Why: a planning session elsewhere must see the same task the worker builds, and a definition changed inside an implementation PR is invisible until it merges (2026-10-29: a PR changed a port another task implements, and that task's plan was fixed only after the merge). A change the branch already has leaves a fix worker nothing to do (2026-12-07: a spec change merged just before a claim was sent to the task as a fix twice, and the task was dropped).
 
 ## A run's scope is the user's, grown only by their command
 
