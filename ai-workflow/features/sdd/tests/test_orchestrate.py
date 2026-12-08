@@ -1436,10 +1436,14 @@ def test_a_spec_change_merged_before_the_claim_and_first_seen_with_it_sends_no_f
 
     def worker(call):  # another task's PR changed the spec and merged just before this claim
         change_spec(world, "store")
-        return world.open_pr(call)
+        return world.runs_on(call)
 
     world.runner.behaviours.update(worker=worker, fix=world.fix())
     d = world.driver()
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # sees the claim and the change while the worker is still at work, its branch not pushed
+    finish_running_worker(world, d, "a", world.runner.calls[0])
     world.drive(d)
     assert world.runner.roles() == ["worker", "review"] and world.final(d) == {"a": "merged"}
     assert changed_notices(d) == []
