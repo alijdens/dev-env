@@ -12,17 +12,17 @@ description: >-
 - If the user gave a directory (e.g. `/sdd-planning ../foo-docs`), pass `--dir <directory>` on every `sdd` command. If it has no task layout yet, ask before creating it with `sdd --dir <directory> init`.
 - Otherwise `sdd root` must succeed. If the project isn't set up, stop and ask where the data should live (setting it up is the `sdd-setup-task-workflow` skill).
 
+## What to plan
+
+If the user named no feature, don't assume one: ask whether to plan something new or pick up a recorded idea, offering the ones ready to plan (`sdd/planning.md`, "Pick what to plan"). Read them where the session will plan: with `--dir` when the user gave a directory; otherwise, in shared mode, as main has them (`sdd --main ideas`), since the worktree below doesn't exist yet.
+
 ## Where to work
 
-A plan is built on main as everyone merged it (`sdd/planning.md`, "Start from main"), while the user's checkout may be behind, dirty, or on another branch. So in shared mode, unless the user gave a directory or asks to work in place, the session never works in the user's checkout: `git fetch origin`, create a worktree at `../<repo>-worktrees/plan-<feature slug>` on a branch `plan/<feature slug>` from `origin/main` (reuse the path if it exists and is clean; otherwise pick a fresh one), pass `--dir <worktree>/<data root>` on every `sdd` command, and read the code there too, so the design and the dry runs see the code as main has it. Don't pull, stash or switch branches in the user's working copy. Invoking this skill authorizes that worktree and its branch, nothing else. Say in one line where the session is working. Remove the worktree once the plan is merged; if the user leaves it unshipped, push the branch, say its name and leave the worktree in place.
+A plan is built on main as everyone merged it (`sdd/planning.md`, "Start from main"), while the user's checkout may be behind, dirty, or on another branch. So in shared mode, unless the user gave a directory or asks to work in place, the session never works in the user's checkout: once the feature is known, `git fetch origin`, create a worktree at `../<repo>-worktrees/plan-<feature slug>` on a branch `plan/<feature slug>` from `origin/main` (reuse the path if it exists and is clean; otherwise pick a fresh one), pass `--dir <worktree>/<data root>` on every `sdd` command, and read the code there too, so the design and the dry runs see the code as main has it. Don't pull, stash or switch branches in the user's working copy. Invoking this skill authorizes that worktree and its branch, nothing else. Say in one line where the session is working. Remove the worktree once the plan is merged; if the user leaves it unshipped, push the branch, say its name and leave the worktree in place.
 
 Working in place, `sdd stale` must pass first: it fails when the data root is behind `origin/main` or has uncommitted changes. `sdd stale --fix` syncs when nothing would be lost; if it keeps changes, ship or ask about them first. Never plan on a stale view.
 
 In local mode there is nothing to sync: work in place.
-
-## What to plan
-
-If the user named no feature, don't assume one: ask whether to plan something new or pick up a recorded idea, offering the ones ready to plan (`sdd/planning.md`, "Pick what to plan").
 
 ## Instructions
 
