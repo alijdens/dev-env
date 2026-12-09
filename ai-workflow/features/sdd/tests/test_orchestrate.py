@@ -615,11 +615,26 @@ def test_an_ended_named_or_target_run_drops_its_tasks_gone_from_main_and_fails_t
     world.drive(again)
     world.on_main(lambda p: os.remove(p / "docs/tasks/done/2026-01-01/b.md"), "drop b")
     store = Path(again.store.dir)
-    ended = {f: (store / f).read_text() for f in ("run.json", "report.md")}
+    (store / "control.json").write_text('{"pause": ["b"]}')
+    ended = {f: (store / f).read_text() for f in ("run.json", "report.md", "control.json")}
 
     with pytest.raises(SystemExit, match="none of run r's tasks is on main any more"):
         start_detached(world, monkeypatch, "--run", "r")
-    assert {f: (store / f).read_text() for f in ("run.json", "report.md")} == ended
+    assert {f: (store / f).read_text() for f in ("run.json", "report.md", "control.json")} == ended
+    assert not os.path.exists(again.orch)
+
+
+def test_an_ended_run_over_targets_isnt_started_again_over_the_slugs_it_was_also_given_once_its_targets_left_main(world, monkeypatch):
+    world.plan(("a",), ("b",))
+    start_detached(world, monkeypatch, "b", "--target", "a", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    assert world.final(first) == {"a": "merged"}
+    world.on_main(lambda p: os.remove(p / "docs/tasks/done/2026-01-01/a.md"), "drop a")
+
+    with pytest.raises(SystemExit, match="none of run r's tasks is on main any more"):
+        start_detached(world, monkeypatch, "--run", "r")
 
 
 def test_a_named_task_an_ended_run_held_is_taken_on_by_the_run_started_again_once_its_question_is_answered(world, monkeypatch):
