@@ -550,6 +550,7 @@ def test_an_ended_run_started_again_by_its_name_keeps_its_settings_and_tasks_unl
     assert world.final(first) == {"a": "merged", "b": "merged", "c": "merged"}
     store = Path(first.store.dir)
     report = (store / "report.md").read_text()
+    sdd("init", "--review-area", "web/ui", "--model-light", "opus", "--model-default", "opus", cwd=world.repo)  # the run's choices win over these
     capsys.readouterr()
 
     start_detached(world, monkeypatch, "--run", "r")
@@ -593,6 +594,32 @@ def test_an_ended_run_over_every_task_covers_every_task_again_and_those_added_to
     err = capsys.readouterr().err
     assert "run r drops what is no longer a task on main: x\n" in err
     assert "; over 2 tasks: every startable task, and those added to it; its report is now " in err
+
+
+@pytest.mark.parametrize("scope", [[], ["--target"]])
+def test_an_ended_named_or_target_run_drops_its_tasks_gone_from_main_and_fails_to_start_once_none_is_left(world, monkeypatch, capsys, scope):
+    world.plan(("a",), ("b",))
+    start_detached(world, monkeypatch, *scope, "a", "b", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    world.on_main(lambda p: os.remove(p / "docs/tasks/done/2026-01-01/a.md"), "drop a")
+    capsys.readouterr()
+
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert (again.settings["targets"], again.settings["slugs"]) == ((["b"], []) if scope else ([], ["b"]))
+    assert (list(again.run["targets"]), again.run["allowed"]) == ((["b"], None) if scope else ([], ["b"]))
+    assert "run r drops what is no longer a task on main: a\n" in capsys.readouterr().err
+    again.resume()
+    world.drive(again)
+    world.on_main(lambda p: os.remove(p / "docs/tasks/done/2026-01-01/b.md"), "drop b")
+    store = Path(again.store.dir)
+    ended = {f: (store / f).read_text() for f in ("run.json", "report.md")}
+
+    with pytest.raises(SystemExit, match="none of run r's tasks is on main any more"):
+        start_detached(world, monkeypatch, "--run", "r")
+    assert {f: (store / f).read_text() for f in ("run.json", "report.md")} == ended
 
 
 def test_a_named_task_an_ended_run_held_is_taken_on_by_the_run_started_again_once_its_question_is_answered(world, monkeypatch):

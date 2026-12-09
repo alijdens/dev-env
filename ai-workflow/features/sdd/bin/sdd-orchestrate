@@ -2015,7 +2015,7 @@ def cmd_start(args):
             os.remove(store.file("status.json"))
         if previous:
             print(restart_line(name, args, driver, keep_report(store)), file=sys.stderr)
-    port =free_port(args.ui_port) if args.ui_port else None
+    port = free_port(args.ui_port) if args.ui_port else None
     if args.ui_port and not port:
         print(f"progress page not served (ports {args.ui_port} to {args.ui_port + 19} are taken); `sdd orchestrate ui --run {name} --port N` serves it", file=sys.stderr)
     url = f"http://127.0.0.1:{port}/" if port else None
