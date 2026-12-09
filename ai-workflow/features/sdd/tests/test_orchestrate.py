@@ -1302,6 +1302,13 @@ def test_a_run_over_every_task_that_spends_its_budget_reports_the_tasks_it_never
     assert world.pings.sent == ["run done: 1 merged, 0 held, 3 never started"]
 
 
+def test_a_named_task_the_budget_kept_from_starting_is_reported_for_the_budget_not_for_its_needs(world):
+    world.plan(("a",), ("n", "--after", "a", "--needs", "user"))
+    d = world.drive(world.driver(slugs=["a", "n"], budget={"tasks": 1}))
+    assert world.final(d) == {"a": "merged"} and never_started(d) == []
+    assert "## Never started\n- n: the run's budget was spent before it started\n" in Path(d.store.file("report.md")).read_text()
+
+
 def test_tasks_behind_the_same_held_prerequisite_share_one_notice(world):
     world.plan(("a",), ("b", "--after", "a"), ("c", "--after", "a"))
     world.runner.behaviours.update(holds_on_q(world))

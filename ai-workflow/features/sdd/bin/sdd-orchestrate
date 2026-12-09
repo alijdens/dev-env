@@ -1561,6 +1561,7 @@ class Driver:
         waits = {slug: why for slug, _, why in self.candidates()}
         unstarted = [s for s in allowed if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
         never, idle = {}, {"the run's budget was spent before it started", "the run ended before it started"}
+        named = set(self.settings["slugs"]) | set(self.run.get("added", []))
         for s in unstarted:
             if (waits.get(s) or "").startswith("needs "):
                 continue  # the report's own section
@@ -1573,7 +1574,9 @@ class Driver:
                 continue
             reasons = []
             with contextlib.suppress(Failure):
-                reasons += sdd_json(self.orch, "ready", "--for", s)["stuck"].get(s, [])
+                stuck = sdd_json(self.orch, "ready", "--for", s)["stuck"].get(s, [])
+                # A task the user named or added runs whatever it needs (`candidates`), so its `needs` held nothing up.
+                reasons += [r for r in stuck if not (s in named and r.startswith("needs "))]
             for p in info["after"]:
                 pre, t = self.list.get(p), self.run["tasks"].get(p)
                 if not pre or pre["state"] == "done":
