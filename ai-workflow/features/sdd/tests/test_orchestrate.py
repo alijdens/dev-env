@@ -528,6 +528,90 @@ def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with
             so.main()
 
 
+def start_detached(world, monkeypatch, *argv):
+    """`sdd orchestrate start --detach` in the repo; the run's driver comes from `world.make_driver(RUN_R)`."""
+    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--ui-port", "0", *argv])
+    so.main()
+
+
+RUN_R = "repo/.git/sdd-orchestrate/r"
+
+
+def test_an_ended_run_started_again_by_its_name_keeps_its_settings_and_tasks_unless_flags_replace_them(world, monkeypatch, capsys):
+    world.plan(("a",), ("b",), ("c",), ("d",))
+    start_detached(world, monkeypatch, "a", "b", "--run", "r", "--merge", "all", "--approve", "no", "--concurrency", "4", "--review-area", "none",
+                   "--budget", "9", "--replan-limit", "5", "--model-light", "haiku")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    add(first, "c")
+    world.drive(first)
+    assert world.final(first) == {"a": "merged", "b": "merged", "c": "merged"}
+    store = Path(first.store.dir)
+    report = (store / "report.md").read_text()
+    capsys.readouterr()
+
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert again.settings == {**first.settings, "slugs": ["a", "b", "c"]}
+    assert (again.run["allowed"], again.run["tasks"], again.run["picked"], again.run["finished"]) == (["a", "b", "c"], {}, 0, None)
+    assert again.run["started"] != first.run["started"]
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "starting ended run r again with its earlier settings: merge=all, approve=no, concurrency 4, review=none, budget 9 tasks, replan limit 5, "
+        f"models light=haiku, default=the agent tool's own, stronger={so.DEFAULT_MODELS['stronger']}; over 3 tasks; its report is now {store / 'report-1.md'}")
+    assert (store / "report-1.md").read_text() == report and not (store / "report.md").exists()
+    again.resume()
+    world.drive(again)
+    second_report = (store / "report.md").read_text()
+
+    start_detached(world, monkeypatch, "d", "--run", "r", "--merge", "low")
+    third = world.make_driver(RUN_R)
+    assert third.settings == {**first.settings, "slugs": ["d"], "merge": "low"}
+    assert third.run["allowed"] == ["d"]
+    assert capsys.readouterr().err.splitlines()[-1].startswith("starting ended run r again with its earlier settings, but for what --merge, "
+                                                               "the tasks given replaced: merge=low, approve=no, concurrency 4, ")
+    assert ((store / "report-1.md").read_text(), (store / "report-2.md").read_text()) == (report, second_report)
+
+
+def test_an_ended_run_over_every_task_covers_every_task_again_and_those_added_to_it_but_not_one_gone_from_main(world, monkeypatch, capsys):
+    world.plan(("a",))
+    start_detached(world, monkeypatch, "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.plan(("x",), ("y", "--needs", "user"))
+    add(first, "x", "y")
+    world.drive(first)
+    assert world.final(first) == {"a": "merged", "x": "merged", "y": "merged"}
+    world.plan(("z",))
+    world.on_main(lambda p: os.remove(p / "docs/tasks/done/2026-01-01/x.md"), "drop x")
+    capsys.readouterr()
+
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert (again.settings["slugs"], again.run["allowed"], again.run["added"]) == ([], ["z", "y"], ["y"])
+    err = capsys.readouterr().err
+    assert "run r drops what is no longer a task on main: x\n" in err
+    assert "; over 2 tasks: every startable task, and those added to it; its report is now " in err
+
+
+def test_a_named_task_an_ended_run_held_is_taken_on_by_the_run_started_again_once_its_question_is_answered(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)  # ends with the PR held
+    assert first.run["tasks"]["a"]["held"] == "q"
+    world.on_main(answer_q, "answer q")
+
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    again.resume()
+    world.drive(again)
+    assert world.final(again) == {"a": "merged"}
+
+
 def test_a_run_started_before_runs_recorded_review_areas_resumes_with_none_and_merges_by_risk(world):
     world.plan(("a", "--areas", "web/ui"))
     d = world.driver()
