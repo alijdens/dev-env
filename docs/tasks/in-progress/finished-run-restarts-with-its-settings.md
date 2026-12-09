@@ -5,6 +5,7 @@ after: []
 arch: [2026-12-01-run-settings-default-per-repo-chosen-per-run]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-09T18:37:22-03:00 axel.lijdens@gmail.com 421a21
 ---
 
 ## Goal
