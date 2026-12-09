@@ -285,21 +285,27 @@ class Driver:
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
         tasks may have left main since."""
+        created = not os.path.isdir(self.orch)
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
         self.run = {"started": {"at": self.clock(), "main": main}, "settings": settings, "main_seen": main, "pid": os.getpid(),
                     "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0}
         self.load_data()
         unknown = [s for s in settings["targets"] + settings["slugs"] + list(added) if s not in self.list]
-        if unknown and not stored:
-            raise Error(f"not tasks on main: {', '.join(unknown)}")
-        if unknown:
-            print(f"run {self.name} drops what is no longer a task on main: {', '.join(unknown)}", file=sys.stderr)
-            named = settings["targets"] or settings["slugs"]
-            settings["targets"], settings["slugs"] = [s for s in settings["targets"] if s in self.list], [s for s in settings["slugs"] if s in self.list]
-            added = [s for s in added if s in self.list]
-            if named and not (settings["targets"] or settings["slugs"]):
-                raise Error(f"none of run {self.name}'s tasks is on main any more: name the tasks or targets to start it with")
+        try:
+            if unknown and not stored:
+                raise Error(f"not tasks on main: {', '.join(unknown)}")
+            if unknown:
+                print(f"run {self.name} drops what is no longer a task on main: {', '.join(unknown)}", file=sys.stderr)
+                named = settings["targets"] or settings["slugs"]
+                settings["targets"], settings["slugs"] = [s for s in settings["targets"] if s in self.list], [s for s in settings["slugs"] if s in self.list]
+                added = [s for s in added if s in self.list]
+                if named and not (settings["targets"] or settings["slugs"]):
+                    raise Error(f"none of run {self.name}'s tasks is on main any more: name the tasks or targets to start it with")
+        except Error:
+            if created:  # a start that fails leaves nothing behind: the run it would have replaced stays as it was
+                git(self.repo, "worktree", "remove", "--force", self.orch, check=False)
+            raise
         if settings["targets"]:
             for target in settings["targets"]:
                 self.run["targets"][target] = {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
@@ -1985,7 +1991,6 @@ def cmd_start(args):
             if other != name and not alive(state.get("pid")):
                 print(f"run {other or '(unnamed)'} didn't end and its driver isn't running; this run leaves its tasks to it: {resume_hint(base, other, state)}",
                       file=sys.stderr)
-        store.write("control.json", {})
         config = sdd_json(repo, "config")
         models = {**DEFAULT_MODELS, **config["models"], **earlier.get("models", {}),
                   **{k: v for k, v in (("light", args.model_light), ("default", args.model_default), ("stronger", args.model_stronger)) if v}}
@@ -2000,7 +2005,9 @@ def cmd_start(args):
         targets, slugs, added = args.target, args.slugs, []
         if previous and not (targets or slugs):
             targets, slugs = list(earlier.get("targets") or []), list(earlier.get("slugs") or [])
-            if slugs:
+            if targets:
+                slugs = []  # a run with targets ignored the slugs it was also given: they weren't its scope
+            elif slugs:
                 slugs = list(dict.fromkeys(slugs + previous.get("added", [])))
             elif not targets:
                 added = previous.get("added", [])
@@ -2011,6 +2018,7 @@ def cmd_start(args):
                     "replan_limit": args.replan_limit if args.replan_limit is not None else earlier.get("replan_limit", REPLAN_LIMIT),
                     "models": models, "review_areas": review_areas}
         driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs))
+        store.write("control.json", {})
         with contextlib.suppress(FileNotFoundError):
             os.remove(store.file("status.json"))
         if previous:
