@@ -14,7 +14,7 @@ description: >-
 
 ## What to plan
 
-If the user named no feature, don't assume one: ask whether to plan something new or pick up a recorded idea, offering the ones ready to plan (`sdd/planning.md`, "Pick what to plan"). The worktree below doesn't exist yet, so in shared mode read the ideas as main has them: `sdd --main ideas`.
+If the user named no feature, don't assume one: ask whether to plan something new or pick up a recorded idea, offering the ones ready to plan (`sdd/planning.md`, "Pick what to plan"). Read them where the session will plan: with `--dir` when the user gave a directory; otherwise, in shared mode, as main has them (`sdd --main ideas`), since the worktree below doesn't exist yet.
 
 ## Where to work
 
