@@ -281,23 +281,35 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings):
-        """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set."""
+    def start(self, settings, added=(), stored=False):
+        """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
+        a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
+        tasks may have left main since."""
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
         self.run = {"started": {"at": self.clock(), "main": main}, "settings": settings, "main_seen": main, "pid": os.getpid(),
                     "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0}
         self.load_data()
-        unknown = [s for s in settings["targets"] + settings["slugs"] if s not in self.list]
-        if unknown:
+        unknown = [s for s in settings["targets"] + settings["slugs"] + list(added) if s not in self.list]
+        if unknown and not stored:
             raise Error(f"not tasks on main: {', '.join(unknown)}")
+        if unknown:
+            print(f"run {self.name} drops what is no longer a task on main: {', '.join(unknown)}", file=sys.stderr)
+            named = settings["targets"] or settings["slugs"]
+            settings["targets"], settings["slugs"] = [s for s in settings["targets"] if s in self.list], [s for s in settings["slugs"] if s in self.list]
+            added = [s for s in added if s in self.list]
+            if named and not (settings["targets"] or settings["slugs"]):
+                raise Error(f"none of run {self.name}'s tasks is on main any more: name the tasks or targets to start it with")
         if settings["targets"]:
             for target in settings["targets"]:
                 self.run["targets"][target] = {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
         elif settings["slugs"]:
             self.run["allowed"] = list(settings["slugs"])
         else:
-            self.run["allowed"] = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
+            every = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
+            self.run["allowed"] = list(dict.fromkeys(every + list(added)))
+            if added:
+                self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
         self.adopt_answered_holds()
         self.save()
 
@@ -1920,6 +1932,36 @@ def detach(cmd, cwd, log):
         return subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True).pid
 
 
+def keep_report(store):
+    """Moves an ended run's report aside, under the first name no earlier one has; None when it has none."""
+    n = 1
+    while os.path.exists(store.file(f"report-{n}.md")):
+        n += 1
+    try:
+        os.rename(store.file("report.md"), store.file(f"report-{n}.md"))
+    except FileNotFoundError:
+        return None
+    return store.file(f"report-{n}.md")
+
+
+def restart_line(name, args, driver, report):
+    s, run = driver.settings, driver.run
+    flags = {"--merge": args.merge, "--approve": args.approve, "--concurrency": args.concurrency, "--review-area": args.review_area,
+             "--budget": args.budget, "--replan-limit": args.replan_limit, "--model-light": args.model_light, "--model-default": args.model_default,
+             "--model-stronger": args.model_stronger, "--target": args.target, "the tasks given": args.slugs}
+    given = [flag for flag, value in flags.items() if value not in (None, [])]
+    budget = s["budget"] or {}
+    budget = f"{budget['tasks']} tasks" if budget.get("tasks") is not None else f"{budget['seconds'] // 60}m" if budget else "none"
+    own = "the agent tool's own"
+    models = ", ".join(f"{k}={v or own}" for k, v in s["models"].items())
+    n, kind = (len(run["targets"]), "target") if run["targets"] else (len(run["allowed"]), "task")
+    scope = f"{n} {kind}{'' if n == 1 else 's'}" + ("" if run["targets"] or s["slugs"] else ": every startable task, and those added to it")
+    return (f"starting ended run {name} again with its earlier settings" + (f", but for what {', '.join(given)} replaced" if given else "")
+            + f": merge={s['merge']}, approve={'yes' if s['approve'] else 'no'}, concurrency {s['concurrency']}, "
+            f"review={','.join(s['review_areas']) or 'none'}, budget {budget}, replan limit {s['replan_limit']}, models {models}; over {scope}"
+            + (f"; its report is now {report}" if report else ""))
+
+
 def cmd_start(args):
     repo, base = repo_and_runs()
     name = new_run_name(base, args)
@@ -1932,22 +1974,22 @@ def cmd_start(args):
         print(f"resuming run {name} (its settings stand; `sdd orchestrate stop --run {name}` ends it)", file=sys.stderr)
         driver.resume()
     else:
-        if args.merge not in MERGE_POLICIES:
+        # The flags, else what the user chose for the run when it was started before, else the repo's lines as the
+        # checkout the run starts from has them, else the built-in defaults; scope alike, with no repo line
+        # (adr: 2026-12-01-run-settings-default-per-repo-chosen-per-run).
+        earlier = (previous or {}).get("settings") or {}
+        merge = args.merge or earlier.get("merge", "none")
+        if merge not in MERGE_POLICIES:
             raise Error(f"--merge must be one of {', '.join(MERGE_POLICIES)}")
         for other, state in unfinished_states(base):
             if other != name and not alive(state.get("pid")):
                 print(f"run {other or '(unnamed)'} didn't end and its driver isn't running; this run leaves its tasks to it: {resume_hint(base, other, state)}",
                       file=sys.stderr)
         store.write("control.json", {})
-        for stale in ("status.json", "report.md"):
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(store.file(stale))
-        # The flags, else the repo's lines as the checkout the run starts from has them, else the built-in defaults
-        # (adr: 2026-12-01-run-settings-default-per-repo-chosen-per-run).
         config = sdd_json(repo, "config")
-        models = {**DEFAULT_MODELS, **config["models"],
+        models = {**DEFAULT_MODELS, **config["models"], **earlier.get("models", {}),
                   **{k: v for k, v in (("light", args.model_light), ("default", args.model_default), ("stronger", args.model_stronger)) if v}}
-        review_areas = config["review_areas"]
+        review_areas = earlier["review_areas"] if "review_areas" in earlier else config["review_areas"]
         if args.review_area:
             review_areas = [] if args.review_area == ["none"] else args.review_area
         # An area with an empty segment (`web/ui/`) would cover nothing, and the run would merge what it reads as reviewed.
@@ -1955,8 +1997,24 @@ def cmd_start(args):
         if bad:
             raise Error(f"invalid review area {bad[0]!r}: `--review-area` and the repo's `sdd-review-areas:` take paths like web/ui, without whitespace, "
                         "commas, brackets or a leading, trailing or doubled `/`; the flag also takes `none` alone")
-        driver.start({"targets": args.target, "slugs": args.slugs, "concurrency": args.concurrency, "merge": args.merge, "approve": args.approve == "yes",
-                      "budget": parse_budget(args.budget), "replan_limit": args.replan_limit, "models": models, "review_areas": review_areas})
+        targets, slugs, added = args.target, args.slugs, []
+        if previous and not (targets or slugs):
+            targets, slugs = list(earlier.get("targets") or []), list(earlier.get("slugs") or [])
+            if slugs:
+                slugs = list(dict.fromkeys(slugs + previous.get("added", [])))
+            elif not targets:
+                added = previous.get("added", [])
+        settings = {"targets": targets, "slugs": slugs, "merge": merge,
+                    "concurrency": args.concurrency if args.concurrency is not None else earlier.get("concurrency", 1),
+                    "approve": args.approve == "yes" if args.approve else earlier.get("approve", True),
+                    "budget": parse_budget(args.budget) if args.budget else earlier.get("budget"),
+                    "replan_limit": args.replan_limit if args.replan_limit is not None else earlier.get("replan_limit", REPLAN_LIMIT),
+                    "models": models, "review_areas": review_areas}
+        driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs))
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(store.file("status.json"))
+        if previous:
+            print(restart_line(name, args, driver, keep_report(store)), file=sys.stderr)
     port = free_port(args.ui_port) if args.ui_port else None
     if args.ui_port and not port:
         print(f"progress page not served (ports {args.ui_port} to {args.ui_port + 19} are taken); `sdd orchestrate ui --run {name} --port N` serves it", file=sys.stderr)
@@ -2251,16 +2309,17 @@ def main():
     run_help = "the run (default: the only one going, else the last one)"
     s = sub.add_parser("start", help="start a run, or resume an unfinished one with --run; runs in the foreground until the run ends")
     s.add_argument("slugs", nargs="*", metavar="SLUG", help="limit the run to these tasks (their `needs` don't skip them)")
-    s.add_argument("--run", metavar="NAME", help="the run's name: an unfinished run of that name resumes with its settings (default: a new run, "
-                   "named after the first target or task)")
+    s.add_argument("--run", metavar="NAME", help="the run's name: an unfinished run of that name resumes with its settings; an ended one starts "
+                   "again over the same tasks with the same settings, the flags given replacing them, for instance once held questions are "
+                   "answered (default: a new run, named after the first target or task)")
     s.add_argument("--target", nargs="+", action="extend", default=[], metavar="SLUG", help="targets in priority order: each with the tasks it waits on")
-    s.add_argument("--concurrency", type=int, default=1, help="tasks in flight at once (default 1)")
-    s.add_argument("--merge", default="none", help=f"merge PRs rated up to this risk: {', '.join(MERGE_POLICIES)} (default none)")
-    s.add_argument("--approve", choices=["yes", "no"], default="yes", help="approve PRs once their reviews pass (default yes)")
+    s.add_argument("--concurrency", type=int, help="tasks in flight at once (default 1)")
+    s.add_argument("--merge", help=f"merge PRs rated up to this risk: {', '.join(MERGE_POLICIES)} (default none)")
+    s.add_argument("--approve", choices=["yes", "no"], help="approve PRs once their reviews pass (default yes)")
     s.add_argument("--review-area", nargs="+", action="extend", metavar="AREA", help="approve but never merge a PR in these areas or under them, in place of the "
                    "repo's `sdd-review-areas:` (default: that line, else none); `none`: no area waits for the user")
     s.add_argument("--budget", help="stop picking after this many tasks, or after a duration (90m, 3h)")
-    s.add_argument("--replan-limit", type=int, default=REPLAN_LIMIT, help=f"tasks a target may gain during the run before it pauses (default {REPLAN_LIMIT})")
+    s.add_argument("--replan-limit", type=int, help=f"tasks a target may gain during the run before it pauses (default {REPLAN_LIMIT})")
     s.add_argument("--model-light", help=f"model for workers of tasks marked light (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['light']})")
     s.add_argument("--model-default", help="model for the rest (default: the repo's `sdd-models:`, else the agent tool's own default)")
     s.add_argument("--model-stronger", help=f"model from round 4 on (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['stronger']})")
