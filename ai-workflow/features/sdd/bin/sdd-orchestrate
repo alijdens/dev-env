@@ -412,9 +412,14 @@ class Driver:
         return slug in (self.run["allowed"] or [])
 
     def left_by(self, slug):
-        found = left_by_ended_run(os.path.dirname(self.store.dir), slug, self.name)
+        base = os.path.dirname(self.store.dir)
         mine = self.run.get("left", {}).get(slug)
-        if mine is None or slug in self.run["tasks"] or (found and had_since(found[2]) > had_since(mine)):
+        if mine is None or slug in self.run["tasks"]:
+            return left_by_ended_run(base, slug, self.name)
+        # A run that took the PR over after this run's earlier start has the newer record, even while it is going: the
+        # question it held the PR on is the one the PR waits on.
+        found = run_having(base, slug, self.name)
+        if found and had_since(found[2]) > had_since(mine):
             return found
         # This run's own earlier start, which ended (only an ended run starts again), until this one takes the PR on. It is
         # newer than a run it took the PR over from, which never learns of that and still lists the task as it held it.
@@ -459,7 +464,7 @@ class Driver:
         held = left[2].get("held") if left else None
         answered = [held] if held and self.questions.get(held, {}).get("state") == "answered" else [
             q for q, info in self.questions.items() if info["state"] == "answered" and slug in info["blocks"]]
-        ended = left and ("which ended" if left[1].get("finished") else "whose driver isn't running")
+        ended = left and ("which ended" if left[1].get("finished") else "which is going" if left[3] else "whose driver isn't running")
         why = (f"held on {', '.join(answered)}, now answered" if answered else
                f"left in progress by run {left[0] or '(unnamed)'}, {ended}" if left else "added to the run by you")
         r = host(self.orch, "pr-find", slug, check=False)

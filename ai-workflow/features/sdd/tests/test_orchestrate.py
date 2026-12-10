@@ -771,8 +771,9 @@ def test_an_ended_run_started_again_by_its_name_over_other_tasks_still_takes_on_
     assert world.final(again) == {"a": "merged", "b": "merged"}
 
 
+@pytest.mark.parametrize("restarted", ["r, which took the PR over", "first, while r is still going"])
 @pytest.mark.parametrize("q2", ["answered", "open, blocking only another task"])
-def test_a_run_started_again_after_taking_a_pr_over_goes_by_its_own_hold_not_the_older_one_of_the_run_it_took_it_from(world, monkeypatch, q2):
+def test_a_run_started_again_goes_by_the_newer_hold_of_a_pr_taken_over_not_the_older_one(world, monkeypatch, q2, restarted):
     world.plan(("a",))
 
     def fix_holding(call):
@@ -796,8 +797,13 @@ def test_a_run_started_again_after_taking_a_pr_over_goes_by_its_own_hold_not_the
         world.plan(("b",))
         path = "docs/questions/open/q2.md"
         world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace("blocks: [a]", "blocks: [b]")), "q2 blocks b")
-    start_detached(world, monkeypatch, "--run", "r")
-    again = world.make_driver(RUN_R)
+    if restarted.startswith("r"):
+        start_detached(world, monkeypatch, "--run", "r")
+        again = world.make_driver(RUN_R)
+    else:
+        r.store.write("run.json", {**r.run, "pid": os.getpid(), "finished": None})  # other work keeps r going
+        start_detached(world, monkeypatch, "--run", "first")
+        again = world.make_driver("repo/.git/sdd-orchestrate/first")
     again.resume()
     if q2 != "answered":
         assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"]
