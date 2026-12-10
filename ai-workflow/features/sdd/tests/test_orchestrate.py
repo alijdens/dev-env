@@ -807,10 +807,58 @@ def test_a_run_started_again_goes_by_the_newer_hold_of_a_pr_taken_over_not_the_o
     again.resume()
     if q2 != "answered":
         assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"]
+        if restarted.startswith("r"):
+            world.drive(again)  # its end names q2, not first's answered q
+            assert ("a never started: it was left in progress by this run's earlier start (PR #1), which ended: question q2 waits "
+                    "for your answer; once it's answered, `sdd orchestrate start --detach --run r` takes its PR on") in texts(again)
         return
     assert "a: PR #1 was held on q2, now answered: resuming it" in texts(again)
     again.tick()
     assert "held question q2 is answered on main" in [c for c in world.runner.calls if c.role == "fix"][-1].prompt
+
+
+def held_by_run_r_started_again(world, monkeypatch, q_blocks="a"):
+    """Task a's PR #1, held on question q (blocking `q_blocks`) by run r over a, which ended and was started again: the
+    PR waits in its `take_on` for q's answer. The restarted driver, not yet ended."""
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    start_detached(world, monkeypatch, "a", "--run", "r")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    if q_blocks != "a":
+        world.plan((q_blocks,))
+        path = "docs/questions/open/q.md"
+        world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace("blocks: [a]", f"blocks: [{q_blocks}]")), "q blocks another")
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    again.resume()
+    assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"]
+    return again
+
+
+def test_a_pr_a_run_started_again_left_waiting_is_taken_on_by_a_run_over_every_task_once_that_run_ended(world, monkeypatch):
+    world.drive(held_by_run_r_started_again(world, monkeypatch))
+    world.on_main(answer_q, "answer q")
+    start_detached(world, monkeypatch, "--run", "every", "--merge", "all")
+    d = world.make_driver("repo/.git/sdd-orchestrate/every")
+    d.resume()
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_pr_a_run_started_again_and_going_waits_to_take_on_is_that_runs_and_isnt_added_to_another(world, monkeypatch):
+    held_by_run_r_started_again(world, monkeypatch, q_blocks="b")  # q no longer blocks a: only r's record says a waits on it
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    start_detached(world, monkeypatch, "c", "--run", "named", "--concurrency", "2")
+    d = world.make_driver("repo/.git/sdd-orchestrate/named")
+    d.resume()
+    d.tick()
+    add(d, "a")
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    assert any("a belongs to run r (PR #1), which is going" in t for t in added_notices(d))
 
 
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
@@ -1553,6 +1601,49 @@ def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_fr
     later = os.path.getmtime(world.tmp / "two/run.json") + 1
     os.utime(world.tmp / "one/run.json", (later, later))
     assert so.left_by_ended_run(str(world.tmp), "a", "three")[0] == "two"
+
+
+def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_restart_waits_to_take_on_included(tmp_path):
+    def run(name, going, tasks=None, **state):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "run.json").write_text(json.dumps(
+            {"pid": os.getpid() if going else None, "finished": None if going else 1, "tasks": tasks or {}, **state}))
+
+    run("held-it", True, {"a": {"final": None, "held": "q1", "started": 10}})
+    run("took-it-over", False, {"a": {"final": None, "held": "q2", "started": 15, "taken_at": 20}})
+    assert so.run_having(str(tmp_path), "a")[0] == "took-it-over"  # though held-it is going
+    run("started-again", True, left={"a": {"final": None, "held": "q3", "started": 15, "taken_at": 30}}, take_on=["a"])
+    found = so.run_having(str(tmp_path), "a")
+    assert (found[0], found[2]["held"], found[3]) == ("started-again", "q3", True)
+    assert so.run_having(str(tmp_path), "a", but="started-again")[0] == "took-it-over"
+
+
+@pytest.mark.parametrize("meanwhile", ["none", "left it to the user", "holds it on a later question", "was started again and waits to take it on"])
+def test_a_run_whose_held_pr_another_run_took_over_meanwhile_gives_it_up_once_its_question_is_answered(world, meanwhile):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), lambda call: "RUNNING"], fix=lambda call: "RUNNING")
+    d = world.driver("first", concurrency=2)
+    for _ in range(3):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q"
+    took = {"started": world.clock.t, "taken_at": world.clock.t}  # after first held the PR, which never learns of it
+    state = {"none": None,
+             "left it to the user": {"tasks": {"a": {**took, "final": {"state": "user"}}}},
+             "holds it on a later question": {"tasks": {"a": {**took, "final": None, "held": "q2"}}},
+             "was started again and waits to take it on": {"tasks": {}, "left": {"a": {**took, "final": None, "held": "q2"}}, "take_on": ["a"]}}[meanwhile]
+    if state:
+        (world.tmp / "meanwhile").mkdir()
+        (world.tmp / "meanwhile/run.json").write_text(json.dumps({"pid": None, "finished": 1, **state}))
+    world.clock.t += 1
+    world.on_main(answer_q, "answer q")
+    d.tick()
+    if not state:
+        assert d.run["tasks"]["a"]["held"] is None and d.run["tasks"]["a"]["agent"]["role"] == "fix"
+        return
+    final = d.run["tasks"]["a"]["final"]
+    assert (final["state"], final["reason"]) == ("taken", "question q is answered, but run meanwhile took PR #1 over while it was held")
+    assert (so.run_having(str(world.tmp), "a") or [None])[0] == (None if meanwhile == "left it to the user" else "meanwhile")
 
 
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):

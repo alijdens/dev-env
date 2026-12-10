@@ -913,6 +913,12 @@ class Driver:
             changes[path] = git(self.orch, "log", "-1", "--format=%H", main, "--", path, check=False).stdout.strip()
         q = t["held"]
         if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
+            # A run here that took the PR over while it was held has it now, though the lock is free again (held, left to the user).
+            other = newest_record(os.path.dirname(self.store.dir), slug, self.name)
+            if other and had_since(other[2]) > had_since(t):
+                who = f"run {other[0]}" if other[0] else "an unnamed run"
+                self.finalize(slug, "taken", f"question {q} is answered, but {who} took PR #{t['pr']} over while it was held", keep_worktree=True)
+                return
             taken = self.take_owner(slug, f"held on {q}, now answered")
             if taken is None:
                 return
@@ -1012,7 +1018,9 @@ class Driver:
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again. `ending`: for the report of this run's end."""
         base = os.path.dirname(self.store.dir)
-        found = run_having(base, slug, self.name) or self.left_by(slug)
+        # A PR this run's earlier start left goes by the newer of its record and another run's, as adopting it does.
+        mine = slug in self.run.get("left", {}) and slug not in self.run["tasks"]
+        found = self.left_by(slug) if mine else run_having(base, slug, self.name) or self.left_by(slug)
         if not found:
             # The run the lock or the claim names, said only as far as this machine can know it: a run with no state here
             # may be going in another clone.
@@ -2153,18 +2161,29 @@ def is_going(state):
 
 
 def run_having(base, slug, but=None):
-    """The run on this machine, other than `but`, that has the task: (name, state, its task, whether it is going), a going
-    one first, else the one that had it last; None when none has it or the last one let it go (merged, left to the user).
-    A run that gave the task up as taken by another doesn't count: its state may be saved after the one that took it."""
-    last = None
-    for name, state in run_states(base):
-        t = (state.get("tasks") or {}).get(slug)
-        if not t or (name == but and name is not None) or (t.get("final") or {}).get("state") == "taken":
+    """The run on this machine, other than `but`, with the newest record of the task (`had_since`): (name, state, its task,
+    whether it is going); None when none has it or that run let it go (merged, left to the user). A run that took a PR
+    over is newer than the run it took it from, which never learns of that and still lists the task as it held it, even
+    while it is going. A run started again keeps a PR it left in `left` until it takes it on. A run that gave the task up
+    as taken by another doesn't count: its state may be saved after the one that took it."""
+    newest = newest_record(base, slug, but)
+    return newest if newest and not newest[2].get("final") else None
+
+
+def newest_record(base, slug, but=None):
+    """`run_having`'s pick, also when that run let the task go."""
+    found = []
+    for i, (name, state) in enumerate(run_states(base)):
+        if name == but and name is not None:
             continue
-        if is_going(state) and not t.get("final"):
-            return name, state, t, True
-        last = (name, state, t, False)
-    return last if last and not last[2].get("final") else None
+        t = (state.get("tasks") or {}).get(slug)
+        if not t and slug in (state.get("take_on") or []):
+            t = (state.get("left") or {}).get(slug)
+        if not t or (t.get("final") or {}).get("state") == "taken":
+            continue
+        going = is_going(state) and not t.get("final")
+        found.append(((had_since(t), going, i), (name, state, t, going)))
+    return max(found, key=lambda f: f[0])[1] if found else None
 
 
 def resume_hint(base, name, state):
