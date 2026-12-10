@@ -734,7 +734,8 @@ class Driver:
         self.save()
         if self.finish_if_done():
             return True
-        if self.announce_needs():
+        # A stopping run takes no `add`, and a stopped one says nothing of what never started.
+        if not self.stopping() and self.announce_needs():
             self.write_status()
         self.save()
         return False

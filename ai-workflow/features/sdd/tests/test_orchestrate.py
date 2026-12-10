@@ -2665,6 +2665,22 @@ def test_a_target_held_up_by_a_task_skipped_for_its_needs_pings_once_and_an_add_
     assert world.pings.sent == [text]
 
 
+def test_no_needs_notice_for_a_paused_target_a_stopping_run_or_a_task_in_progress_outside_the_run(world):
+    world.plan(("a",), ("t", "--after", "a"), ("p", "--needs", "user"), ("u", "--after", "p"))
+    claim_on_main(world, "p")
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # a keeps the run going
+    d = world.driver(targets=["t", "u"], replan_limit=0)
+    d.tick()
+    world.on_main(lambda p: (sdd("new", "n", "--title", "n", "--needs", "user", cwd=p), sdd("dep", "add", "t", "n", cwd=p)))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["targets"]["t"]["paused"] and d.run["targets"]["t"]["needs"] == [["n", ["user"]]] and needs_notices(d) == []
+
+    d.store.update_control(lambda c: c.update({"continue": ["t"], "stop": True}))
+    d.tick()
+    assert not d.run["targets"]["t"]["paused"] and d.run["tasks"]["a"]["agent"] and needs_notices(d) == []
+
+
 def test_a_task_a_run_over_every_task_skips_for_its_needs_is_taken_once_added(world):
     world.plan(("a",), ("n", "--needs", "user"))
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
