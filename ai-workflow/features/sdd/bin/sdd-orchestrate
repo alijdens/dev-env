@@ -620,6 +620,12 @@ class Driver:
         sha, _, subject = r.stdout.strip().partition(" ")
         return (subject.split(" ", 1)[0], sha) if r.returncode == 0 else (None, None)
 
+    def lock_open(self, slug):
+        """Whether `take_owner` would get the task's lock, read without taking it: nobody's, this run's, or one a gone run
+        here left. So too when the remote couldn't tell."""
+        holder = self.lock_holder(self.owner_ref(slug))[0]
+        return not holder or holder == self.me or self.lock_left(holder, slug)
+
     def lock_left(self, holder, slug):
         """Whether the lock's holder is a run of this machine that is gone: ended, or with neither its driver nor the
         task's agent running. A run whose state isn't found may be another clone's, so it isn't taken for gone."""
@@ -2534,13 +2540,21 @@ def cmd_add(args):
 
 def refuse_outside_prereqs_of_add(repo, store, main, tasks, slugs):
     """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
-    takes them, against main as it is now: one in progress that it would take the PR of (`not_addable`) is the run's,
-    without the remote's say on its PR and lock. Nothing is saved: the driver decides the add on its own."""
+    takes them, against main as it is now: one in progress is the run's only when it would take its PR on (`not_addable`,
+    then `adopt_one`'s single open PR and a lock it can have), and so when the remote couldn't tell. Nothing is saved: the
+    driver decides the add on its own."""
     d = Driver(repo, store)
     d.list, run = tasks, d.run
     for s in [t for t in run.get("targets") or {} if t in tasks] + slugs:
         d.closures[s] = set(sdd_json(repo, *main, "ready", "--for", s).get("closure") or [])
-    run["take_on"] = run.get("take_on", []) + [s for s in slugs if tasks[s]["state"] == "in-progress" and not d.not_addable(s)]
+
+    def taken_on(s):
+        if tasks[s]["state"] != "in-progress" or d.not_addable(s):
+            return False
+        r = host(repo, "pr-find", s, check=False)
+        return r.returncode != 0 or (len(r.stdout.split()) == 1 and d.lock_open(s))
+
+    run["take_on"] = run.get("take_on", []) + [s for s in slugs if taken_on(s)]
     if run.get("targets"):
         run["targets"].update({s: {} for s in slugs})
     else:

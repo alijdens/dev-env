@@ -2980,12 +2980,16 @@ def orchestrate_add(world, monkeypatch, *args):
 
 
 def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_they_are_added_too_or_allowed(world, monkeypatch):
-    world.plan(("x",), ("y", "--after", "x"), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"), ("p",), ("q", "--after", "p"))
+    world.plan(("x",), ("y", "--after", "x"), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"), ("p",), ("q", "--after", "p"),
+               ("u",), ("v", "--after", "u"), ("k",), ("l", "--after", "k"))
+    # In progress outside any going run: an add takes on the PR an ended run left to the user, unless another run holds its lock.
+    world.drive(world.driver("repo/.git/sdd-orchestrate/first", merge="none", slugs=["u", "k"]))
+    lock_from(world, "k", "elsewhere:far")
     world.runner.behaviours["worker"] = world.runs_on
     d = world.driver(RUN_R, slugs=["x"])
     d.tick()  # x in progress, in this run
     going_run_has(world, "d")
-    claim_on_main(world, "p")  # in progress outside any going run: an add takes its PR on
+    claim_on_main(world, "p")  # a session's claim, with no PR to take on
 
     with pytest.raises(SystemExit) as e:
         orchestrate_add(world, monkeypatch, "f")
@@ -2995,18 +2999,25 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
         orchestrate_add(world, monkeypatch, "c", "d")
     assert str(e.value) == ("sdd orchestrate: c waits on prerequisites outside the run:\n" + HELD_BY_ALL_3 +
                             "or pass --allow-outside-prereqs to add anyway")
+    for given in (["q"], ["q", "p"]):  # adding p too doesn't take it from the session
+        with pytest.raises(SystemExit) as e:
+            orchestrate_add(world, monkeypatch, *given)
+        assert str(e.value) == ("sdd orchestrate: q waits on prerequisites outside the run:\n"
+                                "  p: is in-progress outside any run on this machine, claimed 2026-12-09T10:00:00+01:00 dev@example.com a1b2c3: "
+                                "this run leaves it to whoever has it (wait for it, or pass --allow-outside-prereqs)\n"
+                                "or pass --allow-outside-prereqs to add anyway")
     with pytest.raises(SystemExit) as e:
-        orchestrate_add(world, monkeypatch, "q")
-    assert str(e.value) == ("sdd orchestrate: q waits on prerequisites outside the run:\n"
-                            "  p: is in-progress outside any run on this machine, claimed 2026-12-09T10:00:00+01:00 dev@example.com a1b2c3: "
+        orchestrate_add(world, monkeypatch, "l", "k")
+    assert str(e.value) == ("sdd orchestrate: l waits on prerequisites outside the run:\n"
+                            "  k: is in-progress, claimed by run far on elsewhere, which this machine can't check: "
                             "this run leaves it to whoever has it (wait for it, or pass --allow-outside-prereqs)\n"
                             "or pass --allow-outside-prereqs to add anyway")
     assert d.store.control() == {}
     orchestrate_add(world, monkeypatch, "f", "a")
     orchestrate_add(world, monkeypatch, "y")
-    orchestrate_add(world, monkeypatch, "q", "p")
+    orchestrate_add(world, monkeypatch, "v", "u")
     orchestrate_add(world, monkeypatch, "c", "--allow-outside-prereqs")
-    assert d.store.control() == {"add": ["f", "a", "y", "q", "p", "c"]}
+    assert d.store.control() == {"add": ["f", "a", "y", "v", "u", "c"]}
 
 
 def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_skipped_for_its_needs(world, monkeypatch):
