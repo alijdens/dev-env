@@ -385,7 +385,7 @@ class Driver:
 
     def covers(self, slug):
         """Whether this run may take on a PR of the task that it didn't pick: the user set the run's merge
-        policy for its own tasks, not for those another run left."""
+        policy for its own tasks, not for those a live run has (adr: 2026-11-25-runs-share-a-repo-through-git)."""
         if self.run["targets"]:
             for target in self.run["targets"]:
                 if target not in self.list:
