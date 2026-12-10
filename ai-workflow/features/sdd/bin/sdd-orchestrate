@@ -429,8 +429,8 @@ class Driver:
 
     def adopt_one(self, slug, say=True):
         """Takes the open PR of a task in progress on, unless an open question still holds it. Returns what became of it:
-        ("taken", PR), ("waits", why), ("not", why: no single open PR, its lock is another run's, a worktree in the way),
-        or ("later", None) when the remote couldn't tell. `say=False`: no notice of why not, which the caller gives."""
+        ("taken", PR), ("waits", why: an open question, no free slot, a worktree in the way), ("not", why: no single open
+        PR, its lock is another run's), or ("later", None) when the remote couldn't tell. `say=False`: no notice of why not, which the caller gives."""
         left = self.left_by(slug)
         q = self.waits_on(slug, left)
         if q:
@@ -456,7 +456,7 @@ class Driver:
             return "not", self.cant_take(slug, f"{describe_holder(self.holders[slug])} holds the lock of PR #{prs[0]}", say=say)
         task = self.take_on_pr(slug, int(prs[0]), why)
         if not task:
-            return "not", self.run["cant_take"][slug]
+            return "waits", f"on its worktree: {self.run['cant_take'][slug]}"
         task["inbox"] += [self.answer_line(q) for q in answered]
         if slug in self.run.get("take_on", []):
             self.run["take_on"].remove(slug)
@@ -2049,11 +2049,12 @@ def is_going(state):
 
 def run_having(base, slug, but=None):
     """The run on this machine, other than `but`, that has the task: (name, state, its task, whether it is going), a going
-    one first, else the one that had it last; None when none has it or the last one let it go (merged, left to the user)."""
+    one first, else the one that had it last; None when none has it or the last one let it go (merged, left to the user).
+    A run that gave the task up as taken by another doesn't count: its state may be saved after the one that took it."""
     last = None
     for name, state in run_states(base):
         t = (state.get("tasks") or {}).get(slug)
-        if not t or (name == but and name is not None):
+        if not t or (name == but and name is not None) or (t.get("final") or {}).get("state") == "taken":
             continue
         if is_going(state) and not t.get("final"):
             return name, state, t, True

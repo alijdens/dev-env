@@ -1283,6 +1283,82 @@ def test_the_worktree_an_ended_run_left_is_reused_at_the_prs_head_replaced_behin
     assert (wt / "kept.txt").exists() == (left == "clean at the PR's head")
 
 
+def test_a_task_added_whose_worktree_has_work_in_it_waits_and_is_taken_on_once_the_worktree_is_removed(world):
+    first = held_by_an_ended_run(world)
+    wt = Path(first.run["tasks"]["a"]["worktree"])
+    (wt / "notes.txt").write_text("not pushed\n")
+    world.on_main(answer_q, "answer q")
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver("named", slugs=["c"], concurrency=2)
+    d.tick()
+    add(d, "a")
+    d.tick()
+    assert added_notices(d) == [f"added a. Waiting: a on its worktree: the worktree {wt} has work that isn't pushed: save what you need "
+                                f"from it, then `git worktree remove --force {wt}` lets the run take it on"]
+    assert "a" not in d.run["tasks"]
+    git("worktree", "remove", "--force", str(wt), cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
+
+
+def test_an_ended_runs_hold_on_a_question_that_blocks_only_another_task_now_is_taken_on_once_that_question_is_answered(world):
+    held_by_an_ended_run(world)
+    world.plan(("b", "--after", "a"))
+
+    def blocks_b(p):
+        path = p / "docs/questions/open/q.md"
+        path.write_text(path.read_text().replace("blocks: [a]", "blocks: [b]"))
+    world.on_main(blocks_b, "q blocks b")
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+    d = world.driver("every", concurrency=2)
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+    assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
+
+
+def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once_a_slot_frees(world):
+    held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver("every")
+    d.tick()
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert "a" not in d.run["tasks"] and d.run["tasks"]["c"]["agent"]
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    world.drive(d)
+    assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+
+
+def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_from_saved_its_state_after(world):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = lambda call: "RUNNING"
+    one = world.driver("one", slugs=["a"])
+    for _ in range(2):
+        one.tick()
+    one.run["pid"] = one.run["tasks"]["a"]["agent"]["pid"] = None
+    one.save()
+    two = world.driver("two")
+    assert two.run["tasks"]["a"]["pr"] == 1
+    two.run["pid"] = None  # two's driver stops too, with the PR in progress
+    two.save()
+    again = world.make_driver("one")
+    again.resume()
+    again.tick()
+    assert again.run["tasks"]["a"]["final"]["state"] == "taken"
+    later = os.path.getmtime(world.tmp / "two/run.json") + 1
+    os.utime(world.tmp / "one/run.json", (later, later))
+    assert so.left_by_ended_run(str(world.tmp), "a", "three")[0] == "two"
+
+
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
     world.plan(("a",))
     world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
