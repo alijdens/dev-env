@@ -2178,6 +2178,8 @@ def cmd_set(args):
     proj = find_project(args.dir)
     if args.title is None and args.areas is None and args.user_review is None:
         raise Error("nothing to set: give --title, --areas or --user-review")
+    if args.title is not None and args.user_review is not None:
+        raise Error("--title and --user-review never apply to the same thing: a title is a record's or a spec's, a user review a task's")
     title = None if args.title is None else args.title.strip()
     if title == "":
         raise Error("--title can't be empty")

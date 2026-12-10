@@ -821,6 +821,7 @@ def test_user_review_refuses_an_empty_or_multiline_text_and_anything_but_a_task(
     run("set", "export", "--user-review", "the file", cwd=repo)
     assert "user-review: the file" in task.read_text() and "user-review" not in spec.read_text()
     assert "--user-review applies only to a task; export is a spec" in fails("set", "export", "--as", "spec", "--user-review", "x", cwd=repo)
+    assert "--title and --user-review never apply to the same thing" in fails("set", "export", "--title", "X", "--user-review", "x", cwd=repo)
     assert "--title doesn't apply to a task" in fails("set", "a", "--title", "X", cwd=repo)
     assert "nothing to set: give --title, --areas or --user-review" in fails("set", "a", cwd=repo)
     assert "--user-review" in run("set", "--help", cwd=repo).stdout
