@@ -771,6 +771,68 @@ def test_an_ended_run_started_again_by_its_name_over_other_tasks_still_takes_on_
     assert world.final(again) == {"a": "merged", "b": "merged"}
 
 
+@pytest.mark.parametrize("q2", ["answered", "open, blocking only another task"])
+def test_a_run_started_again_after_taking_a_pr_over_goes_by_its_own_hold_not_the_older_one_of_the_run_it_took_it_from(world, monkeypatch, q2):
+    world.plan(("a",))
+
+    def fix_holding(call):
+        world.on_main(lambda p: ask_q(p, q="q2"), "ask q2")
+        return world.fix(extra="\nheld=q2")(call)
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=[fix_holding, world.fix()])
+    start_detached(world, monkeypatch, "a", "--run", "first")
+    first = world.make_driver("repo/.git/sdd-orchestrate/first")
+    first.resume()
+    world.drive(first)
+    world.on_main(answer_q, "answer q")
+    start_detached(world, monkeypatch, "--run", "r")  # over every task: takes a over from first, whose fix holds it on q2
+    r = world.make_driver(RUN_R)
+    r.resume()
+    world.drive(r)
+    assert r.run["tasks"]["a"]["held"] == "q2" and first.store.read("run.json")["tasks"]["a"]["held"] == "q"
+
+    if q2 == "answered":
+        world.on_main(lambda p: answer_q(p, q="q2"), "answer q2")
+    else:
+        world.plan(("b",))
+        path = "docs/questions/open/q2.md"
+        world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace("blocks: [a]", "blocks: [b]")), "q2 blocks b")
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    again.resume()
+    if q2 != "answered":
+        assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"]
+        return
+    assert "a: PR #1 was held on q2, now answered: resuming it" in texts(again)
+    again.tick()
+    assert "held question q2 is answered on main" in [c for c in world.runner.calls if c.role == "fix"][-1].prompt
+
+
+def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    start_detached(world, monkeypatch, "c", "--run", "r")  # at concurrency 1
+    again = world.make_driver(RUN_R)
+    again.resume()
+    again.tick()
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    again.tick()
+    assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"] and again.run["tasks"]["c"]["agent"]
+
+    agent = again.run["tasks"]["c"]["agent"]  # c's worker stops for re-planning: its slot frees, and nothing merged
+    with open(agent["log"], "a") as f:
+        f.write(json.dumps({"type": "result", "result": "stopped=needs re-planning: it overlaps a"}) + "\n")
+    world.runner.running.discard(agent["pid"])
+    world.drive(again)
+    assert world.final(again) == {"a": "merged", "c": "dropped"}
+
+
 def test_a_run_started_before_runs_recorded_review_areas_resumes_with_none_and_merges_by_risk(world):
     world.plan(("a", "--areas", "web/ui"))
     d = world.driver()
@@ -1055,16 +1117,16 @@ def test_a_restarted_driver_reads_the_report_of_an_agent_that_ended_meanwhile(wo
     assert world.final(again) == {"a": "merged"}
 
 
-def ask_q(p, blocks="a"):
-    path = Path(sdd("ask", "q", "--title", "Per key?", "--task", "a", "--blocks", blocks, cwd=p).strip())
+def ask_q(p, blocks="a", q="q"):
+    path = Path(sdd("ask", q, "--title", "Per key?", "--task", "a", "--blocks", blocks, cwd=p).strip())
     text = path.read_text().replace("## Question\n", "## Question\n\nPer key?\n").replace("## Context\n", "## Context\n\nSee a.\n")
     path.write_text(text)
 
 
-def answer_q(p):
-    path = p / "docs/questions/open/q.md"
+def answer_q(p, q="q"):
+    path = p / f"docs/questions/open/{q}.md"
     path.write_text(path.read_text().replace("## Answer\n", "## Answer\n\nPer key.\n"))
-    sdd("answer", "q", cwd=p)
+    sdd("answer", q, cwd=p)
 
 
 def asks_and_holds(world):

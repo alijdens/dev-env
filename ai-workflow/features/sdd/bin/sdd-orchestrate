@@ -279,6 +279,7 @@ class Driver:
         self.questions = {}
         self.closures = {}
         self.holders = {}  # who holds a task's lock, as `take_owner` last found it
+        self.slot_waits = set()  # PRs the last `adopt` would have taken on but for a free slot
 
     # --- setup -------------------------------------------------------------------------------
 
@@ -412,10 +413,12 @@ class Driver:
 
     def left_by(self, slug):
         found = left_by_ended_run(os.path.dirname(self.store.dir), slug, self.name)
-        if found or slug not in self.run.get("left", {}) or slug in self.run["tasks"]:
+        mine = self.run.get("left", {}).get(slug)
+        if mine is None or slug in self.run["tasks"] or (found and had_since(found[2]) > had_since(mine)):
             return found
-        # This run's own earlier start, which ended (only an ended run starts again), until this one takes the PR on.
-        return self.name, {"finished": True}, self.run["left"][slug], False
+        # This run's own earlier start, which ended (only an ended run starts again), until this one takes the PR on. It is
+        # newer than a run it took the PR over from, which never learns of that and still lists the task as it held it.
+        return self.name, {"finished": True}, mine, False
 
     def waits_on(self, slug, left=None):
         """The open question the task's PR waits on: one that blocks the task, or the one the run that left it held it on."""
@@ -430,6 +433,7 @@ class Driver:
         that had the PR may still be going, so it is taken on only through the task's lock (adr: 2026-11-25-runs-share-a-repo-through-git)."""
         answered = {s for q in self.questions.values() if q["state"] == "answered" for s in q["blocks"]}
         take_on = self.run.get("take_on", [])
+        self.slot_waits = set()
         for slug, info in self.list.items():
             t = self.run["tasks"].get(slug)
             if info["state"] != "in-progress" or (t and (not t["final"] or slug not in take_on)):
@@ -439,7 +443,8 @@ class Driver:
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             if found and found[3] and not found[2].get("held"):
                 continue  # a run going here works on it, and holds its lock
-            self.adopt_one(slug)
+            if self.adopt_one(slug) == ("waits", "for a free slot"):
+                self.slot_waits.add(slug)
 
     def adopt_one(self, slug, say=True):
         """Takes the open PR of a task in progress on, unless an open question still holds it. Returns what became of it:
@@ -519,7 +524,7 @@ class Driver:
             return None
         old = self.run["tasks"].get(slug)
         task = self.new_task(slug, wt)
-        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [])
+        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
         if old:
             # Held on a question or left to the user: the wait since then was on the user, and the task goes on from where it was.
             since = old.get("held_since") or (old["final"] or {}).get("at")
@@ -1768,6 +1773,10 @@ class Driver:
             return False
         if movable or self.pick():
             return False
+        if self.slot_waits:
+            # The slots are free now, and a slot freed without a merge (a hold, a drop) doesn't refresh by itself.
+            self.last_refresh = None
+            return False
         self.report_never_started()
         return self.end("done")
 
@@ -2455,6 +2464,11 @@ def left_unfinished(state):
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
     left.update({s: t for s, t in tasks.items() if not t.get("final")})
     return left
+
+
+def had_since(task):
+    """When a run's record of a task began: it took the PR on, or started the task. 0 for no record (an added task)."""
+    return task.get("taken_at") or task.get("started") or 0
 
 
 def every_task(state):
