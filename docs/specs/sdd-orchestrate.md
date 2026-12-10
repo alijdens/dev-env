@@ -29,6 +29,12 @@ A task whose run on this machine ended, or whose driver isn't running, belongs t
 
 Why: run `all-4` ended with two PRs held on questions; once both were answered, run `all-6`, over every task, reported them as "in progress outside any run on this machine" and left them, `add` included, and the fix agents started by hand found their branches checked out in `all-4`'s worktrees (2026-12-08).
 
+## A claim names its run
+
+A claim a run's worker makes names that run, and the lock of a PR names the run that took it on, so a task in progress on main can be traced to the run that has it, and an orphaned claim told from one a live run works on. What is said of that run is only what this machine can know from its state here: a run with no state here, or on another machine, isn't called ended. The report decides nothing: who takes a task on is still its lock's and its claim's.
+
+Why: after a restart on 2026-12-09, three tasks were "in progress outside any run on this machine" with nothing naming the run that had them, and one of them, approved by a run that was then stopped, waited on the user without anything saying so.
+
 ## Merges go by the review's risk
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
