@@ -3015,7 +3015,12 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
     assert d.store.control() == {}
     orchestrate_add(world, monkeypatch, "f", "a")
     orchestrate_add(world, monkeypatch, "y")
-    orchestrate_add(world, monkeypatch, "v", "u")
+    host = so.socket.gethostname()
+    for holder in (None, f"{host}:first", f"{host}:r"):  # u's lock is nobody's, the ended run's, this run's
+        git("update-ref", "-d", "refs/sdd/owner/u", cwd=world.remote)
+        if holder:
+            lock_from(world, "u", holder)
+        orchestrate_add(world, monkeypatch, "v", "u")
     orchestrate_add(world, monkeypatch, "c", "--allow-outside-prereqs")
     assert d.store.control() == {"add": ["f", "a", "y", "v", "u", "c"]}
 
