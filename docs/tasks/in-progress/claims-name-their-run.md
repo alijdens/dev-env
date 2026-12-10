@@ -5,6 +5,7 @@ after: [held-tasks-of-ended-runs-adopted, ended-run-tasks-survive-restart]
 arch: [2026-11-25-runs-share-a-repo-through-git]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-10T13:07:15-03:00 axel.lijdens@gmail.com 51a8dd
 ---
 
 ## Goal
