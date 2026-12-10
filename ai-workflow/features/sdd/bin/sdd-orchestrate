@@ -502,10 +502,7 @@ class Driver:
         """PRs the user sent back with a review of their own (`sdd orchestrate rework`). The request is a
         ref any run may see, so the PR is taken on only through the task's lock; the run that takes it
         deletes the request, and one no run covers stays for a run that does."""
-        requests = git(self.orch, "ls-remote", REMOTE, f"{REWORK_REFS}*", check=False).stdout
-        for line in requests.splitlines():
-            ref = line.split()[1]
-            slug, rnd = ref[len(REWORK_REFS):].rsplit("/", 1)
+        for ref, slug, rnd in self.sent_back():
             t = self.run["tasks"].get(slug)
             if t and not t["final"]:
                 # In flight here already: its next step follows the PR's markers, the user's review included.
@@ -520,6 +517,12 @@ class Driver:
             if self.take_on_pr(slug, int(prs[0]), f"sent back with your round {rnd} review"):
                 git(self.orch, "push", "-q", REMOTE, f":{ref}", check=False)
                 self.notice(f"{slug}: your round {rnd} review is on PR #{prs[0]}: a fix worker takes it on", slug=slug)
+
+    def sent_back(self):
+        """The rework requests on the remote, each as (ref, slug, round)."""
+        requests = git(self.orch, "ls-remote", REMOTE, f"{REWORK_REFS}*", check=False).stdout
+        refs = [line.split()[1] for line in requests.splitlines()]
+        return [(ref, *ref[len(REWORK_REFS):].rsplit("/", 1)) for ref in refs]
 
     def take_on_pr(self, slug, pr, why):
         """Takes an open PR on in this run, after its lock (`take_owner`) is this run's; None, with a notice, when the
@@ -856,12 +859,15 @@ class Driver:
 
     def left_to_others(self, slug):
         """Whether the run leaves a task in progress to whoever has it, as `held_outside` tells them apart: a run going
-        here, or none here (a session's claim, another machine's run). What a run here left is the next covering run's."""
+        here, or none here (a session's claim, another machine's run). What a run here left is the next covering run's,
+        and so is a PR the user sent back (`take_reworks`)."""
         t = self.run["tasks"].get(slug)
         if (t and not t["final"]) or slug in self.run.get("take_on", []):
             return False
         found = self.holder(slug)
-        return not found or found[3]
+        if found:
+            return found[3]
+        return slug not in [s for _, s, _ in self.sent_back()]
 
     def refuse_outside_prereqs(self, given, verb):
         """Fails when a given task waits on a prerequisite the run won't work on: out of its scope, skipped for its
@@ -2497,11 +2503,13 @@ def cmd_add(args):
 
 def refuse_outside_prereqs_of_add(repo, store, main, tasks, slugs):
     """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
-    takes them, against main as it is now. Nothing is saved: the driver decides the add on its own."""
+    takes them, against main as it is now: one in progress that it would take the PR of (`not_addable`) is the run's,
+    without the remote's say on its PR and lock. Nothing is saved: the driver decides the add on its own."""
     d = Driver(repo, store)
     d.list, run = tasks, d.run
     for s in [t for t in run.get("targets") or {} if t in tasks] + slugs:
         d.closures[s] = set(sdd_json(repo, *main, "ready", "--for", s).get("closure") or [])
+    run["take_on"] = run.get("take_on", []) + [s for s in slugs if tasks[s]["state"] == "in-progress" and not d.not_addable(s)]
     if run.get("targets"):
         run["targets"].update({s: {} for s in slugs})
     else:

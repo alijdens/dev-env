@@ -1313,7 +1313,7 @@ def test_a_sent_back_pr_waits_for_a_run_over_its_task_and_one_whose_target_waits
     assert world.final(other) == {"b": "merged"}
     assert "fix" not in world.runner.roles() and sdd_refs(world, "refs/sdd/rework/*") != ""
 
-    target = world.drive(world.driver("target", targets=["t"], outside_ok=True))  # a is left to the user, unless sent back
+    target = world.drive(world.driver("target", targets=["t"]))  # sent back, a isn't a prerequisite outside the run
     assert world.final(target) == {"a": "merged", "t": "merged"}
     assert "round: 2" in next(c for c in world.runner.calls if c.role == "fix").prompt
     assert sdd_refs(world) == ""
@@ -2704,6 +2704,9 @@ def test_a_run_with_nothing_else_to_move_ends_with_the_restart_that_names_the_ta
     assert needs_notices(first) == [text] and world.pings.sent == ["run done: 0 merged, 0 held"]
     assert so.watch(first.store, 0, is_alive=lambda pid: False)[1][1] == f"- {text}"
 
+    # The stored scope is checked again, and the flag of the first start isn't stored.
+    with pytest.raises(SystemExit, match=r"t waits on prerequisites outside the run:\n  n: skipped for its needs \(user\) \(name it too\)\n"):
+        start_detached(world, monkeypatch, "--run", "r")
     start_detached(world, monkeypatch, *restart.split()[3:])
     again = world.make_driver(RUN_R)
     again.resume()
@@ -2778,11 +2781,12 @@ def orchestrate_add(world, monkeypatch, *args):
 
 
 def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_they_are_added_too_or_allowed(world, monkeypatch):
-    world.plan(("x",), ("y", "--after", "x"), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"))
+    world.plan(("x",), ("y", "--after", "x"), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"), ("p",), ("q", "--after", "p"))
     world.runner.behaviours["worker"] = world.runs_on
     d = world.driver(RUN_R, slugs=["x"])
     d.tick()  # x in progress, in this run
     going_run_has(world, "d")
+    claim_on_main(world, "p")  # in progress outside any going run: an add takes its PR on
 
     with pytest.raises(SystemExit) as e:
         orchestrate_add(world, monkeypatch, "f")
@@ -2792,11 +2796,17 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
         orchestrate_add(world, monkeypatch, "c", "d")
     assert str(e.value) == ("sdd orchestrate: c waits on prerequisites outside the run:\n" + HELD_BY_ALL_3 +
                             "or pass --allow-outside-prereqs to add anyway")
+    with pytest.raises(SystemExit) as e:
+        orchestrate_add(world, monkeypatch, "q")
+    assert str(e.value) == ("sdd orchestrate: q waits on prerequisites outside the run:\n"
+                            "  p: is in-progress outside any run on this machine: this run leaves it to whoever has it (wait for it, or pass --allow-outside-prereqs)\n"
+                            "or pass --allow-outside-prereqs to add anyway")
     assert d.store.control() == {}
     orchestrate_add(world, monkeypatch, "f", "a")
     orchestrate_add(world, monkeypatch, "y")
+    orchestrate_add(world, monkeypatch, "q", "p")
     orchestrate_add(world, monkeypatch, "c", "--allow-outside-prereqs")
-    assert d.store.control() == {"add": ["f", "a", "y", "c"]}
+    assert d.store.control() == {"add": ["f", "a", "y", "q", "p", "c"]}
 
 
 def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_skipped_for_its_needs(world, monkeypatch):
