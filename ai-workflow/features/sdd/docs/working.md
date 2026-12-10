@@ -8,7 +8,7 @@ The claim exists to prevent duplicated effort, so it is a prerequisite of workin
 
 ## Claims in shared mode
 
-`sdd start <slug1> <slug2> ...` re-checks on the remote main that the task is `todo`/`tech-debt` with all prerequisites done, then opens a claim PR (branch `claim/<slug>`, not a draft) that moves it to `in-progress` and stamps a unique `claimed:` field. It runs in a throwaway worktree, so a dirty checkout doesn't matter. A second claim of the same task fails to push the same branch while the first PR is open; if it gets through anyway, its PR conflicts with main once the first claim merges. So main shows exactly one owner per task.
+`sdd start <slug1> <slug2> ...` re-checks on the remote main that the task is `todo`/`tech-debt` with all prerequisites done, then opens a claim PR (branch `claim/<slug>`, not a draft) that moves it to `in-progress` and stamps a unique `claimed:` field, ending in `run=<host>:<run>` when an orchestrated run's agent claims it (`SDD_RUN`). It runs in a throwaway worktree, so a dirty checkout doesn't matter. A second claim of the same task fails to push the same branch while the first PR is open; if it gets through anyway, its PR conflicts with main once the first claim merges. So main shows exactly one owner per task.
 
 The claim PR must be merged before implementing. Unless authorized to merge it, give the user the PR link and wait.
 
