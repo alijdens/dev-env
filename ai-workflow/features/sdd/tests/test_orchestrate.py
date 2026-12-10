@@ -501,6 +501,58 @@ def test_a_pr_in_an_area_the_user_reviews_or_whose_review_names_none_is_approved
     assert d.run["tasks"]["a"]["final"]["reason"] == (reason or "PR #1 merged at risk low")
 
 
+@pytest.mark.parametrize("areas, review_areas", [([], []), (["web/ui"], ["web/ui"])])
+def test_a_marked_task_is_approved_and_left_to_the_user_under_merge_all_and_an_unmarked_one_merges(world, areas, review_areas):
+    world.plan(("a", "--user-review", "check the layout", *(["--areas", *areas] if areas else [])), ("b",))
+    world.runner.behaviours["review"] = world.review(areas="")
+    d = world.driver(review_areas=review_areas)
+    world.drive(d)
+    assert world.host_calls("pr-approve") == [["pr-approve", "1"], ["pr-approve", "2"]]
+    assert world.final(d) == {"a": "user", "b": "merged"} and world.host_state()["merged"] == [2]
+    assert d.run["tasks"]["a"]["final"]["reason"] == "approved; you review this task: check the layout"
+
+
+@pytest.mark.parametrize("merge, risk", [("medium", "high"), ("none", "low")])
+def test_a_marked_pr_rated_above_the_merge_policy_is_left_to_the_user_with_both_reasons(world, merge, risk):
+    world.plan(("a", "--user-review", "check the layout"))
+    world.runner.behaviours["review"] = world.review(risk=risk)
+    d = world.driver(merge=merge)
+    world.drive(d)
+    assert world.host_calls("pr-merge") == []
+    assert d.run["tasks"]["a"]["final"]["reason"] == f"approved; risk {risk} is above merge={merge}; you review this task: check the layout"
+
+
+def test_a_marked_task_shows_your_review_at_the_end_from_its_pick_pings_only_at_the_hand_over_and_is_in_the_report(world, capsys):
+    world.plan(("a", "--user-review", "check the layout"), ("b", "--user-review", "try the deploy"), ("c",))
+    world.runner.behaviours["worker"] = [world.runs_on, world.open_pr, world.open_pr]
+    d = world.driver()
+    d.tick()
+    status = d.status()
+    assert [(f["slug"], f["user_review"]) for f in status["in_flight"]] == [("a", "check the layout")]
+    assert [q["slug"] for q in status["queue"]] == ["b", "c"] and not any("user_review" in q for q in status["queue"])
+    d.write_status()
+    so.print_status(d.store, False)
+    out = capsys.readouterr().out
+    assert "  a\tworker · your review at the end\t" in out and "  next: b\tnext free slot\n" in out
+
+    finish_running_worker(world, d, "a", world.runner.calls[0])
+    world.drive(d)
+    assert world.pings.sent[0] == "a: left to you: approved; you review this task: check the layout"
+    assert world.final(d) == {"a": "user", "b": "user", "c": "merged"}
+    report = Path(d.store.file("report.md")).read_text()
+    assert "## Left for your review\n- a: check the layout\n- b: try the deploy\n" in report
+
+
+def test_a_held_marked_task_shows_your_review_at_the_end(world, capsys):
+    world.plan(("a", "--user-review", "check the layout"))
+    world.runner.behaviours["worker"] = [asks_and_holds(world)]
+    d = world.driver()
+    world.drive(d)
+    assert d.run["tasks"]["a"]["held"] == "q"
+    so.print_status(d.store, False)
+    assert "  a\theld on q · your review at the end\t#1\n" in capsys.readouterr().out
+
+
 def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with_none(world, monkeypatch, capsys):
     world.plan(("a", "--areas", "web/ui"), ("b", "--areas", "web/ui"), ("c", "--areas", "web/ui"))
     sdd("init", "--review-area", "web/ui", cwd=world.repo)
@@ -522,6 +574,8 @@ def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with
     assert run("a") == (["web/ui"], "user", "run a finished: done; merge=all, review=web/ui, concurrency 1")
     assert run("b", "--review-area", "backend", "ios") == (["backend", "ios"], "merged", "run b finished: done; merge=all, review=backend,ios, concurrency 1")
     assert run("c", "--review-area", "none") == ([], "merged", "run c finished: done; merge=all, review=none, concurrency 1")
+    world.plan(("d", "--areas", "web/ui", "--user-review", "check the layout"))
+    assert run("d", "--review-area", "none") == ([], "user", "run d finished: done; merge=all, review=none, concurrency 1")
     for bad in (["none", "ios"], ["web/ui/"], ["/web"], ["web//ui"], ["[x]"]):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--review-area", *bad])
         with pytest.raises(SystemExit, match="invalid review area"):
