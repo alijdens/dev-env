@@ -5,6 +5,7 @@ after: [held-tasks-of-ended-runs-adopted, ended-run-tasks-survive-restart]
 arch: []
 rules: [2026-10-31-the-user-owns-the-decisions]
 spec: [sdd-orchestrate]
+claimed: 2026-12-10T13:07:07-03:00 axel.lijdens@gmail.com e52a9d
 ---
 
 ## Goal
