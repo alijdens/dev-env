@@ -5,6 +5,7 @@ arch: []
 rules: []
 blocks: [run-refuses-outside-prereqs]
 asked: 2026-12-10
+answered: 2026-12-10
 ---
 
 ## Question
@@ -21,3 +22,8 @@ Bugbot on the plan PR #60 (task file at commit 307a86bf):
 Also related: a target marked `needs` never starts, and `add` in a target run doesn't count as naming the task (`sdd-orchestrate-target-with-needs-never-starts.md`, seen 2026-12-10). The task is held until the plan is updated; re-planning it answers this question.
 
 ## Answer
+
+Re-planned (2026-12-10, user: "whatever is best"):
+- The error now offers only the remedies that start the task, per reason. A prerequisite in progress elsewhere gets waiting or `--allow-outside-prereqs`, never "name it" or `--target`.
+- `add` in a run with targets counts a prerequisite in the closure as outside when it is skipped for its `needs`.
+- The task now comes after the new task `named-targets-run-despite-needs`, which makes targets count as named, and uses its definition of named.

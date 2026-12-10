@@ -1,7 +1,7 @@
 ---
 title: A claim names the run that made it, and the runs' claims can be checked for orphans
 areas: [sdd/orchestrate, sdd/cli]
-after: [held-tasks-of-ended-runs-adopted]
+after: [held-tasks-of-ended-runs-adopted, ended-run-tasks-survive-restart]
 arch: [2026-11-25-runs-share-a-repo-through-git]
 rules: []
 spec: [sdd-orchestrate]
@@ -32,7 +32,7 @@ Seen 2026-12-09 (`sdd-orchestrate-start-on-finished-run-name-uses-defaults.md` a
   - `outside a run`: neither the lock nor the claim names a run (claims made by a session, or before this task).
 
   `--orphaned` prints only the orphaned ones; `--json` prints `[{slug, run, host, verdict, why, pr, question}]`. Tests cover each verdict, including a task taken on by another run (the lock wins over the claim) and one a going run left to the user.
-- **A run's own notices use it.** `held_outside` names the run from the lock or the claim when no run state on this machine has the task in flight, so a run reports "claimed by run all-4, which ended" instead of "outside any run on this machine".
+- **A run's own notices use it.** Where `held_outside` finds no run state on this machine for the task, it names the run from the lock or the claim instead of "outside any run on this machine", and says only what this machine can know: "claimed by run all-4, which has no state on this machine" for a run on this host, "claimed by run all-2 on laptop, which this machine can't check" for another host. It never says the run ended there; where local state exists, `held_outside` keeps telling a going run, a driver that isn't running and an ended run apart, as it does today. Tests: a claim naming a run on this host with no state here, and one naming another host, each get their text and neither says "ended".
 - `orchestrating.md` documents `claims` in a line, and `working.md` (where it describes the `claimed:` stamp) mentions `run=`. The spec `sdd-orchestrate` gets a short section of its own, "A claim names its run": a run's claims name it, so an orphaned claim can be told from a live one, with a `Why:` citing the 2026-12-09 restart.
 
 ## Notes
