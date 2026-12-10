@@ -1188,14 +1188,229 @@ def test_a_sent_back_pr_waits_for_a_run_over_its_task_and_one_whose_target_waits
     assert sdd_refs(world) == ""
 
 
-def test_a_run_over_every_task_leaves_an_answered_hold_of_another_runs_task_alone(world):
+def held_by_an_ended_run(world):
+    """Task a's PR #1, held on question q by run `first`, which ended."""
     world.plan(("a",))
-    world.runner.behaviours["worker"] = asks_and_holds(world)
-    first = world.drive(world.driver("first"))  # ends with the PR held
-    assert first.run["tasks"]["a"]["held"] == "q"
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    first = world.drive(world.driver("first"))
+    assert first.run["tasks"]["a"]["held"] == "q" and first.run["finished"]
+    return first
+
+
+def lock_from(world, slug, holder):
+    """The lock of the task's PR as the run `holder` (`<host>:<run>`) pushes it."""
+    empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    sha = git("commit-tree", empty_tree, "-m", f"{holder} takes {slug} on: PR #1 (0)", cwd=world.repo)
+    git("push", "-q", "origin", f"{sha}:refs/sdd/owner/{slug}", cwd=world.repo)
+
+
+def texts(d):
+    return [n["text"] for n in d.run["notices"]]
+
+
+@pytest.mark.parametrize("answered", ["before it starts", "while it runs"])
+def test_a_run_over_every_task_takes_on_a_pr_an_ended_run_held_once_its_question_is_answered(world, answered):
+    held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+    if answered == "before it starts":
+        world.on_main(answer_q, "answer q")
+    d = world.driver("every", concurrency=2)
+    d.tick()
+    if answered == "while it runs":
+        assert "a" not in d.run["tasks"]
+        world.on_main(answer_q, "answer q")
+        world.clock.t += so.REFRESH_SECONDS + 1
+        d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+    fix = next(c for c in world.runner.calls if c.role == "fix")
+    assert "held question q is answered on main" in fix.prompt and "Task a," in fix.prompt
+
+
+def test_a_task_an_ended_run_left_held_is_reported_as_left_by_it_and_as_this_runs_to_take_on(world):
+    held_by_an_ended_run(world)
+    d = world.drive(world.driver("target", targets=["a"]))
+    assert "target a was left in progress by run first (PR #1), which ended: this run takes its PR on once question q is answered" in texts(d)
+
+
+@pytest.mark.parametrize("answered", ["before the add", "after it"])
+def test_a_task_added_while_its_pr_is_held_is_taken_on_once_its_question_is_answered(world, answered):
+    held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+    if answered == "before the add":
+        world.on_main(answer_q, "answer q")
+    d = world.driver("named", slugs=["c"], concurrency=2)
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    add(d, "a")
+    d.tick()
+    if answered == "after it":
+        assert added_notices(d) == ["added a. Waiting: a on question q: its PR is taken on once it's answered"]
+        assert "a" not in d.run["tasks"] and d.run["allowed"] == ["c", "a"]
+        world.on_main(answer_q, "answer q")
+        world.clock.t += so.REFRESH_SECONDS + 1
+        d.tick()
+    else:
+        assert added_notices(d) == ["added a"]
+    assert d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
+
+
+def test_a_task_added_whose_lock_another_run_holds_is_not_added_and_the_notice_says_who_holds_it(world):
+    held_by_an_ended_run(world)
     world.on_main(answer_q, "answer q")
-    every = world.driver("every")
-    assert every.run["tasks"] == {} and sdd_refs(world) == ""
+    lock_from(world, "a", "elsewhere:far")
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver("named", slugs=["c"], concurrency=2)
+    d.tick()
+    add(d, "a")
+    d.tick()
+    assert added_notices(d) == ["not added: a: this run can't take its PR on: run far on elsewhere holds the lock of PR #1"]
+    assert "a" not in d.run["tasks"] and d.run["allowed"] == ["c"]
+
+
+@pytest.mark.parametrize("holder", ["a finished run here", "a run on another machine"])
+def test_a_lock_a_finished_run_here_left_is_taken_over_and_one_another_machines_run_holds_is_not(world, holder):
+    held_by_an_ended_run(world)
+    world.on_main(answer_q, "answer q")
+    host = so.socket.gethostname()
+    so.Store(str(world.tmp / "far")).write("run.json", {"finished": {"how": "done"}, "tasks": {}})  # a run here of that name ended
+    lock_from(world, "a", f"{host}:first" if holder == "a finished run here" else "elsewhere:far")
+    d = world.driver("every")
+    if holder == "a finished run here":
+        assert d.run["tasks"]["a"]["pr"] == 1
+        assert git("log", "-1", "--format=%s", "refs/sdd/owner/a", cwd=world.remote).startswith(f"{host}:every takes a on: ")
+    else:
+        assert "a" not in d.run["tasks"]
+        assert "a: this run can't take its PR on: run far on elsewhere holds the lock of PR #1" in texts(d)
+
+
+def test_a_pr_whose_runs_driver_died_is_taken_on_by_a_run_that_covers_it_and_the_dead_run_resumed_gives_it_up(world):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = lambda call: "RUNNING"
+    one = world.driver("one", slugs=["a"])
+    for _ in range(2):
+        one.tick()
+    assert world.runner.roles() == ["worker", "review"] and one.run["tasks"]["a"]["owner_ref"]
+    one.run["pid"] = one.run["tasks"]["a"]["agent"]["pid"] = None  # its driver and its agent died
+    one.save()
+
+    world.runner.behaviours["review"] = world.review()
+    two = world.driver("two")
+    assert two.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was left in progress by run one, whose driver isn't running: resuming it" in texts(two)
+    again = world.make_driver("one")
+    again.resume()
+    again.tick()
+    assert again.run["tasks"]["a"]["final"]["state"] == "taken"
+    assert texts(again)[-1] == f"a: run two on {so.socket.gethostname()} took PR #1 on while this run's driver wasn't running"
+    assert git("log", "-1", "--format=%s", "refs/sdd/owner/a", cwd=world.remote).startswith(f"{so.socket.gethostname()}:two ")
+    assert os.path.isdir(two.run["tasks"]["a"]["worktree"])
+
+
+@pytest.mark.parametrize("left", ["clean at the PR's head", "behind the PR's head", "with work in it"])
+def test_the_worktree_an_ended_run_left_is_reused_at_the_prs_head_replaced_behind_it_and_left_to_the_user_with_work_in_it(world, left):
+    first = held_by_an_ended_run(world)
+    wt = Path(first.run["tasks"]["a"]["worktree"])
+    with open(world.repo / ".git/info/exclude", "a") as f:
+        f.write("kept.txt\n")
+    (wt / "kept.txt").write_text("ignored, so the worktree is clean\n")
+    if left == "behind the PR's head":
+        git("fetch", "-q", "origin", cwd=world.planner)
+        git("checkout", "-q", "-B", "a", "origin/a", cwd=world.planner)
+        (world.planner / "more.txt").write_text("more\n")
+        git("add", "-A", cwd=world.planner)
+        git("commit", "-q", "-m", "more", cwd=world.planner)
+        git("push", "-q", "origin", "a", cwd=world.planner)
+        git("checkout", "-q", "main", cwd=world.planner)
+    if left == "with work in it":
+        (wt / "notes.txt").write_text("not pushed\n")
+    world.on_main(answer_q, "answer q")
+    d = world.driver("every")
+    if left == "with work in it":
+        assert "a" not in d.run["tasks"] and sdd_refs(world) == ""
+        assert world.pings.sent[-1] == (f"a: this run can't take its PR on: the worktree {wt} has work that isn't pushed: save what you need "
+                                        f"from it, then `git worktree remove --force {wt}` lets the run take it on")
+        return
+    assert d.run["tasks"]["a"]["worktree"] == str(wt)
+    assert git("rev-parse", "HEAD", cwd=wt) == git("rev-parse", "refs/heads/a", cwd=world.remote)
+    assert (wt / "kept.txt").exists() == (left == "clean at the PR's head")
+
+
+def test_a_task_added_whose_worktree_has_work_in_it_waits_and_is_taken_on_once_the_worktree_is_removed(world):
+    first = held_by_an_ended_run(world)
+    wt = Path(first.run["tasks"]["a"]["worktree"])
+    (wt / "notes.txt").write_text("not pushed\n")
+    world.on_main(answer_q, "answer q")
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver("named", slugs=["c"], concurrency=2)
+    d.tick()
+    add(d, "a")
+    d.tick()
+    assert added_notices(d) == [f"added a. Waiting: a on its worktree: the worktree {wt} has work that isn't pushed: save what you need "
+                                f"from it, then `git worktree remove --force {wt}` lets the run take it on"]
+    assert "a" not in d.run["tasks"]
+    git("worktree", "remove", "--force", str(wt), cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
+
+
+def test_an_ended_runs_hold_on_a_question_that_blocks_only_another_task_now_is_taken_on_once_that_question_is_answered(world):
+    held_by_an_ended_run(world)
+    world.plan(("b", "--after", "a"))
+
+    def blocks_b(p):
+        path = p / "docs/questions/open/q.md"
+        path.write_text(path.read_text().replace("blocks: [a]", "blocks: [b]"))
+    world.on_main(blocks_b, "q blocks b")
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+    d = world.driver("every", concurrency=2)
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+    assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
+
+
+def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once_a_slot_frees(world):
+    held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver("every")
+    d.tick()
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert "a" not in d.run["tasks"] and d.run["tasks"]["c"]["agent"]
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    world.drive(d)
+    assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+
+
+def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_from_saved_its_state_after(world):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = lambda call: "RUNNING"
+    one = world.driver("one", slugs=["a"])
+    for _ in range(2):
+        one.tick()
+    one.run["pid"] = one.run["tasks"]["a"]["agent"]["pid"] = None
+    one.save()
+    two = world.driver("two")
+    assert two.run["tasks"]["a"]["pr"] == 1
+    two.run["pid"] = None  # two's driver stops too, with the PR in progress
+    two.save()
+    again = world.make_driver("one")
+    again.resume()
+    again.tick()
+    assert again.run["tasks"]["a"]["final"]["state"] == "taken"
+    later = os.path.getmtime(world.tmp / "two/run.json") + 1
+    os.utime(world.tmp / "one/run.json", (later, later))
+    assert so.left_by_ended_run(str(world.tmp), "a", "three")[0] == "two"
 
 
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
@@ -1400,7 +1615,7 @@ def test_a_small_change_to_a_targets_plan_is_a_notice_and_the_run_goes_on(world)
     assert d.run["notices"][-1]["text"] == "target t's plan changed since the start: added x; removed none"
 
 
-def test_a_target_another_run_has_is_left_to_it_and_pings_with_the_resume_command_while_its_driver_is_down(world):
+def test_a_target_another_run_has_is_left_to_it_while_that_run_goes_and_is_this_runs_to_take_on_while_its_driver_is_down(world):
     world.plan(("t",), ("u",))
     world.on_main(lambda p: os.rename(p / "docs/tasks/todo/t.md", p / "docs/tasks/in-progress/t.md"), "claim t")
     other = so.Store(str(world.tmp / "other"))
@@ -1411,7 +1626,7 @@ def test_a_target_another_run_has_is_left_to_it_and_pings_with_the_resume_comman
     world.clock.t += so.REFRESH_SECONDS + 1
     d.tick()
     assert not d.run["targets"]["t"]["paused"] and set(d.run["tasks"]) == {"u"}
-    assert world.pings.sent == ["target t belongs to run other (PR #7), whose driver isn't running: `sdd orchestrate start --detach --run other` resumes it"]
+    assert world.pings.sent == ["target t was left in progress by run other (PR #7), whose driver isn't running: this run can't take its PR on: it has no open PR"]
 
     other.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"t": {"pr": 7, "final": None}}})
     world.clock.t += so.REFRESH_SECONDS + 1
@@ -1572,7 +1787,8 @@ def test_a_new_run_names_the_unfinished_runs_whose_driver_is_down(world, monkeyp
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--ui-port", "0"])
     so.main()
     err = capsys.readouterr().err
-    assert "run old didn't end and its driver isn't running; this run leaves its tasks to it: `sdd orchestrate start --detach --run old` resumes it" in err
+    assert ("run old didn't end and its driver isn't running: `sdd orchestrate start --detach --run old` resumes it; "
+            "until then, a run that covers its tasks takes their PRs on") in err
     assert "run live" not in err
 
 
@@ -2145,10 +2361,10 @@ def test_tasks_added_to_a_run_over_named_tasks_join_its_list_and_their_needs_don
     assert d.settings["slugs"] == ["a"]
 
 
-def test_an_add_leaves_out_tasks_done_in_the_run_or_in_progress_outside_it_but_takes_one_another_run_also_covers(world):
+def test_an_add_leaves_out_tasks_done_in_the_run_or_another_going_run_has_but_takes_one_another_run_also_covers(world):
     world.plan(("h",), ("d",), ("a",), ("z",))
-    world.runner.behaviours["review"] = world.review(risk="high")
-    world.drive(world.driver("first", merge="none", slugs=["h"]))  # leaves h's PR to the user
+    claim_on_main(world, "h")
+    so.Store(str(world.tmp / "busy")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"h": {"pr": 7, "final": None}}})
     world.on_main(lambda p: ((p / "docs/tasks/done/2026-01-01").mkdir(parents=True),
                              os.rename(p / "docs/tasks/todo/d.md", p / "docs/tasks/done/2026-01-01/d.md")), "d done")
     world.driver("other", slugs=["z"])  # going, over z
@@ -2158,8 +2374,8 @@ def test_an_add_leaves_out_tasks_done_in_the_run_or_in_progress_outside_it_but_t
     add(d, "d", "a", "h", "z", "gone")
     d.tick()
     assert d.run["allowed"] == ["a", "z"] and set(d.run["tasks"]) == {"a", "z"}
-    assert added_notices(d) == ["added z. Not added: d is done already; a is in the run already; h is in-progress outside any run on this machine: "
-                                "this run leaves it to whoever has it; gone isn't a task on main"]
+    assert added_notices(d) == ["added z. Not added: d is done already; a is in the run already; h belongs to run busy (PR #7), which is going: "
+                                "this run leaves it to that one; gone isn't a task on main"]
 
     d.store.update_control(lambda c: c.update(stop=True, add=["x"]))
     d.tick()
@@ -2221,7 +2437,7 @@ def test_a_target_added_to_a_run_takes_on_the_answered_hold_it_waits_on_as_a_sta
     world.drive(world.driver("first", slugs=["a"]))  # ends with a's PR held
     world.on_main(answer_q, "answer q")
     world.plan(("t", "--after", "a"))
-    d = world.driver(targets=["c"])
+    d = world.driver(targets=["c"], concurrency=2)  # a free slot for a's PR
     d.tick()
     assert "a" not in d.run["tasks"]
     add(d, "t")
