@@ -1715,7 +1715,8 @@ def user_review_text(text):
     text = text.strip()
     if not text:
         raise Error("--user-review needs a text: what the user checks")
-    if "\n" in text or "\r" in text:
+    # Frontmatter is read with splitlines(), which also breaks on \f, \x85, U+2028 and the like.
+    if len(text.splitlines()) > 1:
         raise Error("--user-review can't contain a newline")
     return text
 

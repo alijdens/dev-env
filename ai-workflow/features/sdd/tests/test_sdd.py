@@ -805,7 +805,7 @@ def test_set_user_review_replaces_it_in_any_state_and_no_text_removes_it(repo, t
 
 
 def test_user_review_refuses_an_empty_or_multiline_text_and_anything_but_a_task(repo):
-    for value in ("", "  ", "a\nuser-review: b", "a\rb"):
+    for value in ("", "  ", "a\nuser-review: b", "a\rb", "x\fworker: light", "a b"):
         assert "--user-review" in fails("new", "a", "--title", "A", "--user-review", value, cwd=repo)
     assert not (repo / "docs/tasks/todo/a.md").exists()
     path = Path(run("new", "a", "--title", "A", "--user-review", "the layout", cwd=repo).stdout.strip())
