@@ -613,12 +613,13 @@ class Driver:
         return True if r.returncode == 0 else None
 
     def lock_holder(self, ref):
-        """(`<host>:<run>` that holds the lock, its commit), or (None, None) when the remote couldn't tell."""
-        if git(self.orch, "fetch", "-q", REMOTE, ref, check=False).returncode != 0:
+        """(`<host>:<run>` that holds the lock, its commit), or (None, None) when the remote couldn't tell. Read by its
+        commit, never through FETCH_HEAD: an `add` in the user's terminal reads locks in this worktree while the driver does."""
+        sha = git(self.orch, "ls-remote", REMOTE, ref, check=False).stdout.split()[:1]
+        if not sha or git(self.orch, "fetch", "-q", "--no-write-fetch-head", REMOTE, ref, check=False).returncode != 0:
             return None, None
-        r = git(self.orch, "log", "-1", "--format=%H %s", "FETCH_HEAD", check=False)
-        sha, _, subject = r.stdout.strip().partition(" ")
-        return (subject.split(" ", 1)[0], sha) if r.returncode == 0 else (None, None)
+        r = git(self.orch, "log", "-1", "--format=%s", sha[0], check=False)
+        return (r.stdout.split(" ", 1)[0], sha[0]) if r.returncode == 0 else (None, None)
 
     def lock_open(self, slug):
         """Whether `take_owner` would get the task's lock, read without taking it: nobody's, this run's, or one a gone run

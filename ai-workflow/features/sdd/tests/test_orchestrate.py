@@ -2990,6 +2990,7 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
     d.tick()  # x in progress, in this run
     going_run_has(world, "d")
     claim_on_main(world, "p")  # a session's claim, with no PR to take on
+    fetch_head = git("rev-parse", "FETCH_HEAD", cwd=d.orch)
 
     with pytest.raises(SystemExit) as e:
         orchestrate_add(world, monkeypatch, "f")
@@ -3023,6 +3024,8 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
         orchestrate_add(world, monkeypatch, "v", "u")
     orchestrate_add(world, monkeypatch, "c", "--allow-outside-prereqs")
     assert d.store.control() == {"add": ["f", "a", "y", "v", "u", "c"]}
+    # The adds read locks in r's orchestrator worktree, whose FETCH_HEAD its driver reads.
+    assert git("rev-parse", "FETCH_HEAD", cwd=d.orch) == fetch_head
 
 
 def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_skipped_for_its_needs(world, monkeypatch):
