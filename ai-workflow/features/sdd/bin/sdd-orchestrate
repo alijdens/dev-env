@@ -282,10 +282,11 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings, added=(), stored=False):
+    def start(self, settings, added=(), stored=False, left=None):
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
-        tasks may have left main since."""
+        tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
+        its record of each (`left_unfinished`)."""
         created = not os.path.isdir(self.orch)
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
@@ -317,6 +318,11 @@ class Driver:
             self.run["allowed"] = list(dict.fromkeys(every + list(added)))
             if added:
                 self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
+        left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"}
+        if left:
+            # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
+            # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
+            self.run["left"], self.run["take_on"] = left, list(left)
         self.adopt()
         self.save()
 
@@ -386,6 +392,13 @@ class Driver:
     def covers(self, slug):
         """Whether this run may take on a PR of the task that it didn't pick: the user set the run's merge
         policy for its own tasks, not for those a live run has (adr: 2026-11-25-runs-share-a-repo-through-git)."""
+        if self.in_scope(slug) or slug in self.run.get("left", {}):
+            return True
+        # A run over every task covers too what a run here left in progress when it ended: no run has it any more.
+        return every_task(self.run) and bool(self.left_by(slug))
+
+    def in_scope(self, slug):
+        """Whether the task is in the scope the user gave the run: its targets' plans, or its task list."""
         if self.run["targets"]:
             for target in self.run["targets"]:
                 if target not in self.list:
@@ -395,13 +408,14 @@ class Driver:
                 if slug in self.closures[target]:
                     return True
             return False
-        if slug in (self.run["allowed"] or []):
-            return True
-        # A run over every task covers too what a run here left in progress when it ended: no run has it any more.
-        return every_task(self.run) and bool(self.left_by(slug))
+        return slug in (self.run["allowed"] or [])
 
     def left_by(self, slug):
-        return left_by_ended_run(os.path.dirname(self.store.dir), slug, self.name)
+        found = left_by_ended_run(os.path.dirname(self.store.dir), slug, self.name)
+        if found or slug not in self.run.get("left", {}) or slug in self.run["tasks"]:
+            return found
+        # This run's own earlier start, which ended (only an ended run starts again), until this one takes the PR on.
+        return self.name, {"finished": True}, self.run["left"][slug], False
 
     def waits_on(self, slug, left=None):
         """The open question the task's PR waits on: one that blocks the task, or the one the run that left it held it on."""
@@ -802,7 +816,8 @@ class Driver:
                 return "is in the run already"
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             return self.held_outside(slug, task)["text"] if found and found[3] else None
-        if t or slug in self.run["targets"] or self.covers(slug):
+        # Not `covers`: a task an ended run here left is the run's to take on, yet only an add puts it in the run's scope.
+        if t or slug in self.run["targets"] or self.in_scope(slug):
             return "is in the run already"
         return None
 
@@ -945,12 +960,13 @@ class Driver:
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again. `ending`: for the report of this run's end."""
         base = os.path.dirname(self.store.dir)
-        found = run_having(base, slug, self.name)
+        found = run_having(base, slug, self.name) or self.left_by(slug)
         if not found:
             claimed = f", claimed {task['claimed']}" if task.get("claimed") else ""
             return {"text": f"is {task['state']} outside any run on this machine{claimed}: this run leaves it to whoever has it", "blocking": False}
         name, state, t, going = found
-        where = (f"run {name}" if name else "an unnamed run") + (f" (PR #{t['pr']})" if t.get("pr") else "")
+        who = "this run's earlier start" if name == self.name else f"run {name}" if name else "an unnamed run"
+        where = who + (f" (PR #{t['pr']})" if t.get("pr") else "")
         if going:
             return {"text": f"belongs to {where}, which is going: this run leaves it to that one", "blocking": False}
         covered = self.covers(slug)
@@ -963,7 +979,10 @@ class Driver:
         if not covered:
             how = f"`sdd orchestrate start --detach {slug}` takes its PR on{when}"
         elif ending:
-            how = f"`sdd orchestrate start --detach --run {self.name}` takes its PR on{when}"
+            # What holds the PR comes first: a restart takes it on only once that is out of the way.
+            restart = f"`sdd orchestrate start --detach --run {self.name}` takes its PR on"
+            how = (f"question {q} waits for your answer; once it's answered, {restart}" if q else
+                   f"this run couldn't take its PR on: {cant}; once that's cleared, {restart}" if cant else restart)
         elif cant and not q:
             how = f"this run can't take its PR on: {cant}"
         else:
@@ -1758,7 +1777,8 @@ class Driver:
         counts them; blocking notices go only to what the user can act on, one per set of reasons. A spent budget or an ended
         run was the user's call, and a task behind another that never started moves with that one.
         A run with targets has no list: its targets' notices say what holds them."""
-        allowed = self.run["allowed"] or []
+        # The PRs it waited to take on are in it too: an added target's notices say what holds it.
+        allowed = list(dict.fromkeys((self.run["allowed"] or []) + [s for s in self.run.get("take_on", []) if s not in self.run["targets"]]))
         waits = {slug: why for slug, _, why in self.candidates()}
         unstarted = [s for s in allowed if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
         never, idle = {}, {"the run's budget was spent before it started", "the run ended before it started"}
@@ -2224,7 +2244,8 @@ def cmd_start(args):
                     "budget": parse_budget(args.budget) if args.budget else earlier.get("budget"),
                     "replan_limit": args.replan_limit if args.replan_limit is not None else earlier.get("replan_limit", REPLAN_LIMIT),
                     "models": models, "review_areas": review_areas}
-        driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs))
+        # Read before `start` replaces the ended run's state: nothing else records these tasks.
+        driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs), left=left_unfinished(previous or {}))
         store.write("control.json", {})
         with contextlib.suppress(FileNotFoundError):
             os.remove(store.file("status.json"))
@@ -2418,11 +2439,22 @@ def rework_taker(repo, base, slug, pr):
 def run_covers(repo, base, name, state, slug):
     """`Driver.covers` from a run's saved state, with the targets' plan as main has it now."""
     targets = state.get("targets") or {}
+    if slug in (state.get("left") or {}):
+        return True
     if targets:
         return any(slug in target_closure(repo, t) for t in targets)
     if slug in (state.get("allowed") or []):
         return True
     return every_task(state) and bool(left_by_ended_run(base, slug, name))
+
+
+def left_unfinished(state):
+    """The tasks an ended run left unfinished, by slug, with its record of each: held or in flight at its end, or
+    waiting to be taken on (`take_on`), with the record of the earlier start that left it."""
+    tasks, earlier = state.get("tasks") or {}, state.get("left") or {}
+    left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
+    left.update({s: t for s, t in tasks.items() if not t.get("final")})
+    return left
 
 
 def every_task(state):
