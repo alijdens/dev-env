@@ -5,6 +5,7 @@ after: []
 arch: [2026-11-25-runs-share-a-repo-through-git]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-10T10:45:45-03:00 axel.lijdens@gmail.com 40bc25
 ---
 
 ## Goal
