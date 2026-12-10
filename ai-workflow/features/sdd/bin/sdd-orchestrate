@@ -913,6 +913,12 @@ class Driver:
             changes[path] = git(self.orch, "log", "-1", "--format=%H", main, "--", path, check=False).stdout.strip()
         q = t["held"]
         if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
+            # A run here that took the PR over while it was held has it now, though the lock is free again (held, left to the user).
+            other = newest_record(os.path.dirname(self.store.dir), slug, self.name)
+            if other and had_since(other[2]) > had_since(t):
+                who = f"run {other[0]}" if other[0] else "an unnamed run"
+                self.finalize(slug, "taken", f"question {q} is answered, but {who} took PR #{t['pr']} over while it was held", keep_worktree=True)
+                return
             taken = self.take_owner(slug, f"held on {q}, now answered")
             if taken is None:
                 return
@@ -920,8 +926,7 @@ class Driver:
                 # Its worktree stays: the run that took the PR on may be on this machine, working in it.
                 self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
                 return
-            # Taken on again: newer than the record of a run that had the PR while it was held (`run_having`).
-            t["held"], t["owner_ref"], t["taken_at"] = None, self.owner_ref(slug), self.clock()
+            t["held"], t["owner_ref"] = None, self.owner_ref(slug)
             if t.get("held_since"):
                 t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
                 t["held_since"] = None
@@ -2161,6 +2166,12 @@ def run_having(base, slug, but=None):
     over is newer than the run it took it from, which never learns of that and still lists the task as it held it, even
     while it is going. A run started again keeps a PR it left in `left` until it takes it on. A run that gave the task up
     as taken by another doesn't count: its state may be saved after the one that took it."""
+    newest = newest_record(base, slug, but)
+    return newest if newest and not newest[2].get("final") else None
+
+
+def newest_record(base, slug, but=None):
+    """`run_having`'s pick, also when that run let the task go."""
     found = []
     for i, (name, state) in enumerate(run_states(base)):
         if name == but and name is not None:
@@ -2172,8 +2183,7 @@ def run_having(base, slug, but=None):
             continue
         going = is_going(state) and not t.get("final")
         found.append(((had_since(t), going, i), (name, state, t, going)))
-    newest = max(found, key=lambda f: f[0])[1] if found else None
-    return newest if newest and not newest[2].get("final") else None
+    return max(found, key=lambda f: f[0])[1] if found else None
 
 
 def resume_hint(base, name, state):

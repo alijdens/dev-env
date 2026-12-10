@@ -1618,7 +1618,8 @@ def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_re
     assert so.run_having(str(tmp_path), "a", but="started-again")[0] == "took-it-over"
 
 
-def test_a_run_that_takes_its_held_pr_on_again_once_answered_has_a_newer_record_than_a_run_that_had_it_meanwhile(world):
+@pytest.mark.parametrize("meanwhile", ["none", "left it to the user", "holds it on a later question", "was started again and waits to take it on"])
+def test_a_run_whose_held_pr_another_run_took_over_meanwhile_gives_it_up_once_its_question_is_answered(world, meanwhile):
     world.plan(("a",), ("c",))
     world.runner.behaviours.update(worker=[asks_and_holds(world), lambda call: "RUNNING"], fix=lambda call: "RUNNING")
     d = world.driver("first", concurrency=2)
@@ -1626,14 +1627,23 @@ def test_a_run_that_takes_its_held_pr_on_again_once_answered_has_a_newer_record_
         d.tick()
         world.clock.t += so.REFRESH_SECONDS + 1
     assert d.run["tasks"]["a"]["held"] == "q"
-    (world.tmp / "meanwhile").mkdir()  # took the PR over while it was held, then left it to the user
-    (world.tmp / "meanwhile/run.json").write_text(json.dumps(
-        {"pid": None, "finished": 1, "tasks": {"a": {"final": {"state": "user"}, "started": world.clock.t, "taken_at": world.clock.t}}}))
+    took = {"started": world.clock.t, "taken_at": world.clock.t}  # after first held the PR, which never learns of it
+    state = {"none": None,
+             "left it to the user": {"tasks": {"a": {**took, "final": {"state": "user"}}}},
+             "holds it on a later question": {"tasks": {"a": {**took, "final": None, "held": "q2"}}},
+             "was started again and waits to take it on": {"tasks": {}, "left": {"a": {**took, "final": None, "held": "q2"}}, "take_on": ["a"]}}[meanwhile]
+    if state:
+        (world.tmp / "meanwhile").mkdir()
+        (world.tmp / "meanwhile/run.json").write_text(json.dumps({"pid": None, "finished": 1, **state}))
     world.clock.t += 1
     world.on_main(answer_q, "answer q")
     d.tick()
-    assert d.run["tasks"]["a"]["held"] is None
-    assert so.run_having(str(world.tmp), "a", but="another")[0] == "first"
+    if not state:
+        assert d.run["tasks"]["a"]["held"] is None and d.run["tasks"]["a"]["agent"]["role"] == "fix"
+        return
+    final = d.run["tasks"]["a"]["final"]
+    assert (final["state"], final["reason"]) == ("taken", "question q is answered, but run meanwhile took PR #1 over while it was held")
+    assert (so.run_having(str(world.tmp), "a") or [None])[0] == (None if meanwhile == "left it to the user" else "meanwhile")
 
 
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
