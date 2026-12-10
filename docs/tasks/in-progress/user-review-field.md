@@ -5,6 +5,7 @@ after: []
 arch: []
 rules: [2026-12-09-user-review-only-where-needed]
 spec: [user-review, sdd-planning]
+claimed: 2026-12-09T22:31:04-03:00 axel.lijdens@gmail.com c18428
 ---
 
 ## Goal
