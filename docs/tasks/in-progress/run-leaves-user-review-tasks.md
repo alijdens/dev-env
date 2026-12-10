@@ -6,6 +6,7 @@ arch: [2026-11-28-a-deterministic-driver-runs-orchestration]
 rules: [2026-12-09-user-review-only-where-needed]
 spec: [user-review, merge-review-areas]
 uses: [sdd-orchestrate]
+claimed: 2026-12-09T23:21:44-03:00 axel.lijdens@gmail.com bc9456
 ---
 
 ## Goal
