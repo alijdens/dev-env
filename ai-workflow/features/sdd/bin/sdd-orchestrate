@@ -977,7 +977,7 @@ class Driver:
             # The run the lock or the claim names, said only as far as this machine can know it: a run with no state here
             # may be going in another clone.
             holder = self.lock_holder(self.owner_ref(slug))[0] or claim_run(task.get("claimed"))
-            verdict, why, _ = claim_verdict(base, slug, holder)
+            verdict, why, _, _ = claim_verdict(base, slug, holder)
             host_name, _, name = (holder or "").rpartition(":")
             by = (f"claimed by run {name} on {host_name}, which this machine can't check" if verdict == "unknown" else
                   f"claimed by run {name}, which has {NO_STATE}" if why == NO_STATE else
@@ -2447,13 +2447,15 @@ def cmd_claims(args):
     questions = [q for q in sdd_json(repo, *main, "questions", "--all") if q["state"] == "open"]
     # The lock names the run that took the PR on, which may not be the one that claimed it.
     locks = lock_holders(repo) if tasks else {}
-    rows = []
+    rows, yours = [], set()
     for t in tasks:
         slug = t["slug"]
         holder = locks.get(slug) or claim_run(t.get("claimed"))
-        verdict, why, held = claim_verdict(base, slug, holder)
+        verdict, why, held, left_to_you = claim_verdict(base, slug, holder)
         if args.orphaned and verdict != "orphaned":
             continue
+        if left_to_you:
+            yours.add(slug)
         host_name, _, name = (holder or "").rpartition(":")
         prs = host(repo, "pr-find", slug).stdout.split()
         q = next((q["slug"] for q in questions if slug in q["blocks"] or q["slug"] == held), None)
@@ -2474,9 +2476,11 @@ def cmd_claims(args):
         else:
             line = f"run {r['run']}: {r['why']} → orphaned ({pr})" + (f", waits for an answer to question {r['question']}" if r["question"] else "")
         print(f"{r['slug']:<{width}}  {line}")
-    if any(r["verdict"] == "orphaned" and not r["question"] for r in rows):
-        print("an orphaned task goes on with `sdd orchestrate add <slug>` to a run going, `sdd orchestrate start --detach <slug>`, "
-              "or `sdd release <slug>`", file=sys.stderr)
+    # One waiting for an answer, or for the user's review of the PR a run left them, needs neither.
+    stray = [r["slug"] for r in rows if r["verdict"] == "orphaned" and not r["question"] and r["slug"] not in yours]
+    if stray:
+        print(f"{', '.join(stray)}: an orphaned task goes on with `sdd orchestrate add <slug>` to a run going, "
+              "`sdd orchestrate start --detach <slug>`, or `sdd release <slug>`", file=sys.stderr)
 
 
 def describe_holder(holder):
@@ -2514,12 +2518,13 @@ FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "drop
 def claim_verdict(base, slug, holder):
     """Whether anyone works on a task in progress that the run `holder` (`<host>:<run>`, None for no run) has, from that run's
     state on this machine: (verdict, why, the question that run holds the task on). A report for whoever reads it: who takes
-    a task on is still decided by its lock and its claim (adr: 2026-11-25-runs-share-a-repo-through-git)."""
+    a task on is still decided by its lock and its claim (adr: 2026-11-25-runs-share-a-repo-through-git). A fourth value says
+    the run left the task to the user."""
     if not holder:
-        return "outside a run", "claimed outside a run", None
+        return "outside a run", "claimed outside a run", None, False
     host_name, _, name = holder.rpartition(":")
     if host_name != socket.gethostname():
-        return "unknown", "can't check from here", None
+        return "unknown", "can't check from here", None, False
     state = None
     if RUN_NAME_RE.match(name):
         with contextlib.suppress(FileNotFoundError, ValueError):
@@ -2527,19 +2532,24 @@ def claim_verdict(base, slug, holder):
     t = ((state or {}).get("tasks") or {}).get(slug)
     left = slug in ((state or {}).get("left") or {}) or slug in ((state or {}).get("take_on") or [])
     if t is None and not left:
-        return "orphaned", NO_STATE, None
+        return "orphaned", NO_STATE, None, False
     held = (t or {}).get("held")
+    final = (t or {}).get("final")
+    did = FINAL_WORDS.get(final.get("state"), "let it go") if final else None
+    yours = bool(final) and final.get("state") == "user"
+    # What the run did with the task outlives the run: a PR it left to the user waits on them after it ended too.
+    after = f", after it {did}" if did else ""
     if state.get("finished"):
-        return "orphaned", "ended", held
+        return "orphaned", "ended" + after, held, yours
     if not alive(state.get("pid")):
-        return "orphaned", "driver not running", held
+        return "orphaned", "driver not running" + after, held, yours
     if t is None:
-        return "orphaned", "going, and takes its PR on once nothing holds it", None
-    if t.get("final"):
-        return "orphaned", f"going, but {FINAL_WORDS.get(t['final'].get('state'), 'let it go')}", None
+        return "orphaned", "going, and takes its PR on once nothing holds it", None, False
+    if did:
+        return "orphaned", f"going, but {did}", None, yours
     if held:
-        return "orphaned", f"going, but holds it on question {held}", held
-    return "running", "running", None
+        return "orphaned", f"going, but holds it on question {held}", held, False
+    return "running", "running", None, False
 
 
 def rework_taker(repo, base, slug, pr):

@@ -1817,6 +1817,11 @@ def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with
      ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
     (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"), lock_from(world, "t", "laptop:all-2")),
      ["t"], ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
+    # Left to the user by a run that then ended: what the run did with it outlives the run.
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"),
+                    so.Store(str(world.tmp / "all-4")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+                        "t": {"pr": 5, "final": {"state": "user"}}}})),
+     ["t"], ["t never started: it is in-progress, claimed by run all-4 (ended, after it left it to you): this run leaves it to whoever has it"]),
 ])
 def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_holds_it(world, setup, slugs, notices):
     setup(world)
@@ -1827,48 +1832,65 @@ def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_ho
 
 def test_claims_names_each_tasks_run_and_whether_anyone_works_on_it(world, monkeypatch, capsys):
     here = so.socket.gethostname()
-    world.plan(*[(s,) for s in ("live", "left", "lent", "held", "dead", "gone", "far", "solo", "a")])  # a stays todo
-    for slug, run in (("live", "going"), ("left", "going"), ("lent", "gone"), ("held", "ended"), ("dead", "dead"), ("gone", "gone")):
+    slugs = ("live", "left", "lent", "held", "asks", "back", "done", "dead", "stuck", "gone", "far", "solo", "a")  # a stays todo
+    world.plan(*[(s,) for s in slugs])
+    for slug, run in (("live", "going"), ("left", "going"), ("lent", "gone"), ("held", "ended"), ("asks", "going"), ("back", "going"),
+                      ("done", "ended"), ("dead", "dead"), ("stuck", "dead"), ("gone", "gone")):
         claim_on_main(world, slug, run=f"{here}:{run}")
     claim_on_main(world, "far", run="laptop:all-2")
     claim_on_main(world, "solo")
     world.on_main(lambda p: ask_q(p, blocks="held"))
+    world.on_main(lambda p: ask_q(p, q="r"))  # `going` holds asks on it, though it blocks only a
+    world.on_main(lambda p: ask_q(p, blocks="stuck", q="s"))  # blocks stuck, which its run doesn't hold on it
     lock_from(world, "lent", f"{here}:going")  # taken on by `going` from a run that claimed it and is gone: the lock wins
-    world.host_does(lambda s: s["open"].update(live=[1], held=[2], gone=[3]))
+    world.host_does(lambda s: s["open"].update(live=[1], held=[2], gone=[3], done=[4]))
     base = world.repo / ".git/sdd-orchestrate"
-    so.Store(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {
-        "live": {"final": None}, "lent": {"final": None}, "left": {"final": {"state": "user"}}}})
-    so.Store(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {"held": {"final": None, "held": "q"}}})
-    so.Store(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}}})
+    so.Store(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "left": {"back": {"final": None}}, "take_on": ["back"],
+                                                     "tasks": {"live": {"final": None}, "lent": {"final": None}, "left": {"final": {"state": "user"}},
+                                                               "asks": {"final": None, "held": "r"}}})
+    so.Store(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+        "held": {"final": None, "held": "q"}, "done": {"final": {"state": "user"}}}})
+    so.Store(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}, "stuck": {"final": None}}})
     monkeypatch.chdir(world.repo)
 
     def claims(*args):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "claims", *args])
         so.main()
-        return capsys.readouterr().out
+        return capsys.readouterr()
 
-    rows = {r["slug"]: r for r in json.loads(claims("--json"))}
+    rows = {r["slug"]: r for r in json.loads(claims("--json").out)}
     assert {s: (r["run"], r["host"], r["verdict"], r["why"], r["pr"], r["question"]) for s, r in rows.items()} == {
         "live": ("going", here, "running", "running", 1, None),
         "lent": ("going", here, "running", "running", None, None),
         "left": ("going", here, "orphaned", "going, but left it to you", None, None),
+        "asks": ("going", here, "orphaned", "going, but holds it on question r", None, "r"),
+        "back": ("going", here, "orphaned", "going, and takes its PR on once nothing holds it", None, None),
         "held": ("ended", here, "orphaned", "ended", 2, "q"),
+        "done": ("ended", here, "orphaned", "ended, after it left it to you", 4, None),
         "dead": ("dead", here, "orphaned", "driver not running", None, None),
+        "stuck": ("dead", here, "orphaned", "driver not running", None, "s"),
         "gone": ("gone", here, "orphaned", "no state on this machine", 3, None),
         "far": ("all-2", "laptop", "unknown", "can't check from here", None, None),
         "solo": (None, None, "outside a run", "claimed outside a run", None, None),
     }
-    assert claims().splitlines() == [
-        "dead  run dead: driver not running → orphaned (no PR)",
-        "far   run all-2 on laptop: can't check from here",
-        "gone  run gone: no state on this machine → orphaned (PR #3)",
-        "held  run ended: ended → orphaned (PR #2), waits for an answer to question q",
-        "left  run going: going, but left it to you → orphaned (no PR)",
-        "lent  run going: running (no PR)",
-        "live  run going: running (PR #1)",
-        "solo  claimed outside a run",
+    printed = claims()
+    assert printed.out.splitlines() == [
+        "asks   run going: going, but holds it on question r → orphaned (no PR), waits for an answer to question r",
+        "back   run going: going, and takes its PR on once nothing holds it → orphaned (no PR)",
+        "dead   run dead: driver not running → orphaned (no PR)",
+        "done   run ended: ended, after it left it to you → orphaned (PR #4)",
+        "far    run all-2 on laptop: can't check from here",
+        "gone   run gone: no state on this machine → orphaned (PR #3)",
+        "held   run ended: ended → orphaned (PR #2), waits for an answer to question q",
+        "left   run going: going, but left it to you → orphaned (no PR)",
+        "lent   run going: running (no PR)",
+        "live   run going: running (PR #1)",
+        "solo   claimed outside a run",
+        "stuck  run dead: driver not running → orphaned (no PR), waits for an answer to question s",
     ]
-    assert [r["slug"] for r in json.loads(claims("--orphaned", "--json"))] == ["dead", "gone", "held", "left"]
+    # What waits on an answer or on the user's review isn't for `add` or `release`.
+    assert printed.err.startswith("back, dead, gone: an orphaned task goes on with ")
+    assert [r["slug"] for r in json.loads(claims("--orphaned", "--json").out)] == ["asks", "back", "dead", "done", "gone", "held", "left", "stuck"]
 
 
 def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch, tmp_path):
