@@ -970,7 +970,9 @@ class Driver:
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again. `ending`: for the report of this run's end."""
         base = os.path.dirname(self.store.dir)
-        found = run_having(base, slug, self.name) or self.left_by(slug)
+        # A PR this run's earlier start left goes by the newer of its record and another run's, as adopting it does.
+        mine = slug in self.run.get("left", {}) and slug not in self.run["tasks"]
+        found = self.left_by(slug) if mine else run_having(base, slug, self.name) or self.left_by(slug)
         if not found:
             claimed = f", claimed {task['claimed']}" if task.get("claimed") else ""
             return {"text": f"is {task['state']} outside any run on this machine{claimed}: this run leaves it to whoever has it", "blocking": False}
@@ -2092,18 +2094,24 @@ def is_going(state):
 
 
 def run_having(base, slug, but=None):
-    """The run on this machine, other than `but`, that has the task: (name, state, its task, whether it is going), a going
-    one first, else the one that had it last; None when none has it or the last one let it go (merged, left to the user).
-    A run that gave the task up as taken by another doesn't count: its state may be saved after the one that took it."""
-    last = None
-    for name, state in run_states(base):
-        t = (state.get("tasks") or {}).get(slug)
-        if not t or (name == but and name is not None) or (t.get("final") or {}).get("state") == "taken":
+    """The run on this machine, other than `but`, with the newest record of the task (`had_since`): (name, state, its task,
+    whether it is going); None when none has it or that run let it go (merged, left to the user). A run that took a PR
+    over is newer than the run it took it from, which never learns of that and still lists the task as it held it, even
+    while it is going. A run started again keeps a PR it left in `left` until it takes it on. A run that gave the task up
+    as taken by another doesn't count: its state may be saved after the one that took it."""
+    found = []
+    for i, (name, state) in enumerate(run_states(base)):
+        if name == but and name is not None:
             continue
-        if is_going(state) and not t.get("final"):
-            return name, state, t, True
-        last = (name, state, t, False)
-    return last if last and not last[2].get("final") else None
+        t = (state.get("tasks") or {}).get(slug)
+        if not t and slug in (state.get("take_on") or []):
+            t = (state.get("left") or {}).get(slug)
+        if not t or (t.get("final") or {}).get("state") == "taken":
+            continue
+        going = is_going(state) and not t.get("final")
+        found.append(((had_since(t), going, i), (name, state, t, going)))
+    newest = max(found, key=lambda f: f[0])[1] if found else None
+    return newest if newest and not newest[2].get("final") else None
 
 
 def resume_hint(base, name, state):
