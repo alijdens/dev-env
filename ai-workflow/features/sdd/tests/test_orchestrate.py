@@ -708,6 +708,137 @@ def test_a_named_task_an_ended_run_held_is_taken_on_by_the_run_started_again_onc
     assert world.final(again) == {"a": "merged"}
 
 
+@pytest.mark.parametrize("answered", ["before the restart", "while the restarted run goes", "after the restarted run ended too"])
+def test_an_ended_run_over_every_task_started_again_by_its_name_takes_on_the_pr_it_left_held(world, monkeypatch, answered):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    start_detached(world, monkeypatch, "--run", "r", "--merge", "all", "--concurrency", "2")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    assert first.run["tasks"]["a"]["held"] == "q" and first.run["finished"]
+    if answered == "before the restart":
+        world.on_main(answer_q, "answer q")
+    if answered == "while the restarted run goes":
+        world.plan(("c",))
+        world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+
+    start_detached(world, monkeypatch, "--run", "r")
+    again = world.make_driver(RUN_R)
+    again.resume()
+    if answered == "before the restart":
+        assert again.run["tasks"]["a"]["pr"] == 1
+        world.drive(again)
+        assert world.final(again) == {"a": "merged"}
+        return
+    if answered == "after the restarted run ended too":
+        world.drive(again)
+        assert "a" not in again.run["tasks"]
+        restart = "`sdd orchestrate start --detach --run r` takes its PR on"
+        assert texts(again)[-1] == ("a never started: it was left in progress by this run's earlier start (PR #1), which ended: "
+                                    f"question q waits for your answer; once it's answered, {restart}")
+        world.on_main(answer_q, "answer q")
+        start_detached(world, monkeypatch, "--run", "r")
+        third = world.make_driver(RUN_R)
+        third.resume()
+        world.drive(third)
+        assert world.final(third) == {"a": "merged"}
+        return
+    again.tick()
+    assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"] and again.run["tasks"]["c"]["agent"]
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    again.tick()
+    assert again.run["tasks"]["a"]["pr"] == 1 and "a" not in again.run["take_on"]
+    assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
+
+
+def test_an_ended_run_started_again_by_its_name_over_other_tasks_still_takes_on_the_pr_it_left_held(world, monkeypatch):
+    world.plan(("a",), ("b",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.open_pr], fix=world.fix())
+    start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    world.on_main(answer_q, "answer q")
+
+    start_detached(world, monkeypatch, "b", "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert again.run["allowed"] == ["b"] and again.run["tasks"]["a"]["pr"] == 1
+    assert so.run_covers(str(world.repo), os.path.dirname(again.store.dir), "r", again.run, "a")
+    again.resume()
+    world.drive(again)
+    assert world.final(again) == {"a": "merged", "b": "merged"}
+
+
+@pytest.mark.parametrize("restarted", ["r, which took the PR over", "first, while r is still going"])
+@pytest.mark.parametrize("q2", ["answered", "open, blocking only another task"])
+def test_a_run_started_again_goes_by_the_newer_hold_of_a_pr_taken_over_not_the_older_one(world, monkeypatch, q2, restarted):
+    world.plan(("a",))
+
+    def fix_holding(call):
+        world.on_main(lambda p: ask_q(p, q="q2"), "ask q2")
+        return world.fix(extra="\nheld=q2")(call)
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=[fix_holding, world.fix()])
+    start_detached(world, monkeypatch, "a", "--run", "first")
+    first = world.make_driver("repo/.git/sdd-orchestrate/first")
+    first.resume()
+    world.drive(first)
+    world.on_main(answer_q, "answer q")
+    start_detached(world, monkeypatch, "--run", "r")  # over every task: takes a over from first, whose fix holds it on q2
+    r = world.make_driver(RUN_R)
+    r.resume()
+    world.drive(r)
+    assert r.run["tasks"]["a"]["held"] == "q2" and first.store.read("run.json")["tasks"]["a"]["held"] == "q"
+
+    if q2 == "answered":
+        world.on_main(lambda p: answer_q(p, q="q2"), "answer q2")
+    else:
+        world.plan(("b",))
+        path = "docs/questions/open/q2.md"
+        world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace("blocks: [a]", "blocks: [b]")), "q2 blocks b")
+    if restarted.startswith("r"):
+        start_detached(world, monkeypatch, "--run", "r")
+        again = world.make_driver(RUN_R)
+    else:
+        r.store.write("run.json", {**r.run, "pid": os.getpid(), "finished": None})  # other work keeps r going
+        start_detached(world, monkeypatch, "--run", "first")
+        again = world.make_driver("repo/.git/sdd-orchestrate/first")
+    again.resume()
+    if q2 != "answered":
+        assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"]
+        return
+    assert "a: PR #1 was held on q2, now answered: resuming it" in texts(again)
+    again.tick()
+    assert "held question q2 is answered on main" in [c for c in world.runner.calls if c.role == "fix"][-1].prompt
+
+
+def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+    start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    start_detached(world, monkeypatch, "c", "--run", "r")  # at concurrency 1
+    again = world.make_driver(RUN_R)
+    again.resume()
+    again.tick()
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    again.tick()
+    assert "a" not in again.run["tasks"] and again.run["take_on"] == ["a"] and again.run["tasks"]["c"]["agent"]
+
+    agent = again.run["tasks"]["c"]["agent"]  # c's worker stops for re-planning: its slot frees, and nothing merged
+    with open(agent["log"], "a") as f:
+        f.write(json.dumps({"type": "result", "result": "stopped=needs re-planning: it overlaps a"}) + "\n")
+    world.runner.running.discard(agent["pid"])
+    world.drive(again)
+    assert world.final(again) == {"a": "merged", "c": "dropped"}
+
+
 def test_a_run_started_before_runs_recorded_review_areas_resumes_with_none_and_merges_by_risk(world):
     world.plan(("a", "--areas", "web/ui"))
     d = world.driver()
@@ -992,16 +1123,16 @@ def test_a_restarted_driver_reads_the_report_of_an_agent_that_ended_meanwhile(wo
     assert world.final(again) == {"a": "merged"}
 
 
-def ask_q(p, blocks="a"):
-    path = Path(sdd("ask", "q", "--title", "Per key?", "--task", "a", "--blocks", blocks, cwd=p).strip())
+def ask_q(p, blocks="a", q="q"):
+    path = Path(sdd("ask", q, "--title", "Per key?", "--task", "a", "--blocks", blocks, cwd=p).strip())
     text = path.read_text().replace("## Question\n", "## Question\n\nPer key?\n").replace("## Context\n", "## Context\n\nSee a.\n")
     path.write_text(text)
 
 
-def answer_q(p):
-    path = p / "docs/questions/open/q.md"
+def answer_q(p, q="q"):
+    path = p / f"docs/questions/open/{q}.md"
     path.write_text(path.read_text().replace("## Answer\n", "## Answer\n\nPer key.\n"))
-    sdd("answer", "q", cwd=p)
+    sdd("answer", q, cwd=p)
 
 
 def asks_and_holds(world):
@@ -1337,19 +1468,30 @@ def test_the_worktree_an_ended_run_left_is_reused_at_the_prs_head_replaced_behin
     assert (wt / "kept.txt").exists() == (left == "clean at the PR's head")
 
 
-def test_a_task_added_whose_worktree_has_work_in_it_waits_and_is_taken_on_once_the_worktree_is_removed(world):
+@pytest.mark.parametrize("alongside", ["another task in flight", "nothing else"])
+def test_a_task_added_whose_worktree_has_work_in_it_waits_and_is_taken_on_once_the_worktree_is_removed(world, alongside):
     first = held_by_an_ended_run(world)
     wt = Path(first.run["tasks"]["a"]["worktree"])
     (wt / "notes.txt").write_text("not pushed\n")
     world.on_main(answer_q, "answer q")
+    holds = (f"the worktree {wt} has work that isn't pushed: save what you need from it, then `git worktree remove --force {wt}` "
+             "lets the run take it on")
+    if alongside == "nothing else":
+        d = world.driver("every")
+        add(d, "a")
+        assert d.tick()  # the run ends: nothing it owns can move
+        reason = (f"it was left in progress by run first (PR #1), which ended: this run couldn't take its PR on: {holds}; once that's cleared, "
+                  "`sdd orchestrate start --detach --run every` takes its PR on")
+        assert f"\n- a: {reason}\n" in (Path(d.store.dir) / "report.md").read_text()
+        assert f"a never started: {reason}" in texts(d)
+        return
     world.plan(("c",))
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
     d = world.driver("named", slugs=["c"], concurrency=2)
     d.tick()
     add(d, "a")
     d.tick()
-    assert added_notices(d) == [f"added a. Waiting: a on its worktree: the worktree {wt} has work that isn't pushed: save what you need "
-                                f"from it, then `git worktree remove --force {wt}` lets the run take it on"]
+    assert added_notices(d) == [f"added a. Waiting: a on its worktree: {holds}"]
     assert "a" not in d.run["tasks"]
     git("worktree", "remove", "--force", str(wt), cwd=world.repo)
     world.clock.t += so.REFRESH_SECONDS + 1
@@ -2398,6 +2540,25 @@ def test_an_add_leaves_out_tasks_in_the_runs_scope_that_havent_started(world):
     add(d, "a")
     d.tick()
     assert "a" not in d.run["tasks"] and d.run["allowed"] == ["c", "a"] and "added" not in d.run
+
+
+def test_a_task_an_ended_run_held_that_is_released_to_todo_is_added_to_a_run_over_every_task_and_picked(world):
+    first = held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # c keeps the run going
+    d = world.driver("every", concurrency=2)
+    d.tick()
+    assert "a" not in d.run["tasks"]
+    # The user releases a: closes its PR, removes what its attempt left, answers q and moves a back to todo.
+    world.host_does(lambda s: s["open"].update(a=[]))
+    git("worktree", "remove", "--force", first.run["tasks"]["a"]["worktree"], cwd=world.repo)
+    git("branch", "-q", "-D", "a", cwd=world.repo)
+    git("push", "-q", "origin", "--delete", "a", cwd=world.repo)
+    world.on_main(lambda p: (answer_q(p), os.rename(p / "docs/tasks/in-progress/a.md", p / "docs/tasks/todo/a.md")), "release a")
+    add(d, "a")
+    d.tick()
+    assert added_notices(d) == ["added a"]
+    assert d.run["tasks"]["a"]["agent"] and "Task a," in world.runner.calls[-1].prompt
 
 
 def test_tasks_added_once_the_budget_is_spent_dont_start_and_the_notice_says_so(world):
