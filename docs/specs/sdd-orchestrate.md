@@ -23,6 +23,12 @@ A run's task set is the user's: given at its start (named tasks, every startable
 
 Why: a parallel planning session kept adding tasks, so a run over "the ready tasks" never ended (2026-10-31); yet a task the user planned mid-run had to wait for the run to end or for another run. A run over 30 tasks with `--merge all` merged two PRs of another run started with `--merge none` (2026-11-27). Run `today-follow-ups` (`--merge all --approve no`, 19 tasks), started again by its name once two held questions were answered, came back with `merge=none`, `approve=yes` and every ready task, and its report was deleted (2026-12-09).
 
+## A task an ended run left in progress is the next covering run's
+
+A task whose run on this machine ended, or whose driver isn't running, belongs to no run: the next run that covers it takes its PR on once nothing holds it (an open question, a lock another run holds, a worktree with unpushed work), through the task's lock. A run over every task covers these tasks too, though not those of a run still going here, and so does one the user adds such a task to. The answer to a held PR's question is looked for on every refresh, so one that lands mid-run is taken up. A lock left by a gone run here is taken over, and that run, if resumed, gives the task up as taken; the worktree it left is reused when it holds exactly the PR's head, and replaced otherwise unless it has work that isn't pushed.
+
+Why: run `all-4` ended with two PRs held on questions; once both were answered, run `all-6`, over every task, reported them as "in progress outside any run on this machine" and left them, `add` included, and the fix agents started by hand found their branches checked out in `all-4`'s worktrees (2026-12-08).
+
 ## Merges go by the review's risk
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
