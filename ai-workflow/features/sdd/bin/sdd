@@ -976,7 +976,10 @@ def claim_stamp(repo):
     # file and the second one conflicts once the first is merged, instead of merging cleanly.
     who = git("config", "user.email", cwd=repo, check=False).stdout.strip() if repo else ""
     who_part = f" {who}" if who else ""
-    return f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}{who_part} {os.urandom(3).hex()}"
+    # An orchestrated run's agents have SDD_RUN (`<host>:<run>`), so an orphaned claim can be told from a live one.
+    run = os.environ.get("SDD_RUN", "").strip()
+    run_part = f" run={run}" if run else ""
+    return f"{datetime.datetime.now().astimezone().isoformat(timespec='seconds')}{who_part} {os.urandom(3).hex()}{run_part}"
 
 
 def unmet(g, slug, tasks):

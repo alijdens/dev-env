@@ -1858,8 +1858,14 @@ def test_a_target_another_run_has_is_left_to_it_while_that_run_goes_and_is_this_
     assert len(world.pings.sent) == 1
 
 
-def claim_on_main(world, slug):
-    world.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+def claim_on_main(world, slug, run=None):
+    """Claims the task on main as `sdd start` does, by the run `run` (`<host>:<run>`) if given."""
+    def claim(p):
+        path = p / f"docs/tasks/in-progress/{slug}.md"
+        os.rename(p / f"docs/tasks/todo/{slug}.md", path)
+        stamp = "2026-12-09T10:00:00+01:00 dev@example.com a1b2c3" + (f" run={run}" if run else "")
+        path.write_text(path.read_text().replace("---\n", f"---\nclaimed: {stamp}\n", 1))
+    world.on_main(claim, f"claim {slug}")
 
 
 def never_started(d):
@@ -1883,13 +1889,115 @@ def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with
 @pytest.mark.parametrize("setup, slugs, notices", [
     (lambda world: world.plan(("p",), ("b", "--after", "p")), ["b"], ["b never started: prerequisite p isn't in this run"]),
     (lambda world: (world.plan(("t",)), claim_on_main(world, "t")), ["t"],
-     ["t never started: it is in-progress outside any run on this machine: this run leaves it to whoever has it"]),
+     ["t never started: it is in-progress outside any run on this machine, claimed 2026-12-09T10:00:00+01:00 dev@example.com a1b2c3: "
+      "this run leaves it to whoever has it"]),
+    # The run the claim or the lock names, said only as far as this machine knows it: neither text says it ended.
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4")), ["t"],
+     ["t never started: it is in-progress, claimed by run all-4, which has no state on this machine: this run leaves it to whoever has it"]),
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run="laptop:all-2")), ["t"],
+     ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"), lock_from(world, "t", "laptop:all-2")),
+     ["t"], ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
+    # Left to the user by a run that then ended: what the run did with it outlives the run.
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"),
+                    so.Store(str(world.tmp / "all-4")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+                        "t": {"pr": 5, "final": {"state": "user"}}}})),
+     ["t"], ["t never started: it is in-progress, claimed by run all-4 (ended, after it left it to you): this run leaves it to whoever has it"]),
 ])
 def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_holds_it(world, setup, slugs, notices):
     setup(world)
     d = world.drive(world.driver(slugs=slugs))
     assert world.runner.roles() == [] and never_started(d) == notices
     assert world.pings.sent == ["run done: 0 merged, 0 held, 1 never started"]
+
+
+def test_claims_names_each_tasks_run_and_whether_anyone_works_on_it(world, monkeypatch, capsys):
+    here = so.socket.gethostname()
+    slugs = ("live", "left", "lent", "held", "asks", "back", "done", "dead", "stuck", "quit", "gone", "far", "solo", "a")  # a stays todo
+    world.plan(*[(s,) for s in slugs])
+    for slug, run in (("live", "going"), ("left", "going"), ("lent", "gone"), ("held", "ended"), ("asks", "going"), ("back", "going"),
+                      ("done", "ended"), ("dead", "dead"), ("stuck", "dead"), ("quit", "dead"), ("gone", "gone")):
+        claim_on_main(world, slug, run=f"{here}:{run}")
+    claim_on_main(world, "far", run="laptop:all-2")
+    claim_on_main(world, "solo")
+    world.on_main(lambda p: ask_q(p, blocks="held"))
+    world.on_main(lambda p: ask_q(p, q="r"))  # `going` holds asks on it, though it blocks only a
+    world.on_main(lambda p: ask_q(p, blocks="stuck", q="s"))  # blocks stuck, which its run doesn't hold on it
+    lock_from(world, "lent", f"{here}:going")  # taken on by `going` from a run that claimed it and is gone: the lock wins
+    world.host_does(lambda s: s["open"].update(live=[1], held=[2], gone=[3], done=[4]))
+    base = world.repo / ".git/sdd-orchestrate"
+    so.Store(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "left": {"back": {"final": None}}, "take_on": ["back"],
+                                                     "tasks": {"live": {"final": None}, "lent": {"final": None}, "left": {"final": {"state": "user"}},
+                                                               "asks": {"final": None, "held": "r"}}})
+    so.Store(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+        "held": {"final": None, "held": "q"}, "done": {"final": {"state": "user"}}}})
+    so.Store(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}, "stuck": {"final": None},
+                                                                                         "quit": {"final": {"state": "user"}}}})
+    monkeypatch.chdir(world.repo)
+
+    def claims(*args):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "claims", *args])
+        so.main()
+        return capsys.readouterr()
+
+    rows = {r["slug"]: r for r in json.loads(claims("--json").out)}
+    assert {s: (r["run"], r["host"], r["verdict"], r["why"], r["pr"], r["question"]) for s, r in rows.items()} == {
+        "live": ("going", here, "running", "running", 1, None),
+        "lent": ("going", here, "running", "running", None, None),
+        "left": ("going", here, "orphaned", "going, but left it to you", None, None),
+        "asks": ("going", here, "orphaned", "going, but holds it on question r", None, "r"),
+        "back": ("going", here, "orphaned", "going, and takes its PR on once nothing holds it", None, None),
+        "held": ("ended", here, "orphaned", "ended", 2, "q"),
+        "done": ("ended", here, "orphaned", "ended, after it left it to you", 4, None),
+        "dead": ("dead", here, "orphaned", "driver not running", None, None),
+        "stuck": ("dead", here, "orphaned", "driver not running", None, "s"),
+        "quit": ("dead", here, "orphaned", "driver not running, after it left it to you", None, None),
+        "gone": ("gone", here, "orphaned", "no state on this machine", 3, None),
+        "far": ("all-2", "laptop", "unknown", "can't check from here", None, None),
+        "solo": (None, None, "outside a run", "claimed outside a run", None, None),
+    }
+    printed = claims()
+    assert printed.out.splitlines() == [
+        "asks   run going: going, but holds it on question r → orphaned (no PR), waits for an answer to question r",
+        "back   run going: going, and takes its PR on once nothing holds it → orphaned (no PR)",
+        "dead   run dead: driver not running → orphaned (no PR)",
+        "done   run ended: ended, after it left it to you → orphaned (PR #4)",
+        "far    run all-2 on laptop: can't check from here",
+        "gone   run gone: no state on this machine → orphaned (PR #3)",
+        "held   run ended: ended → orphaned (PR #2), waits for an answer to question q",
+        "left   run going: going, but left it to you → orphaned (no PR)",
+        "lent   run going: running (no PR)",
+        "live   run going: running (PR #1)",
+        "quit   run dead: driver not running, after it left it to you → orphaned (no PR)",
+        "solo   claimed outside a run",
+        "stuck  run dead: driver not running → orphaned (no PR), waits for an answer to question s",
+    ]
+    # What waits on an answer or on the user's review isn't for `add` or `release`.
+    assert printed.err.startswith("back, dead, gone: an orphaned task goes on with ")
+    assert [r["slug"] for r in json.loads(claims("--orphaned", "--json").out)] == ["asks", "back", "dead", "done", "gone", "held", "left", "quit", "stuck"]
+
+
+def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch, tmp_path):
+    started = {}
+
+    class Started(Exception):
+        pass
+
+    def driver(repo, store, runner, notifier):
+        started["runner"] = runner
+        raise Started
+
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(so, "Driver", driver)
+    seen = tmp_path / "seen"
+    agent = f"{sys.executable} -c 'import os, sys; open(sys.argv[1], \"w\").write(os.environ[\"SDD_RUN\"])' {seen}"
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--run", "all-4", "--agent-command", agent])
+    with pytest.raises(Started):
+        so.main()
+    runner = started["runner"]
+    pid = runner.start("Follow role-worker.md.", str(tmp_path), str(tmp_path / "log"), session="s")
+    assert runner.procs[pid].wait(timeout=30) == 0
+    assert seen.read_text() == f"{so.socket.gethostname()}:all-4"
 
 
 def holds_on_q(world):
@@ -2708,3 +2816,96 @@ def test_a_run_over_every_task_lists_the_tasks_new_on_main_with_the_add_that_tak
     assert {q["slug"]: q["waits"] for q in status["queue"]} == {"n": "next free slot"}
     d.run["finished"] = {"at": world.clock(), "how": "done"}
     assert d.status()["add_new_on_main"] is None
+
+
+@pytest.mark.parametrize("how", ["start", "targets", "add"])
+def test_a_target_with_needs_is_picked_wherever_it_was_named_but_a_task_with_needs_in_a_targets_plan_is_not(world, how):
+    world.plan(("a",), ("t", "--needs", "user"), ("n", "--needs", "user"), ("u", "--after", "n"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["a", "u"] + (["t"] if how == "start" else []), concurrency=3)
+    d.tick()
+    if how == "targets":
+        d.store.update_control(lambda c: c.update(targets=["a", "u", "t"]))
+    elif how == "add":
+        add(d, "t")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "t"}
+    assert {s: why for s, _, why in d.candidates()} == {"n": "needs user"}
+
+
+def needs_notices(d):
+    return [n["text"] for n in d.run["notices"] if n["blocking"] and " skipped for their needs " in n["text"]]
+
+
+def test_a_target_held_up_by_a_task_skipped_for_its_needs_pings_once_and_an_add_of_the_task_lets_the_run_take_it(world):
+    world.plan(("a",), ("n", "--needs", "user"), ("m", "--after", "n"), ("t", "--after", "m"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # a keeps the run going
+    d = world.driver(targets=["a", "t"], concurrency=2)
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    text = "target t is held up by tasks skipped for their needs (n needs user): `sdd orchestrate add n --run state` names it, so the run takes it"
+    assert (world.pings.sent, needs_notices(d)) == ([text], [text])
+    assert d.store.read("status.json")["notices"][-1]["text"] == text
+
+    add(d, "n")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "n"} and d.run["targets"]["t"]["needs"] is None
+    assert world.pings.sent == [text]
+
+
+def test_no_needs_notice_for_a_paused_target_a_stopping_run_or_a_task_in_progress_outside_the_run(world):
+    world.plan(("a",), ("t", "--after", "a"), ("p", "--needs", "user"), ("u", "--after", "p"))
+    claim_on_main(world, "p")
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # a keeps the run going
+    d = world.driver(targets=["t", "u"], replan_limit=0)
+    d.tick()
+    world.on_main(lambda p: (sdd("new", "n", "--title", "n", "--needs", "user", cwd=p), sdd("dep", "add", "t", "n", cwd=p)))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["targets"]["t"]["paused"] and d.run["targets"]["t"]["needs"] == [["n", ["user"]]] and needs_notices(d) == []
+
+    d.store.update_control(lambda c: c.update({"continue": ["t"], "stop": True}))
+    d.tick()
+    assert not d.run["targets"]["t"]["paused"] and d.run["tasks"]["a"]["agent"] and needs_notices(d) == []
+
+
+def test_a_task_a_run_over_every_task_skips_for_its_needs_is_taken_once_added(world):
+    world.plan(("a",), ("n", "--needs", "user"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    d.tick()
+    assert set(d.run["tasks"]) == {"a"}
+    add(d, "n")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "n"} and added_notices(d) == ["added n"] and d.run["allowed"] == ["a", "n"]
+
+
+def test_a_run_with_nothing_else_to_move_ends_with_the_restart_that_names_the_task_skipped_for_its_needs(world, monkeypatch):
+    world.plan(("n", "--needs", "user"), ("t", "--after", "n"))
+    start_detached(world, monkeypatch, "--target", "t", "--run", "r")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    assert first.run["tasks"] == {}
+    restart = "sdd orchestrate start --detach --run r --target t n"
+    text = f"target t is held up by tasks skipped for their needs (n needs user): the run ended, as nothing else could move: `{restart}` starts it again with it named"
+    assert needs_notices(first) == [text] and world.pings.sent == ["run done: 0 merged, 0 held"]
+    assert so.watch(first.store, 0, is_alive=lambda pid: False)[1][1] == f"- {text}"
+
+    start_detached(world, monkeypatch, *restart.split()[3:])
+    again = world.make_driver(RUN_R)
+    again.resume()
+    again.tick()
+    assert set(again.run["tasks"]) == {"n"}
+
+
+def test_a_targets_own_needs_show_neither_in_the_skipped_section_nor_in_what_holds_it_up(world):
+    world.plan(("a",), ("t", "--needs", "user", "--after", "a"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["t"])
+    d.tick()
+    status = d.status()
+    assert {q["slug"]: q["waits"] for q in status["queue"]} == {"t": "prerequisite a"}
+    report = so.report(status, [])
+    assert "Skipped for their needs" not in report and "Target t: not reached. Held up by: t (prerequisite a)." in report
