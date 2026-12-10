@@ -261,7 +261,7 @@ def test_new_list_show_and_ready_follow_dependencies(repo):
 
     assert "[WIP] fix [x]" in run("list", cwd=repo).stdout  # brackets in a title are not a list
     assert states(repo) == {"a": "todo", "b": "todo", "td": "tech-debt"}
-    assert set(run("ready", cwd=repo).stdout.split("\n")[:-1]) == {"a\ttodo\t[WIP] fix [x]\t1\t\t", "td\ttech-debt\tDebt\t0\t\t"}
+    assert set(run("ready", cwd=repo).stdout.split("\n")[:-1]) == {"a\ttodo\t[WIP] fix [x]\t1\t\t\t", "td\ttech-debt\tDebt\t0\t\t\t"}
     show = run("show", "b", cwd=repo).stdout
     assert "prereqs:\n  a\ttodo" in show and "ready: no, waiting on a" in show
     assert str(repo / "docs/arch" / f"{adr}.md") in run("show", "a", cwd=repo).stdout
@@ -275,7 +275,7 @@ def test_new_list_show_and_ready_follow_dependencies(repo):
 def test_ready_counts_the_work_waiting_behind_each_task(repo):
     for slug, after in (("a", []), ("b", ["a"]), ("c", ["b"]), ("d", [])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t2\t\t\nd\ttodo\tD\t0\t\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t2\t\t\t\nd\ttodo\tD\t0\t\t\t\n"
 
 
 def test_ready_for_a_target_starts_its_longest_chain_first(repo):
@@ -284,9 +284,9 @@ def test_ready_for_a_target_starts_its_longest_chain_first(repo):
                         ("t", ["a", "b1", "b2", "b3"]), ("x", []), ("bx1", ["b"]), ("bx2", ["b"])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
     r = run("ready", "--for", "t", cwd=repo)
-    assert r.stdout == "a0\ttodo\tA0\t3\t\t\t4\nb\ttodo\tB\t4\t\t\t3\n"
+    assert r.stdout == "a0\ttodo\tA0\t3\t\t\t\t4\nb\ttodo\tB\t4\t\t\t\t3\n"
     assert r.stderr == ""
-    assert run("ready", "--for", "a0", cwd=repo).stdout == "a0\ttodo\tA0\t0\t\t\t1\n"
+    assert run("ready", "--for", "a0", cwd=repo).stdout == "a0\ttodo\tA0\t0\t\t\t\t1\n"
     assert "unknown task" in fails("ready", "--for", "zzz", cwd=repo)
     assert "unknown task" in fails("ready", "--for", "", cwd=repo)
 
@@ -317,13 +317,13 @@ def test_ready_for_a_target_takes_the_longest_of_several_paths_and_stops_at_done
     # r reaches t through a -> c and through b: its chain is the longer path, not their sum.
     for slug, after in (("r", []), ("a", ["r"]), ("b", ["r"]), ("c", ["a"]), ("t", ["b", "c"]), ("p", []), ("m", []), ("u", ["m"])):
         run("new", slug, "--title", slug.upper(), *(["--after", *after] if after else []), cwd=repo)
-    assert run("ready", "--for", "t", cwd=repo).stdout == "r\ttodo\tR\t4\t\t\t4\n"
+    assert run("ready", "--for", "t", cwd=repo).stdout == "r\ttodo\tR\t4\t\t\t\t4\n"
     # A done task keeps its `after:` as history: what it once waited on isn't on the way to u.
     run("start", "m", cwd=repo)
     run("done", "m", cwd=repo)
     done_m = next((tmp_path / "data/tasks/done").glob("*/m.md"))
     done_m.write_text(done_m.read_text().replace("after: []", "after: [p]"))
-    assert run("ready", "--for", "u", cwd=repo).stdout == "u\ttodo\tU\t0\t\t\t1\n"
+    assert run("ready", "--for", "u", cwd=repo).stdout == "u\ttodo\tU\t0\t\t\t\t1\n"
 
 
 def test_ready_reports_a_dependency_cycle_instead_of_crashing(repo):
@@ -332,7 +332,7 @@ def test_ready_reports_a_dependency_cycle_instead_of_crashing(repo):
     path = repo / "docs/tasks/todo/a.md"
     path.write_text(path.read_text().replace("after: []", "after: [b]"))  # a hand edit; `sdd dep add` rejects it
     r = run("ready", cwd=repo)
-    assert r.stdout == "x\ttodo\tX\t0\t\t\n"
+    assert r.stdout == "x\ttodo\tX\t0\t\t\t\n"
     assert "dependency cycle: a -> b -> a" in r.stderr
     assert fails("ready", "--for", "t", cwd=repo) == "sdd: dependency cycle: a -> b -> a\n"
 
@@ -532,7 +532,7 @@ def test_open_blocking_question_holds_a_task_like_a_prerequisite(repo):
     assert path == repo / "docs/questions/open/per-key.md"
     assert f"tasks: [a]\narch: [{adr}]\nrules: []\nblocks: [b]\nasked: " in path.read_text()
 
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\t\n"
     assert "ready: no, waiting on question per-key" in run("show", "b", cwd=repo).stdout
     assert "per-key\topen (blocks this task)" in run("show", "b", cwd=repo).stdout
     assert "per-key\topen\t" in run("show", "a", cwd=repo).stdout
@@ -552,7 +552,7 @@ def test_open_blocking_question_holds_a_task_like_a_prerequisite(repo):
     assert answered.is_file() and "answered: " in answered.read_text()
     assert run("questions", cwd=repo).stdout == ""
     assert "per-key\tanswered" in run("questions", "--all", cwd=repo).stdout
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\nb\ttodo\tB\t0\t\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\t\nb\ttodo\tB\t0\t\t\t\n"
     assert "already answered" in fails("answer", "per-key", cwd=repo)
 
 
@@ -768,9 +768,69 @@ def test_needs_marks_tasks_an_agent_cannot_do_alone(repo):
     run("new", "smoke", "--title", "Live smoke", "--needs", "user", "secret", cwd=repo)
     run("new", "a", "--title", "A", cwd=repo)
     assert "needs: [user, secret]" in (repo / "docs/tasks/todo/smoke.md").read_text()
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\nsmoke\ttodo\tLive smoke\t0\tuser,secret\t\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t0\t\t\t\nsmoke\ttodo\tLive smoke\t0\tuser,secret\t\t\n"
     assert "needs: user, secret" in run("show", "smoke", cwd=repo).stdout
     assert "needs:" not in run("show", "a", cwd=repo).stdout
+
+
+def test_user_review_says_what_the_user_checks_and_round_trips(repo):
+    text = 'Check "deploy: prod" on the cluster # banner too'
+    path = Path(run("new", "deploy", "--title", "Deploy", "--user-review", f"  {text} ", cwd=repo).stdout.strip())
+    run("new", "a", "--title", "A", cwd=repo)
+    assert f"\nuser-review: {text}\n" in path.read_text()
+    assert f"\nuser review: {text}\n" in run("show", "deploy", cwd=repo).stdout
+    assert "user review" not in run("show", "a", cwd=repo).stdout
+    assert f"\nuser review: {text}\n" in run("brief", "deploy", cwd=repo).stdout
+    assert f"\nuser review: {text}\n" in run("brief", "deploy", "--review", cwd=repo).stdout
+    assert run("ready", cwd=repo).stdout == f"a\ttodo\tA\t0\t\t\t\ndeploy\ttodo\tDeploy\t0\t\t\t{text}\n"
+    other = 'Look at "x: y" # z'
+    assert run("set", "deploy", "--user-review", other, cwd=repo).stdout == "updated deploy\n"
+    assert f"\nuser-review: {other}\n" in path.read_text() and text not in path.read_text()
+    assert f"\nuser review: {other}\n" in run("show", "deploy", cwd=repo).stdout
+    assert "ok:" in run("validate", cwd=repo).stdout
+
+
+def test_set_user_review_replaces_it_in_any_state_and_no_text_removes_it(repo, tmp_path):
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    run("new", "a", "--title", "A", "--user-review", "the layout", cwd=repo)
+    run("start", "a", cwd=repo)
+    run("set", "a", "--user-review", "the layout on mobile", cwd=repo)
+    assert "\nuser-review: the layout on mobile\n" in (tmp_path / "data/tasks/in-progress/a.md").read_text()
+    run("done", "a", cwd=repo)
+    done = next((tmp_path / "data/tasks/done").glob("*/a.md"))
+    run("set", "a", "--user-review", cwd=repo)
+    assert "user-review" not in done.read_text() and "title: A\n" in done.read_text()
+    run("set", "a", "--user-review", "again", "--areas", "web", cwd=repo)
+    assert "\nuser-review: again\n" in done.read_text() and "areas: [web]" in done.read_text()
+
+
+def test_user_review_refuses_an_empty_or_multiline_text_and_anything_but_a_task(repo):
+    for value in ("", "  ", "a\nuser-review: b", "a\rb"):
+        assert "--user-review" in fails("new", "a", "--title", "A", "--user-review", value, cwd=repo)
+    assert not (repo / "docs/tasks/todo/a.md").exists()
+    path = Path(run("new", "a", "--title", "A", "--user-review", "the layout", cwd=repo).stdout.strip())
+    before = path.read_text()
+    for value in ("", "  ", "a\nstatus: done"):
+        assert "--user-review" in fails("set", "a", "--user-review", value, cwd=repo)
+    assert path.read_text() == before
+
+    a = adr(repo, "store", "--title", "Store")
+    assert f"--user-review applies only to a task; {a} is an architecture decision" in fails("set", a, "--user-review", "x", cwd=repo)
+    spec = Path(run("spec", "export", "--title", "Export", cwd=repo).stdout.strip())
+    task = Path(run("new", "export", "--title", "Export", cwd=repo).stdout.strip())
+    run("set", "export", "--user-review", "the file", cwd=repo)
+    assert "user-review: the file" in task.read_text() and "user-review" not in spec.read_text()
+    assert "--user-review applies only to a task; export is a spec" in fails("set", "export", "--as", "spec", "--user-review", "x", cwd=repo)
+    assert "--title doesn't apply to a task" in fails("set", "a", "--title", "X", cwd=repo)
+    assert "nothing to set: give --title, --areas or --user-review" in fails("set", "a", cwd=repo)
+    assert "--user-review" in run("set", "--help", cwd=repo).stdout
+
+
+def test_validate_fails_on_an_empty_user_review(repo):
+    path = Path(run("new", "a", "--title", "A", cwd=repo).stdout.strip())
+    path.write_text(path.read_text().replace("title: A\n", "title: A\nuser-review:\n"))
+    out = run("validate", cwd=repo, check=False)
+    assert out.returncode == 1 and f"{path}: user-review is empty" in out.stdout
 
 
 def test_questions_since_lists_what_a_run_raised(shared):
@@ -1926,7 +1986,7 @@ def test_done_in_the_code_repo_is_a_working_tree_move(shared):
     dest = run("done", "a", cwd=shared).stdout.strip()
     assert Path(dest).parent.parent.name == "done" and Path(dest).is_file()
     assert git("status", "--porcelain", cwd=shared) != ""
-    assert run("ready", cwd=shared).stdout == "b\ttodo\tB\t0\t\t\n"
+    assert run("ready", cwd=shared).stdout == "b\ttodo\tB\t0\t\t\t\n"
 
 
 def test_release_moves_a_claimed_task_back(shared, tmp_path):
@@ -2047,7 +2107,7 @@ def test_a_bug_is_a_state_of_its_own_started_and_parked_like_tech_debt(repo, tmp
     run("new", "b", "--title", "Broken", "--bug", cwd=repo)
     assert "not allowed with" in fails("new", "c", "--title", "C", "--bug", "--tech-debt", cwd=repo)
     assert states(repo) == {"b": "bug"}
-    assert run("ready", cwd=repo).stdout == "b\tbug\tBroken\t0\t\t\n"
+    assert run("ready", cwd=repo).stdout == "b\tbug\tBroken\t0\t\t\t\n"
     run("start", "b", cwd=repo)
     run("release", "b", "--bug", cwd=repo)
     assert states(repo) == {"b": "bug"}
@@ -2391,8 +2451,8 @@ def test_new_light_marks_the_task_and_ready_and_show_say_so(repo):
     run("new", "t", "--title", "T", "--after", "a", "b", cwd=repo)
     assert "worker: light\n" in (repo / "docs/tasks/todo/a.md").read_text()
     assert "worker" not in (repo / "docs/tasks/todo/b.md").read_text()
-    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\nb\ttodo\tB\t1\t\t\n"
-    assert run("ready", "--for", "t", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\t2\nb\ttodo\tB\t1\t\t\t2\n"
+    assert run("ready", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\t\nb\ttodo\tB\t1\t\t\t\n"
+    assert run("ready", "--for", "t", cwd=repo).stdout == "a\ttodo\tA\t1\tuser\tlight\t\t2\nb\ttodo\tB\t1\t\t\t\t2\n"
     assert "worker: light\n" in run("show", "a", cwd=repo).stdout
     assert "worker:" not in run("show", "b", cwd=repo).stdout
     assert "worker: light\n" in run("brief", "a", cwd=repo).stdout
@@ -2750,20 +2810,20 @@ def test_round_fails_on_areas_it_would_read_cut_short(repo, gh, areas):
 
 def test_list_ready_and_questions_print_json_for_scripts(repo):
     run("spec", "store", "--title", "Store", cwd=repo)
-    run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", "--areas", "web/ui", cwd=repo)
+    run("new", "a", "--title", "A", "--spec", "store", "--needs", "user", "--areas", "web/ui", "--user-review", "the layout", cwd=repo)
     run("new", "b", "--title", "B", "--after", "a", "--light", cwd=repo)
     run("new", "t", "--title", "T", "--after", "b", cwd=repo)
     fill_question(Path(run("ask", "q", "--title", "Q", "--task", "b", "--blocks", "b", cwd=repo).stdout.strip()))
     listed = {t["slug"]: t for t in json.loads(run("list", "--json", cwd=repo).stdout)}
     assert listed["a"] == {"slug": "a", "state": "todo", "date": None, "title": "A", "claimed": "", "areas": ["web/ui"], "after": [],
-                           "spec": ["store"], "uses": [], "needs": ["user"], "worker": ""}
-    assert (listed["b"]["areas"], listed["b"]["after"], listed["b"]["worker"]) == ([], ["a"], "light")
+                           "spec": ["store"], "uses": [], "needs": ["user"], "worker": "", "user_review": "the layout"}
+    assert (listed["b"]["areas"], listed["b"]["after"], listed["b"]["worker"], listed["b"]["user_review"]) == ([], ["a"], "light", "")
     assert json.loads(run("ready", "--json", cwd=repo).stdout) == {
-        "cycle": None, "ready": [{"slug": "a", "state": "todo", "title": "A", "behind": 2, "needs": ["user"], "worker": ""}]}
+        "cycle": None, "ready": [{"slug": "a", "state": "todo", "title": "A", "behind": 2, "needs": ["user"], "worker": "", "user_review": "the layout"}]}
     toward = json.loads(run("ready", "--for", "t", "--json", cwd=repo).stdout)
     assert (toward["target"], toward["done"], toward["closure"]) == ("t", False, ["a", "b", "t"])
     assert toward["stuck"] == {"a": ["needs user"], "b": ["question q"]}
-    assert [r["chain"] for r in toward["ready"]] == [3]
+    assert [(r["chain"], r["user_review"]) for r in toward["ready"]] == [(3, "the layout")]
     [question] = json.loads(run("questions", "--json", cwd=repo).stdout)
     assert question.pop("asked")
     assert question == {"slug": "q", "state": "open", "deferred": False, "title": "Q", "tasks": ["b"], "blocks": ["b"]}
