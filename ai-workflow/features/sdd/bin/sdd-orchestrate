@@ -732,7 +732,12 @@ class Driver:
             self.fill_slots()
         self.write_status()
         self.save()
-        return self.finish_if_done()
+        if self.finish_if_done():
+            return True
+        if self.announce_needs():
+            self.write_status()
+        self.save()
+        return False
 
     def stopping(self):
         control = self.store.control()
@@ -799,8 +804,8 @@ class Driver:
                 if slug not in self.run["targets"]:
                     self.run["targets"][slug] = {"baseline": self.closure(slug), "seen": None, "paused": False, "reached": False}
                     self.settings["targets"].append(slug)
-            elif slug not in (self.run["allowed"] or []):
-                self.run["allowed"] = (self.run["allowed"] or []) + [slug]
+            elif slug not in (self.run["allowed"] or []) or self.skips_for_needs(slug):
+                self.run["allowed"] = list(dict.fromkeys((self.run["allowed"] or []) + [slug]))
                 self.run.setdefault("added", []).append(slug)  # as if named at start: its `needs` don't skip it
             added.append(slug)
         kind = (" as targets" if len(added) > 1 else " as a target") if self.run["targets"] else ""
@@ -827,9 +832,13 @@ class Driver:
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             return self.held_outside(slug, task)["text"] if found and found[3] else None
         # Not `covers`: a task an ended run here left is the run's to take on, yet only an add puts it in the run's scope.
-        if t or slug in self.run["targets"] or self.in_scope(slug):
+        # One the run skips for its `needs` is in scope without being taken: an add names it.
+        if t or slug in self.run["targets"] or (self.in_scope(slug) and not self.skips_for_needs(slug)):
             return "is in the run already"
         return None
+
+    def skips_for_needs(self, slug):
+        return bool(self.list.get(slug, {}).get("needs")) and slug not in self.named()
 
     def guard(self, slug, fn, *args):
         """Runs one step of a task; a command failing in it goes to triage instead of stopping the run."""
@@ -934,6 +943,7 @@ class Driver:
             self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
 
     def check_targets(self):
+        named = self.named()
         for target, info in self.run["targets"].items():
             if info["reached"]:
                 continue
@@ -954,7 +964,12 @@ class Driver:
                     self.notice(f"target {target} {outside['text']}", blocking=outside["blocking"])
                 continue
             info["outside"] = None
-            closure = self.closure(target)
+            r = sdd_json(self.orch, "ready", "--for", target)
+            closure = sorted(r.get("closure") or [])
+            # At any depth, ready or not: `candidates` lists only ready tasks, and a task two targets share under the first.
+            needs = {s: [w.split(" ", 1)[1] for w in why if w.startswith("needs ")] for s, why in (r.get("stuck") or {}).items()
+                     if s not in named and self.list.get(s, {}).get("state") in ("todo", "tech-debt", "bug")}
+            info["needs"] = [[s, n] for s, n in sorted(needs.items()) if n] or None
             done = {s for s, t in self.list.items() if t["state"] == "done"}
             added = sorted(set(closure) - set(info["baseline"]))
             removed = sorted(set(info["baseline"]) - set(closure) - done - set(self.run["tasks"]))
@@ -965,6 +980,30 @@ class Driver:
             if len(added) > self.settings["replan_limit"] and not info["paused"]:
                 info["paused"] = f"grew by {len(added)} tasks since the start: paused until `sdd orchestrate continue --run {self.name} {target}`"
                 self.notice(f"target {target} {info['paused']}", blocking=True)
+
+    def announce_needs(self, ending=False):
+        """Tells the user of each target held up by tasks skipped for their `needs`, as `check_targets` found them, once per
+        set of them, with the command that names them. Called once the pass knows whether the run ends, since `refresh` comes
+        before the end check: `add` while the run goes on, the restart at its end. Returns whether it told of any."""
+        held = {}
+        for target, info in self.run["targets"].items():
+            if not info.get("needs"):
+                info["needs_named"] = None
+            elif not (info["paused"] or info["reached"] or info.get("outside")) and (ending or info["needs"] != info.get("needs_named")):
+                held[target] = info["needs_named"] = info["needs"]
+        every = sorted({s for needs in held.values() for s, _ in needs})
+        for target, needs in held.items():
+            slugs = [s for s, _ in needs]
+            what = "; ".join(f"{s} needs {', '.join(n)}" for s, n in needs)
+            them = "them" if len(slugs) > 1 else "it"
+            if ending:
+                # The flags given replace the stored ones, so the restart gives the targets again.
+                how = (f"the run ended, as nothing else could move: `sdd orchestrate start --detach --run {self.name} "
+                       f"--target {' '.join(self.settings['targets'])} {' '.join(every)}` starts it again with {them} named")
+            else:
+                how = f"`sdd orchestrate add {' '.join(slugs)} --run {self.name}` names {them}, so the run takes {them}"
+            self.notice(f"target {target} is held up by tasks skipped for their needs ({what}): {how}", blocking=True, ping=not ending)
+        return bool(held)
 
     def held_outside(self, slug, task, ending=False):
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
@@ -1613,9 +1652,14 @@ class Driver:
         sha = git(self.orch, "rev-parse", f"{REMOTE}/{main}").stdout.strip()
         return git(self.orch, "cat-file", "-e", f"{sha}:{rel}/tasks/in-progress/{slug}.md", check=False).returncode == 0, sha
 
+    def named(self):
+        """The tasks the user named: given at the start, as targets wherever from, or added. Naming a task is the user
+        saying they'll provide what it needs, so its `needs` don't skip it."""
+        return set(self.settings["slugs"]) | set(self.settings["targets"]) | set(self.run.get("added", []))
+
     def candidates(self):
         """(slug, why it can't start or None), in pick order."""
-        named = set(self.settings["slugs"]) | set(self.run.get("added", []))
+        named = self.named()
         rows = []
         if self.run["targets"]:
             for target, info in self.run["targets"].items():
@@ -1676,6 +1720,7 @@ class Driver:
     def status(self):
         control = self.store.control()
         queue = []
+        named = self.named()
         with contextlib.suppress(Failure):
             for slug, target, why in self.candidates():
                 queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": why or "next free slot"})
@@ -1687,8 +1732,10 @@ class Driver:
                 for slug in r.get("closure", []):
                     if slug in listed:
                         continue
-                    why = r["stuck"].get(slug) or [f"prerequisite {p}" for p in self.list.get(slug, {}).get("after", [])
-                                                   if self.list.get(p, {}).get("state") != "done"]
+                    # A named task runs whatever it needs, so its `needs` hold nothing up.
+                    stuck = [w for w in r["stuck"].get(slug, []) if not (slug in named and w.startswith("needs "))]
+                    why = stuck or [f"prerequisite {p}" for p in self.list.get(slug, {}).get("after", [])
+                                    if self.list.get(p, {}).get("state") != "done"]
                     queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": "; ".join(why)})
         new_on_main = []
         if self.run["allowed"] is not None and not self.settings["slugs"]:
@@ -1783,6 +1830,7 @@ class Driver:
             self.last_refresh = None
             return False
         self.report_never_started()
+        self.announce_needs(ending=True)
         return self.end("done")
 
     def report_never_started(self):
@@ -1796,7 +1844,7 @@ class Driver:
         waits = {slug: why for slug, _, why in self.candidates()}
         unstarted = [s for s in allowed if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
         never, idle = {}, {"the run's budget was spent before it started", "the run ended before it started"}
-        named = set(self.settings["slugs"]) | set(self.run.get("added", []))
+        named = self.named()
         for s in unstarted:
             if (waits.get(s) or "").startswith("needs "):
                 continue  # the report's own section

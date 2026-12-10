@@ -2627,3 +2627,80 @@ def test_a_run_over_every_task_lists_the_tasks_new_on_main_with_the_add_that_tak
     assert {q["slug"]: q["waits"] for q in status["queue"]} == {"n": "next free slot"}
     d.run["finished"] = {"at": world.clock(), "how": "done"}
     assert d.status()["add_new_on_main"] is None
+
+
+@pytest.mark.parametrize("how", ["start", "targets", "add"])
+def test_a_target_with_needs_is_picked_wherever_it_was_named_but_a_task_with_needs_in_a_targets_plan_is_not(world, how):
+    world.plan(("a",), ("t", "--needs", "user"), ("n", "--needs", "user"), ("u", "--after", "n"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["a", "u"] + (["t"] if how == "start" else []), concurrency=3)
+    d.tick()
+    if how == "targets":
+        d.store.update_control(lambda c: c.update(targets=["a", "u", "t"]))
+    elif how == "add":
+        add(d, "t")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "t"}
+    assert {s: why for s, _, why in d.candidates()} == {"n": "needs user"}
+
+
+def needs_notices(d):
+    return [n["text"] for n in d.run["notices"] if n["blocking"] and " skipped for their needs " in n["text"]]
+
+
+def test_a_target_held_up_by_a_task_skipped_for_its_needs_pings_once_and_an_add_of_the_task_lets_the_run_take_it(world):
+    world.plan(("a",), ("n", "--needs", "user"), ("m", "--after", "n"), ("t", "--after", "m"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # a keeps the run going
+    d = world.driver(targets=["a", "t"], concurrency=2)
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    text = "target t is held up by tasks skipped for their needs (n needs user): `sdd orchestrate add n --run state` names it, so the run takes it"
+    assert (world.pings.sent, needs_notices(d)) == ([text], [text])
+    assert d.store.read("status.json")["notices"][-1]["text"] == text
+
+    add(d, "n")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "n"} and d.run["targets"]["t"]["needs"] is None
+    assert world.pings.sent == [text]
+
+
+def test_a_task_a_run_over_every_task_skips_for_its_needs_is_taken_once_added(world):
+    world.plan(("a",), ("n", "--needs", "user"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    d.tick()
+    assert set(d.run["tasks"]) == {"a"}
+    add(d, "n")
+    d.tick()
+    assert set(d.run["tasks"]) == {"a", "n"} and added_notices(d) == ["added n"] and d.run["allowed"] == ["a", "n"]
+
+
+def test_a_run_with_nothing_else_to_move_ends_with_the_restart_that_names_the_task_skipped_for_its_needs(world, monkeypatch):
+    world.plan(("n", "--needs", "user"), ("t", "--after", "n"))
+    start_detached(world, monkeypatch, "--target", "t", "--run", "r")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    world.drive(first)
+    assert first.run["tasks"] == {}
+    restart = "sdd orchestrate start --detach --run r --target t n"
+    text = f"target t is held up by tasks skipped for their needs (n needs user): the run ended, as nothing else could move: `{restart}` starts it again with it named"
+    assert needs_notices(first) == [text] and world.pings.sent == ["run done: 0 merged, 0 held"]
+    assert so.watch(first.store, 0, is_alive=lambda pid: False)[1][1] == f"- {text}"
+
+    start_detached(world, monkeypatch, *restart.split()[3:])
+    again = world.make_driver(RUN_R)
+    again.resume()
+    again.tick()
+    assert set(again.run["tasks"]) == {"n"}
+
+
+def test_a_targets_own_needs_show_neither_in_the_skipped_section_nor_in_what_holds_it_up(world):
+    world.plan(("a",), ("t", "--needs", "user", "--after", "a"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(targets=["t"])
+    d.tick()
+    status = d.status()
+    assert {q["slug"]: q["waits"] for q in status["queue"]} == {"t": "prerequisite a"}
+    report = so.report(status, [])
+    assert "Skipped for their needs" not in report and "Target t: not reached. Held up by: t (prerequisite a)." in report
