@@ -1711,9 +1711,20 @@ def cmd_changes(args):
     print("\n  ".join([kind, *items]))
 
 
+def user_review_text(text):
+    text = text.strip()
+    if not text:
+        raise Error("--user-review needs a text: what the user checks")
+    # Frontmatter is read with splitlines(), which also breaks on \f, \x85, U+2028 and the like.
+    if len(text.splitlines()) > 1:
+        raise Error("--user-review can't contain a newline")
+    return text
+
+
 def cmd_new(args):
     check_slug(args.slug)
     check_areas(args.areas)
+    user_review = None if args.user_review is None else user_review_text(args.user_review)
     proj = find_project(args.dir)
     tasks = proj.tasks()
     if args.slug in tasks:
@@ -1739,6 +1750,8 @@ def cmd_new(args):
         set_meta(path, "needs", args.needs)
     if args.light:
         set_meta(path, "worker", "light")
+    if user_review is not None:
+        set_meta(path, "user-review", user_review)
     print(path)
 
 
@@ -2153,19 +2166,24 @@ def cmd_unlink(args):
 
 
 SET_KINDS = {"adr": "an architecture decision", "rule": "a business rule", "spec": "a spec", "task": "a task"}
+CLEAR = object()  # `sdd set --user-review` with no text; an empty text is refused instead
+# rule: 2026-12-09-user-review-only-where-needed
+USER_REVIEW_HELP = ("what the user checks in its PR, which then waits for their review and blocks unattended merges, whatever its risk; "
+                    "only for work the user asked to review or that agents can't verify (no access to the system, nothing to run), not for risk alone")
 
 
 def cmd_set(args):
-    """Sets the title or areas of an ADR, business rule or spec, or the areas of a task: frontmatter nobody is meant
-    to edit by hand."""
+    """Sets the title or areas of an ADR, business rule or spec, or the areas or user review of a task: frontmatter
+    nobody is meant to edit by hand."""
     proj = find_project(args.dir)
-    if args.title is None and args.areas is None:
-        raise Error("nothing to set: give --title or --areas")
+    if args.title is None and args.areas is None and args.user_review is None:
+        raise Error("nothing to set: give --title, --areas or --user-review")
     title = None if args.title is None else args.title.strip()
     if title == "":
         raise Error("--title can't be empty")
     if title and ("\n" in title or "\r" in title):
         raise Error("--title can't contain a newline")
+    user_review = args.user_review if args.user_review is None or args.user_review is CLEAR else user_review_text(args.user_review)
     check_areas(args.areas or [])
     record = proj.all_records().get(args.name)
     found = {kind: x for kind, x in ((record and record.kind.name, record), ("spec", proj.specs().get(args.name)),
@@ -2174,15 +2192,19 @@ def cmd_set(args):
         raise Error(f"unknown {args.as_}: {args.name}")
     if not found:
         raise Error(f"unknown architecture decision, business rule, spec or task: {args.name}")
-    # A title is never a task's, so a task sharing the name doesn't make the call ambiguous.
+    # A title is never a task's and a user review only a task's, so a name shared with a task isn't ambiguous for them.
     if title is not None and len(found) > 1 and not args.as_:
         found.pop("task", None)
+    if user_review is not None and "task" in found and not args.as_:
+        found = {"task": found["task"]}
     if len(found) > 1 and not args.as_:
         raise Error(f"{args.name} is both {' and '.join(SET_KINDS[k] for k in found)}; pass --as {'|'.join(found)}")
     kind = args.as_ or next(iter(found))
     item = found[kind]
     if kind == "task" and title is not None:
-        raise Error("--title doesn't apply to a task; a task takes --areas")
+        raise Error("--title doesn't apply to a task; a task takes --areas or --user-review")
+    if kind != "task" and user_review is not None:
+        raise Error(f"--user-review applies only to a task; {args.name} is {SET_KINDS[kind]}")
     if getattr(item, "legacy", False):
         raise Error(f"{item.path} has no frontmatter to record it in")
     note = ""
@@ -2202,6 +2224,8 @@ def cmd_set(args):
             note = f"; left its heading `# {real}` as it was, since it isn't the old title"
     if args.areas is not None:
         set_meta(item.path, "areas", args.areas)
+    if user_review is not None:
+        set_meta(item.path, "user-review", None if user_review is CLEAR else user_review)
     print(f"updated {args.name}{note}")
 
 
@@ -2303,7 +2327,8 @@ def cmd_list(args):
             continue
         if args.json:
             rows.append({"slug": slug, "state": t.state, "date": t.date, "title": t.meta.get("title", ""), "claimed": t.meta.get("claimed", ""),
-                         **{k: t.meta.get(k) or [] for k in ("areas", "after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", "")})
+                         **{k: t.meta.get(k) or [] for k in ("areas", "after", "spec", "uses", "needs")}, "worker": t.meta.get("worker", ""),
+                         "user_review": t.meta.get("user-review", "")})
             continue
         print("\t".join([slug, t.state if not t.date else f"done/{t.date}", t.meta.get("title", ""), t.meta.get("claimed", "")]))
     if args.json:
@@ -2334,9 +2359,11 @@ def cmd_ready(args):
     rows = []
     for slug in sorted(ready, key=order):
         t = tasks[slug]
-        row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or []), t.meta.get("worker", "")]
+        row = [slug, t.state, t.meta.get("title", ""), str(behind[slug]), ",".join(t.meta.get("needs") or []), t.meta.get("worker", ""),
+               t.meta.get("user-review", "")]
         rows.append({"slug": slug, "state": t.state, "title": t.meta.get("title", ""), "behind": behind[slug], "needs": t.meta.get("needs") or [],
-                     "worker": t.meta.get("worker", ""), **({"chain": chain[slug]} if args.target is not None else {})})
+                     "worker": t.meta.get("worker", ""), "user_review": t.meta.get("user-review", ""),
+                     **({"chain": chain[slug]} if args.target is not None else {})})
         if not args.json:
             print("\t".join(row + ([str(chain[slug])] if args.target is not None else [])))
     if args.json:
@@ -2408,6 +2435,8 @@ def print_show(data, slug):
         print(f"claimed: {t.meta['claimed']}")
     if t.meta.get("needs"):
         print(f"needs: {', '.join(t.meta['needs'])}")
+    if t.meta.get("user-review"):
+        print(f"user review: {t.meta['user-review']}")
     for key in ("worker", "escalated"):
         if t.meta.get(key):
             print(f"{key}: {t.meta[key]}")
@@ -2890,6 +2919,8 @@ def cmd_validate(args):
             errors.append(f"{path}: escalated needs worker: light; only a light task is escalated")
         elif "escalated" in meta and not (meta["escalated"].isdigit() and int(meta["escalated"]) >= 1):
             errors.append(f"{path}: escalated must be the review round, a positive number, got {meta['escalated']!r}")
+        if meta.get("user-review") == "":
+            errors.append(f"{path}: user-review is empty; say what the user checks, or remove it with `sdd set {slug} --user-review`")
         tasks[slug] = Task(state, path, date, meta)
     for d in proj.state_dirs():
         # Projects set up before ideas existed get their directories from the next mutating command.
@@ -3559,6 +3590,7 @@ def main():
     s.add_argument("--uses", nargs="+", action="extend", default=[], metavar="SPEC", help="specs of components it relies on without changing them: `sdd brief` prints only their summary")
     s.add_argument("--needs", nargs="+", action="extend", default=[], metavar="WHAT", help="what an agent can't provide on its own (e.g. user, secret); `sdd ready` shows it and orchestrated runs skip the task")
     s.add_argument("--light", action="store_true", help="a very simple task: sets `worker: light`, so its worker runs on a cheaper model (`sdd ready` shows it)")
+    s.add_argument("--user-review", metavar="TEXT", help=USER_REVIEW_HELP)
     s.set_defaults(fn=cmd_new)
 
     for kind, what, create_help in ((ADR, "decisions", "create an architecture decision record dated today"),
@@ -3639,11 +3671,13 @@ def main():
     s.add_argument("--amends", nargs="+", action="extend", required=True, metavar="OLD", help="the records it no longer amends")
     s.set_defaults(fn=cmd_unlink)
 
-    s = sub.add_parser("set", help="set the title (and the matching `# ` heading) or replace the areas of an ADR, business rule or spec, or replace the areas of a task in any state")
+    s = sub.add_parser("set", help="set the title (and the matching `# ` heading) or replace the areas of an ADR, business rule or spec, or replace the areas "
+                       "or the user review of a task in any state")
     s.add_argument("name", help="an architecture decision, business rule, spec or task")
     s.add_argument("--as", dest="as_", choices=list(SET_KINDS), help="what the name is, when several kinds share it")
     s.add_argument("--title", help="not for a task")
     s.add_argument("--areas", nargs="*", action="extend", metavar="AREA", help="the new areas, replacing the current ones; none clears them")
+    s.add_argument("--user-review", nargs="?", const=CLEAR, metavar="TEXT", help="only for a task: " + USER_REVIEW_HELP + "; no text removes it")
     s.set_defaults(fn=cmd_set)
 
     s = sub.add_parser("dep", help="add or remove dependencies: TASK (or an open idea) depends on PREREQs")
@@ -3658,12 +3692,13 @@ def main():
 
     s = sub.add_parser("list", help="list tasks: slug, state, title, claim")
     s.add_argument("state", nargs="?", choices=[*OPEN_STATES, "done"])
-    s.add_argument("--json", action="store_true", help="print [{slug, state, date, title, claimed, after, spec, uses, needs, worker}]")
+    s.add_argument("--json", action="store_true", help="print [{slug, state, date, title, claimed, after, spec, uses, needs, worker, user_review}]")
     s.set_defaults(fn=cmd_list)
 
-    s = sub.add_parser("ready", help="list todo/tech-debt/bug tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty)")
+    s = sub.add_parser("ready", help="list todo/tech-debt/bug tasks whose prerequisites are all done: slug, state, title, tasks waiting behind it, needs, worker (light or empty), "
+                       "user review (what the user checks in its PR, or empty)")
     s.add_argument("--for", dest="target", metavar="SLUG", help="only SLUG and the ones it waits on, longest chain to SLUG first; adds that chain's length as a last column, counts only the work waiting on the way to SLUG, and prints to stderr what else holds it up")
-    s.add_argument("--json", action="store_true", help="print {cycle, ready: [{slug, state, title, behind, needs, worker, chain}]}, with --for also target, done, "
+    s.add_argument("--json", action="store_true", help="print {cycle, ready: [{slug, state, title, behind, needs, worker, user_review, chain}]}, with --for also target, done, "
                    "closure (the unfinished tasks it waits on, itself included) and stuck ({slug: [what holds it up]})")
     s.set_defaults(fn=cmd_ready)
 

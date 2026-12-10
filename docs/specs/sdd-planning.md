@@ -37,6 +37,6 @@ Why: the user: "If two tasks are not depending on each other then they should ru
 
 ## What an agent can't do alone is marked
 
-A task that needs a credential, the user's go-ahead for a live run or access to an external system says so in `needs:`; orchestrated runs skip it unless named. An ordering requirement is an `after:`, not a sentence.
+A task that needs a credential, the user's go-ahead for a live run or access to an external system says so in `needs:`; orchestrated runs skip it unless named. A task agents can build but whose PR the user reviews themselves says so in `user-review:`, with what the user checks; the planner proposes it with its reason and sets it only once the user agrees. An ordering requirement is an `after:`, not a sentence.
 
-Why: in a day-long run (2026-10-31), such a task sat in `sdd ready` like any other, and an ordering requirement lived in a sentence instead of `after:`, where nothing enforced it.
+Why: in a day-long run (2026-10-31), such a task sat in `sdd ready` like any other, and an ordering requirement lived in a sentence instead of `after:`, where nothing enforced it. `needs` keeps agents from starting a task, which is too much where only the result needs the user: work they asked to review, or that agents can't verify (rule `2026-12-09-user-review-only-where-needed`). Each such task holds an autonomous run until the user looks at it, so the rule keeps it to those two cases, not to risky work agents can test. Rejected: review areas alone, a standing preference per area, which can't single out one task.
