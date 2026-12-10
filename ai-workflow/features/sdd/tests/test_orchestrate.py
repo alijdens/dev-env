@@ -1777,8 +1777,14 @@ def test_a_target_another_run_has_is_left_to_it_while_that_run_goes_and_is_this_
     assert len(world.pings.sent) == 1
 
 
-def claim_on_main(world, slug):
-    world.on_main(lambda p: os.rename(p / f"docs/tasks/todo/{slug}.md", p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+def claim_on_main(world, slug, run=None):
+    """Claims the task on main as `sdd start` does, by the run `run` (`<host>:<run>`) if given."""
+    def claim(p):
+        path = p / f"docs/tasks/in-progress/{slug}.md"
+        os.rename(p / f"docs/tasks/todo/{slug}.md", path)
+        stamp = "2026-12-09T10:00:00+01:00 dev@example.com a1b2c3" + (f" run={run}" if run else "")
+        path.write_text(path.read_text().replace("---\n", f"---\nclaimed: {stamp}\n", 1))
+    world.on_main(claim, f"claim {slug}")
 
 
 def never_started(d):
@@ -1802,13 +1808,90 @@ def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_end_the_run_with
 @pytest.mark.parametrize("setup, slugs, notices", [
     (lambda world: world.plan(("p",), ("b", "--after", "p")), ["b"], ["b never started: prerequisite p isn't in this run"]),
     (lambda world: (world.plan(("t",)), claim_on_main(world, "t")), ["t"],
-     ["t never started: it is in-progress outside any run on this machine: this run leaves it to whoever has it"]),
+     ["t never started: it is in-progress outside any run on this machine, claimed 2026-12-09T10:00:00+01:00 dev@example.com a1b2c3: "
+      "this run leaves it to whoever has it"]),
+    # The run the claim or the lock names, said only as far as this machine knows it: neither text says it ended.
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4")), ["t"],
+     ["t never started: it is in-progress, claimed by run all-4, which has no state on this machine: this run leaves it to whoever has it"]),
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run="laptop:all-2")), ["t"],
+     ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
+    (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"), lock_from(world, "t", "laptop:all-2")),
+     ["t"], ["t never started: it is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"]),
 ])
 def test_a_named_task_held_outside_the_run_never_starts_and_the_run_says_what_holds_it(world, setup, slugs, notices):
     setup(world)
     d = world.drive(world.driver(slugs=slugs))
     assert world.runner.roles() == [] and never_started(d) == notices
     assert world.pings.sent == ["run done: 0 merged, 0 held, 1 never started"]
+
+
+def test_claims_names_each_tasks_run_and_whether_anyone_works_on_it(world, monkeypatch, capsys):
+    here = so.socket.gethostname()
+    world.plan(*[(s,) for s in ("live", "left", "lent", "held", "dead", "gone", "far", "solo", "a")])  # a stays todo
+    for slug, run in (("live", "going"), ("left", "going"), ("lent", "gone"), ("held", "ended"), ("dead", "dead"), ("gone", "gone")):
+        claim_on_main(world, slug, run=f"{here}:{run}")
+    claim_on_main(world, "far", run="laptop:all-2")
+    claim_on_main(world, "solo")
+    world.on_main(lambda p: ask_q(p, blocks="held"))
+    lock_from(world, "lent", f"{here}:going")  # taken on by `going` from a run that claimed it and is gone: the lock wins
+    world.host_does(lambda s: s["open"].update(live=[1], held=[2], gone=[3]))
+    base = world.repo / ".git/sdd-orchestrate"
+    so.Store(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {
+        "live": {"final": None}, "lent": {"final": None}, "left": {"final": {"state": "user"}}}})
+    so.Store(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {"held": {"final": None, "held": "q"}}})
+    so.Store(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}}})
+    monkeypatch.chdir(world.repo)
+
+    def claims(*args):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "claims", *args])
+        so.main()
+        return capsys.readouterr().out
+
+    rows = {r["slug"]: r for r in json.loads(claims("--json"))}
+    assert {s: (r["run"], r["host"], r["verdict"], r["why"], r["pr"], r["question"]) for s, r in rows.items()} == {
+        "live": ("going", here, "running", "running", 1, None),
+        "lent": ("going", here, "running", "running", None, None),
+        "left": ("going", here, "orphaned", "going, but left it to you", None, None),
+        "held": ("ended", here, "orphaned", "ended", 2, "q"),
+        "dead": ("dead", here, "orphaned", "driver not running", None, None),
+        "gone": ("gone", here, "orphaned", "no state on this machine", 3, None),
+        "far": ("all-2", "laptop", "unknown", "can't check from here", None, None),
+        "solo": (None, None, "outside a run", "claimed outside a run", None, None),
+    }
+    assert claims().splitlines() == [
+        "dead  run dead: driver not running → orphaned (no PR)",
+        "far   run all-2 on laptop: can't check from here",
+        "gone  run gone: no state on this machine → orphaned (PR #3)",
+        "held  run ended: ended → orphaned (PR #2), waits for an answer to question q",
+        "left  run going: going, but left it to you → orphaned (no PR)",
+        "lent  run going: running (no PR)",
+        "live  run going: running (PR #1)",
+        "solo  claimed outside a run",
+    ]
+    assert [r["slug"] for r in json.loads(claims("--orphaned", "--json"))] == ["dead", "gone", "held", "left"]
+
+
+def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch, tmp_path):
+    started = {}
+
+    class Started(Exception):
+        pass
+
+    def driver(repo, store, runner, notifier):
+        started["runner"] = runner
+        raise Started
+
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(so, "Driver", driver)
+    seen = tmp_path / "seen"
+    agent = f"{sys.executable} -c 'import os, sys; open(sys.argv[1], \"w\").write(os.environ[\"SDD_RUN\"])' {seen}"
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--run", "all-4", "--agent-command", agent])
+    with pytest.raises(Started):
+        so.main()
+    runner = started["runner"]
+    pid = runner.start("Follow role-worker.md.", str(tmp_path), str(tmp_path / "log"), session="s")
+    assert runner.procs[pid].wait(timeout=30) == 0
+    assert seen.read_text() == f"{so.socket.gethostname()}:all-4"
 
 
 def holds_on_q(world):

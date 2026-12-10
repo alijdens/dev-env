@@ -6,6 +6,7 @@ command runs with `--no-pr`, and the commands that read a PR's comments reach a 
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1896,6 +1897,20 @@ def test_start_claims_a_batch_atomically(shared, tmp_path):
     assert states(local) == {"x": "in-progress", "y": "todo", "z": "in-progress"}
     assert "claimed: " in run("show", "x", cwd=local).stdout
     assert "claimed: " in run("show", "z", cwd=local).stdout
+
+
+def test_a_claim_made_by_a_runs_agent_names_the_run_after_its_unique_part(tmp_path, monkeypatch):
+    local = init_repo(tmp_path / "local")
+    run("init", "--local", tmp_path / "local-data", cwd=local)
+    for slug in ("x", "y"):
+        run("new", slug, "--title", slug.upper(), cwd=local)
+    monkeypatch.setenv("SDD_RUN", "laptop:all-4")
+    run("start", "x", cwd=local)
+    monkeypatch.delenv("SDD_RUN")
+    run("start", "y", cwd=local)
+    stamp = lambda slug: next(line for line in run("show", slug, cwd=local).stdout.splitlines() if line.startswith("claimed: "))
+    assert re.fullmatch(r"claimed: \S+ [0-9a-f]{6} run=laptop:all-4", stamp("x"))
+    assert re.fullmatch(r"claimed: \S+ [0-9a-f]{6}", stamp("y"))
 
 
 def test_stale_fails_when_behind_main_or_dirty(shared, tmp_path):
