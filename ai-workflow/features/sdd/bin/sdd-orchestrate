@@ -1158,8 +1158,14 @@ class Driver:
         t["approved_head"] = r.get("commit")
         risk = t["risk"] = r.get("risk")
         review_areas = self.settings.get("review_areas") or []
+        # The plan's marker, not a run setting: no merge policy or run flag drops it (rule: 2026-12-09-user-review-only-where-needed).
+        marked = self.list.get(slug, {}).get("user_review")
+        asked = [f"you review this task: {marked}"] if marked else []
         if not risk_allowed(self.settings["merge"], risk):
-            self.hand_to_user(slug, f"approved; risk {risk or 'unrated'} is above merge={self.settings['merge']}")
+            self.hand_to_user(slug, "; ".join([f"approved; risk {risk or 'unrated'} is above merge={self.settings['merge']}", *asked]))
+            return
+        if asked:
+            self.hand_to_user(slug, f"approved; {asked[0]}")
             return
         # A PR's areas are its task's and the ones its reviews say the diff touches; a review that names none leaves it unknown.
         mine = user_reviews(self.list.get(slug, {}).get("areas", []) + r.get("areas", []), review_areas)
@@ -1500,7 +1506,8 @@ class Driver:
             raised = sdd_json(self.orch, "questions", "--since", self.run["started"]["main"])
         flight, held, done = [], [], []
         for slug, t in self.run["tasks"].items():
-            row = {"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "pr": t["pr"], "risk": t.get("risk"), "report": t["report"],
+            row = {"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "user_review": self.list.get(slug, {}).get("user_review", ""),
+                   "pr": t["pr"], "risk": t.get("risk"), "report": t["report"],
                    "picked": t["started"], "time": self.timing(t), "agents": t.get("agents", []), "earlier": t.get("earlier", [])}
             if t["final"]:
                 done.append({**row, **t["final"]})
@@ -1670,6 +1677,9 @@ def report(status, escalations):
     proposed = [line for d in status["done"] if d["state"] == "merged" for line in d["report"] if line.startswith("proposed=")]
     if proposed:
         lines += ["", "## Decisions awaiting acceptance", *[f"- {p.split('=', 1)[1]}" for p in proposed]]
+    yours = [d for d in status["done"] if d["state"] == "user" and d.get("user_review")]
+    if yours:
+        lines += ["", "## Left for your review", *[f"- {d['slug']}: {d['user_review']}" for d in yours]]
     skipped = [q for q in status["queue"] if q["waits"].startswith("needs")]
     if skipped:
         lines += ["", "## Skipped for their needs", *[f"- {q['slug']}: {q['waits']}" for q in skipped]]
@@ -1793,7 +1803,7 @@ async function load() {
   document.getElementById("alerts").innerHTML = alerts.length ? "<h2>Needs you</h2><table class=blocking>" + alerts.map(a => "<tr><td>" + a + "</td></tr>").join("") + "</table>" : "";
   rows(document.getElementById("flight"), ["Task", "Step", "For", "Picked up", "In progress", "PR", "Model"], [...s.in_flight, ...s.held], f =>
     "<tr><td>" + esc(f.slug) + "<div class=meta>" + esc(f.title) + "</div></td><td>" + (f.question ? "held on " + esc(f.question) : esc(f.step) + (f.round ? " r" + f.round : "") +
-    (f.paused ? " (paused)" : "")) + "</td><td>" + (f.since ? ago(f.since) : "") + "</td><td>" + when(f.picked) + "</td><td>" + times(f, s.at) + "</td><td>" +
+    (f.paused ? " (paused)" : "")) + (f.user_review ? " · your review at the end" : "") + "</td><td>" + (f.since ? ago(f.since) : "") + "</td><td>" + when(f.picked) + "</td><td>" + times(f, s.at) + "</td><td>" +
     (f.pr ? "#" + f.pr : "") + "</td><td>" + esc(f.question ? "" : f.model || "default") + "</td></tr>");
   drawGraph(document.getElementById("graph"), s.graph);
   rows(document.getElementById("queue"), ["Task", "Target", "Waits on"], s.queue, q =>
@@ -2070,10 +2080,13 @@ def print_status(store, as_json):
     print(f"run {name} {state}; merge={status['settings']['merge']}, review={','.join(status['settings'].get('review_areas') or []) or 'none'}, "
           f"concurrency {status['settings']['concurrency']}"
           + (f"; progress page {status['ui']}" if status.get("ui") and not status["finished"] else ""))
+    def later(row):
+        return " · your review at the end" if row.get("user_review") else ""
     for f in status["in_flight"]:
-        print(f"  {f['slug']}\t{f['step']}{' r' + str(f['round']) if f['round'] else ''}\t{'#' + str(f['pr']) if f['pr'] else ''}{'  (paused)' if f['paused'] else ''}")
+        print(f"  {f['slug']}\t{f['step']}{' r' + str(f['round']) if f['round'] else ''}{later(f)}"
+              f"\t{'#' + str(f['pr']) if f['pr'] else ''}{'  (paused)' if f['paused'] else ''}")
     for h in status["held"]:
-        print(f"  {h['slug']}\theld on {h['question']}\t#{h['pr']}")
+        print(f"  {h['slug']}\theld on {h['question']}{later(h)}\t#{h['pr']}")
     for q in status["queue"][:10]:
         print(f"  next: {q['slug']}\t{q['waits']}")
     for d in status["done"]:
