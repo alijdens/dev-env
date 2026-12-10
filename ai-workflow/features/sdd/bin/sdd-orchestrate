@@ -908,7 +908,8 @@ class Driver:
                 # Its worktree stays: the run that took the PR on may be on this machine, working in it.
                 self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
                 return
-            t["held"], t["owner_ref"] = None, self.owner_ref(slug)
+            # Taken on again: newer than the record of a run that had the PR while it was held (`run_having`).
+            t["held"], t["owner_ref"], t["taken_at"] = None, self.owner_ref(slug), self.clock()
             if t.get("held_since"):
                 t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
                 t["held_since"] = None

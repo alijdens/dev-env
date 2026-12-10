@@ -1618,6 +1618,24 @@ def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_re
     assert so.run_having(str(tmp_path), "a", but="started-again")[0] == "took-it-over"
 
 
+def test_a_run_that_takes_its_held_pr_on_again_once_answered_has_a_newer_record_than_a_run_that_had_it_meanwhile(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), lambda call: "RUNNING"], fix=lambda call: "RUNNING")
+    d = world.driver("first", concurrency=2)
+    for _ in range(3):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q"
+    (world.tmp / "meanwhile").mkdir()  # took the PR over while it was held, then left it to the user
+    (world.tmp / "meanwhile/run.json").write_text(json.dumps(
+        {"pid": None, "finished": 1, "tasks": {"a": {"final": {"state": "user"}, "started": world.clock.t, "taken_at": world.clock.t}}}))
+    world.clock.t += 1
+    world.on_main(answer_q, "answer q")
+    d.tick()
+    assert d.run["tasks"]["a"]["held"] is None
+    assert so.run_having(str(world.tmp), "a", but="another")[0] == "first"
+
+
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
     world.plan(("a",))
     world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
