@@ -5,6 +5,7 @@ arch: [2026-11-25-runs-share-a-repo-through-git]
 rules: []
 blocks: [held-tasks-of-ended-runs-adopted]
 asked: 2026-12-09
+answered: 2026-12-10
 ---
 
 ## Question
@@ -35,3 +36,5 @@ The task's criteria (`docs/tasks/done/2026-12-09/held-tasks-of-ended-runs-adopte
 Meanwhile the PR keeps the behaviour the criteria ask for. If the answer is option 3, the every-task coverage of ended runs' tasks (`covers`, `left_by_ended_run`, the `held_outside` text) and the local lock takeover (`lock_left`, `check_locks`) come out, with their tests; `add` and the worktree reuse stay, since the user's own command makes the task the run's.
 
 ## Answer
+
+Option 2. The ADR's Intent is that two live runs never work on one PR; a run that ended or whose driver and agent are dead holds nothing. So a run over every task may take on its tasks, and a lock may be forced over when this machine's local state shows its run is gone. The Decision and Consequences of `2026-11-25-runs-share-a-repo-through-git` are restated in place to say so, with no new record. PR #56 stays as it is.
