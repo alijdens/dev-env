@@ -2778,8 +2778,10 @@ def orchestrate_add(world, monkeypatch, *args):
 
 
 def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_they_are_added_too_or_allowed(world, monkeypatch):
-    world.plan(("x",), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"))
+    world.plan(("x",), ("y", "--after", "x"), ("a",), ("f", "--after", "a"), ("d",), ("c", "--after", "d"))
+    world.runner.behaviours["worker"] = world.runs_on
     d = world.driver(RUN_R, slugs=["x"])
+    d.tick()  # x in progress, in this run
     going_run_has(world, "d")
 
     with pytest.raises(SystemExit) as e:
@@ -2792,8 +2794,9 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
                             "or pass --allow-outside-prereqs to add anyway")
     assert d.store.control() == {}
     orchestrate_add(world, monkeypatch, "f", "a")
+    orchestrate_add(world, monkeypatch, "y")
     orchestrate_add(world, monkeypatch, "c", "--allow-outside-prereqs")
-    assert d.store.control() == {"add": ["f", "a", "c"]}
+    assert d.store.control() == {"add": ["f", "a", "y", "c"]}
 
 
 def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_skipped_for_its_needs(world, monkeypatch):
