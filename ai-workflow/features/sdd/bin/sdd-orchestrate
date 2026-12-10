@@ -64,6 +64,8 @@ PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A 
 ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
 DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
 UI_PORT = 8765
+ALLOW_OUTSIDE_HELP = ("take tasks that wait on prerequisites the run won't do itself (not in it, skipped for their `needs`, "
+                      "in progress elsewhere); without it, such tasks are refused")
 
 
 class Error(Exception):
@@ -283,11 +285,12 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings, added=(), stored=False, left=None):
+    def start(self, settings, added=(), stored=False, left=None, outside_ok=False):
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
         tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
-        its record of each (`left_unfinished`)."""
+        its record of each (`left_unfinished`). `outside_ok`: the user allowed tasks waiting on prerequisites
+        outside the run (`refuse_outside_prereqs`)."""
         created = not os.path.isdir(self.orch)
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
@@ -305,25 +308,27 @@ class Driver:
                 added = [s for s in added if s in self.list]
                 if named and not (settings["targets"] or settings["slugs"]):
                     raise Error(f"none of run {self.name}'s tasks is on main any more: name the tasks or targets to start it with")
+            if settings["targets"]:
+                for target in settings["targets"]:
+                    self.run["targets"][target] = {"baseline": sorted(self.plan(target)), "seen": None, "paused": False, "reached": False}
+            elif settings["slugs"]:
+                self.run["allowed"] = list(settings["slugs"])
+            else:
+                every = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
+                self.run["allowed"] = list(dict.fromkeys(every + list(added)))
+                if added:
+                    self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
+            left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"}
+            if left:
+                # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
+                # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
+                self.run["left"], self.run["take_on"] = left, list(left)
+            if not outside_ok:
+                self.refuse_outside_prereqs(settings["targets"] or settings["slugs"], "start")
         except Error:
             if created:  # a start that fails leaves nothing behind: the run it would have replaced stays as it was
                 git(self.repo, "worktree", "remove", "--force", self.orch, check=False)
             raise
-        if settings["targets"]:
-            for target in settings["targets"]:
-                self.run["targets"][target] = {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
-        elif settings["slugs"]:
-            self.run["allowed"] = list(settings["slugs"])
-        else:
-            every = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
-            self.run["allowed"] = list(dict.fromkeys(every + list(added)))
-            if added:
-                self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
-        left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"}
-        if left:
-            # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
-            # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
-            self.run["left"], self.run["take_on"] = left, list(left)
         self.adopt()
         self.save()
 
@@ -404,9 +409,7 @@ class Driver:
             for target in self.run["targets"]:
                 if target not in self.list:
                     continue  # removed on main: `check_targets` pauses it, and `sdd ready --for` would fail
-                if target not in self.closures:
-                    self.closures[target] = set(self.closure(target))  # a reached target's is empty
-                if slug in self.closures[target]:
+                if slug in self.plan(target):  # a reached target's is empty
                     return True
             return False
         return slug in (self.run["allowed"] or [])
@@ -697,6 +700,12 @@ class Driver:
     def closure(self, target):
         return sorted(sdd_json(self.orch, "ready", "--for", target).get("closure") or [])
 
+    def plan(self, slug):
+        """`closure`, kept until the next refresh."""
+        if slug not in self.closures:
+            self.closures[slug] = set(self.closure(slug))
+        return self.closures[slug]
+
     # --- the loop ----------------------------------------------------------------------------
 
     def tick(self):
@@ -840,6 +849,47 @@ class Driver:
 
     def skips_for_needs(self, slug):
         return bool(self.list.get(slug, {}).get("needs")) and slug not in self.named()
+
+    def holder(self, slug):
+        """The run here other than this one that has the task (`run_having`), else the ended run that left it (`left_by`)."""
+        return run_having(os.path.dirname(self.store.dir), slug, self.name) or self.left_by(slug)
+
+    def left_to_others(self, slug):
+        """Whether the run leaves a task in progress to whoever has it, as `held_outside` tells them apart: a run going
+        here, or none here (a session's claim, another machine's run). What a run here left is the next covering run's."""
+        t = self.run["tasks"].get(slug)
+        if (t and not t["final"]) or slug in self.run.get("take_on", []):
+            return False
+        found = self.holder(slug)
+        return not found or found[3]
+
+    def refuse_outside_prereqs(self, given, verb):
+        """Fails when a given task waits on a prerequisite the run won't work on: out of its scope, skipped for its
+        `needs`, or in progress and left to whoever has it. The run would start it anyway and say so only at its end;
+        taking scope it can't finish is the user's call, made with --allow-outside-prereqs
+        (rule: 2026-10-31-the-user-owns-the-decisions). `verb`: the command, start or add."""
+        name = "name it too" if verb == "start" else "add it too"
+        blocks = []
+        for slug in given:
+            rows = []
+            for p in sorted(self.plan(slug) - {slug}):
+                task = self.list[p]
+                # Naming or targeting it doesn't take it from whoever has it.
+                if task["state"] == "in-progress" and self.left_to_others(p):
+                    rows.append(f"{p}: {self.held_outside(p, task)['text']} (wait for it, or pass --allow-outside-prereqs)")
+                    continue
+                needs = task["needs"] if task["state"] != "in-progress" and self.skips_for_needs(p) else []
+                skipped = f"skipped for its needs ({', '.join(needs)})"
+                if not self.covers(p):
+                    # Targeting the task puts its plan in scope, yet `needs` would still skip this one.
+                    target = "" if needs or verb != "start" or self.run["targets"] else f", or use --target {slug}"
+                    rows.append(f"{p}: {task['state']}, not in the run{', and ' + skipped if needs else ''} ({name}{target})")
+                elif needs:
+                    rows.append(f"{p}: {skipped} ({name})")
+            if rows:
+                blocks.append(f"{slug} waits on prerequisites outside the run:\n" + "\n".join(f"  {r}" for r in rows))
+        if blocks:
+            raise Error("\n".join(blocks) + f"\nor pass --allow-outside-prereqs to {verb} anyway")
 
     def guard(self, slug, fn, *args):
         """Runs one step of a task; a command failing in it goes to triage instead of stopping the run."""
@@ -1010,7 +1060,7 @@ class Driver:
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again. `ending`: for the report of this run's end."""
         base = os.path.dirname(self.store.dir)
-        found = run_having(base, slug, self.name) or self.left_by(slug)
+        found = self.holder(slug)
         if not found:
             claimed = f", claimed {task['claimed']}" if task.get("claimed") else ""
             return {"text": f"is {task['state']} outside any run on this machine{claimed}: this run leaves it to whoever has it", "blocking": False}
@@ -2261,6 +2311,7 @@ def restart_line(name, args, driver, report):
 def cmd_start(args):
     repo, base = repo_and_runs()
     name = new_run_name(base, args)
+    created = not os.path.isdir(os.path.join(base, name))
     store = Store(os.path.join(base, name))
     previous = store.read("run.json")
     driver = Driver(repo, store, runner=ClaudeRunner(args.agent_command), notifier=Notifier(name))
@@ -2307,8 +2358,14 @@ def cmd_start(args):
                     "budget": parse_budget(args.budget) if args.budget else earlier.get("budget"),
                     "replan_limit": args.replan_limit if args.replan_limit is not None else earlier.get("replan_limit", REPLAN_LIMIT),
                     "models": models, "review_areas": review_areas}
-        # Read before `start` replaces the ended run's state: nothing else records these tasks.
-        driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs), left=left_unfinished(previous or {}))
+        try:
+            # Read before `start` replaces the ended run's state: nothing else records these tasks.
+            driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs), left=left_unfinished(previous or {}),
+                         outside_ok=args.allow_outside_prereqs)
+        except Error:
+            if created:  # a leftover directory would take the run's name from the next start (`free_name`)
+                shutil.rmtree(store.dir, ignore_errors=True)
+            raise
         store.write("control.json", {})
         with contextlib.suppress(FileNotFoundError):
             os.remove(store.file("status.json"))
@@ -2420,12 +2477,14 @@ def cmd_add(args):
     repo, _ = repo_and_runs()
     store = going_run(args)
     name = os.path.basename(store.dir)
-    local = "mode: local" in sdd(repo, "root").stdout
-    on_main = {t["slug"] for t in sdd_json(repo, *([] if local else ["--main"]), "list")}  # the user's checkout may be behind
+    main = [] if "mode: local" in sdd(repo, "root").stdout else ["--main"]  # the user's checkout may be behind
+    on_main = {t["slug"]: t for t in sdd_json(repo, *main, "list")}
     unknown = [s for s in args.slugs if s not in on_main]
     if unknown:
         raise Error(f"not tasks on main: {', '.join(unknown)}")
     slugs = list(dict.fromkeys(args.slugs))
+    if not args.allow_outside_prereqs:
+        refuse_outside_prereqs_of_add(repo, store, main, on_main, slugs)
 
     def add(c):
         if c.get("stop") or c.get("stop_now"):
@@ -2434,6 +2493,21 @@ def cmd_add(args):
 
     store.update_control(add)
     print(f"asked run {name} to add {', '.join(slugs)}; it takes them at its next pass")
+
+
+def refuse_outside_prereqs_of_add(repo, store, main, tasks, slugs):
+    """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
+    takes them, against main as it is now. Nothing is saved: the driver decides the add on its own."""
+    d = Driver(repo, store)
+    d.list, run = tasks, d.run
+    for s in [t for t in run.get("targets") or {} if t in tasks] + slugs:
+        d.closures[s] = set(sdd_json(repo, *main, "ready", "--for", s).get("closure") or [])
+    if run.get("targets"):
+        run["targets"].update({s: {} for s in slugs})
+    else:
+        run["allowed"] = (run.get("allowed") or []) + slugs
+    run["added"] = run.get("added", []) + slugs
+    d.refuse_outside_prereqs(slugs, "add")
 
 
 def cmd_rework(args):
@@ -2663,6 +2737,7 @@ def main():
     s.add_argument("--agent-command", default=os.environ.get("SDD_AGENT_COMMAND", "claude"), help="the headless agent CLI (default claude)")
     s.add_argument("--detach", action="store_true", help="set the run up, then leave it running in the background and return; output goes to driver.log in the run's state")
     s.add_argument("--ui-port", type=int, default=UI_PORT, help=f"port of the progress page the run serves, or the next free one after it (default {UI_PORT}; 0: none)")
+    s.add_argument("--allow-outside-prereqs", action="store_true", help=ALLOW_OUTSIDE_HELP)
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("status", help="where the run stands: in flight, held, next, done, recent notices (every run going, unless --run names one)")
@@ -2699,6 +2774,7 @@ def main():
                        "else to its tasks (their `needs` don't skip them)")
     s.add_argument("slugs", nargs="+", metavar="SLUG")
     s.add_argument("--run", metavar="NAME", help=run_help)
+    s.add_argument("--allow-outside-prereqs", action="store_true", help=ALLOW_OUTSIDE_HELP)
     s.set_defaults(fn=cmd_add)
 
     s = sub.add_parser("ui", help="serve a run's progress page on its own (a run serves it too, unless started with --ui-port 0)")
