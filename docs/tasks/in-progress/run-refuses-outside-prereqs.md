@@ -5,6 +5,7 @@ after: [held-tasks-of-ended-runs-adopted, named-targets-run-despite-needs]
 arch: []
 rules: [2026-10-31-the-user-owns-the-decisions]
 spec: [sdd-orchestrate]
+claimed: 2026-12-10T14:25:16-03:00 axel.lijdens@gmail.com 748c0f
 ---
 
 ## Goal
