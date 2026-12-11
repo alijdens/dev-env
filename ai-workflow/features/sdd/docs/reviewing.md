@@ -2,7 +2,7 @@
 
 A review checks that a PR delivers its task as planned, and nothing else. It is read-only: report the findings, and don't fix, comment on, approve or merge the PR unless asked (an orchestrated run asks for the report as a comment: `role-review.md`). If the PR isn't checked out, fetch its head into a detached temporary worktree (the review exception in the general guidelines), creating no branches or refs in the repo. Probes (a mutant, a build, a run) go in a worktree only the reviewer uses while the review lasts: that detached temporary worktree; when someone else (the user, a worker) has the PR checked out, another detached worktree of its head, created only once a probe is needed; or, in an orchestrated run whose prompt says so, the task's own worktree (`role-review.md`). Never probe in a checkout the user or a running agent works in, or in a scratch directory other agents may use: a tree mixed from two PRs builds nothing meaningful. Restore each mutant before the next probe, and remove a worktree you created afterwards with `git worktree remove`, not `rm -rf`.
 
-The project's full check suite is the implementer's job and CI's, not the reviewer's: verify that the commit the checks ran on, given with the review request or named in the PR, is the head under review, and run only the targeted checks the findings need.
+The project's full check suite is the implementer's job and CI's, not the reviewer's: verify that the commit the checks ran on, given with the review request or named in the PR, is the head under review, or that the project's own instructions ask for no new run on what the head adds to it (a merge of main, for one), and run only the targeted checks the findings need.
 
 ## Load context
 
