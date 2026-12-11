@@ -1680,7 +1680,7 @@ class Driver:
     # --- picking -----------------------------------------------------------------------------
 
     def fill_slots(self):
-        self.resume_answered()
+        self.take_on_waiting()
         while len(self.in_flight()) < self.settings["concurrency"]:
             slug = self.pick()
             if not slug:
@@ -1711,10 +1711,11 @@ class Driver:
                 self.run["picked"] += 1
             self.guard(slug, self.advance, slug, task)
 
-    def resume_answered(self):
-        """PRs held on a question now answered take the free slots before any new pick, whatever freed them (a merge, a
-        hold, a drop): this run's own holds, then those `adopt` found waiting only for a slot. Left to the refresh, they
-        waited behind new picks until nothing was left to pick, as every freed slot was refilled in the pass that freed it."""
+    def take_on_waiting(self):
+        """PRs the run waits to take on take the free slots before any new pick, whatever freed them (a merge, a hold, a
+        drop): this run's own holds on a question now answered, then those `adopt` found waiting only for a slot (held,
+        left by an ended run, or added). Left to the refresh, they waited behind new picks until nothing was left to pick,
+        as every freed slot was refilled in the pass that freed it."""
         def free():
             return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
         paused = self.store.control().get("paused", [])
@@ -1936,7 +1937,7 @@ class Driver:
             return False  # a merge just made more ready, which only the next refresh sees
         answered = [s for s, t in self.tasks() if t["held"] and self.questions.get(t["held"], {}).get("state") == "answered"]
         if answered:
-            self.last_refresh = None  # `resume_answered` couldn't take them on: it tries again after a refresh
+            self.last_refresh = None  # `take_on_waiting` couldn't take them on: it tries again after a refresh
             return False
         if movable or self.pick():
             return False

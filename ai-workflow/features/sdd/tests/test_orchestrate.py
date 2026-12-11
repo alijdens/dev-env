@@ -1611,6 +1611,24 @@ def test_a_run_at_its_concurrency_takes_its_own_answered_hold_on_in_the_slot_a_m
     assert "held question q is answered on main" in world.runner.calls[-1].prompt and "Task a," in world.runner.calls[-1].prompt
 
 
+def test_a_stopping_run_leaves_its_answered_hold_held_with_a_slot_free(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.runs_on], fix=world.fix())
+    d = world.driver(concurrency=2)
+    for _ in range(2):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q" and d.run["tasks"]["c"]["agent"]
+    d.store.update_control(lambda c: c.update(stop=True))
+    world.on_main(answer_q, "answer q")
+    d.tick()  # a refresh sees the answer with a slot free, c still at work
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    world.drive(d)
+    assert d.run["finished"]["how"] == "stopped"
+    assert d.run["tasks"]["a"]["held"] == "q" and not d.run["tasks"]["a"]["final"]
+    assert "fix" not in world.runner.roles() and sdd_refs(world, "refs/sdd/owner/a") == ""
+
+
 def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_from_saved_its_state_after(world):
     world.plan(("a",))
     world.runner.behaviours["review"] = lambda call: "RUNNING"
