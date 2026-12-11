@@ -1567,9 +1567,19 @@ def test_an_ended_runs_hold_on_a_question_that_blocks_only_another_task_now_is_t
     assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
 
 
-def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once_a_slot_frees(world):
+def tick_until_merged(world, d, slug):
+    """Ticks without a timed refresh coming due until `slug` merges, so the pass that merged it is the last one."""
+    for _ in range(10):
+        d.tick()
+        if (d.run["tasks"][slug]["final"] or {}).get("state") == "merged":
+            return
+        world.clock.t += 1
+    raise AssertionError(f"{slug} didn't merge; agents so far: {world.runner.roles()}")
+
+
+def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_once_a_slot_frees_before_a_new_pick(world):
     held_by_an_ended_run(world)
-    world.plan(("c",))
+    world.plan(("c",), ("d",))
     world.runner.behaviours["worker"] = world.runs_on
     d = world.driver("every")
     d.tick()
@@ -1578,8 +1588,27 @@ def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once
     d.tick()
     assert "a" not in d.run["tasks"] and d.run["tasks"]["c"]["agent"]
     finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
-    world.drive(d)
+    tick_until_merged(world, d, "c")
     assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+    assert d.run["tasks"]["a"]["agent"]["role"] == "fix" and "d" not in d.run["tasks"]
+    assert "held question q is answered on main" in world.runner.calls[-1].prompt
+
+
+def test_a_run_at_its_concurrency_takes_its_own_answered_hold_on_in_the_slot_a_merge_frees_before_a_new_pick(world):
+    world.plan(("a",), ("c",), ("d",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.runs_on, world.runs_on], fix=world.fix())
+    d = world.driver()
+    for _ in range(2):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q" and d.run["tasks"]["c"]["agent"]
+    world.on_main(answer_q, "answer q")
+    d.tick()  # a timed refresh sees the answer, with the slot c holds full
+    assert d.run["tasks"]["a"]["held"] == "q"
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    tick_until_merged(world, d, "c")
+    assert d.run["tasks"]["a"]["held"] is None and d.run["tasks"]["a"]["agent"]["role"] == "fix" and "d" not in d.run["tasks"]
+    assert "held question q is answered on main" in world.runner.calls[-1].prompt and "Task a," in world.runner.calls[-1].prompt
 
 
 def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_from_saved_its_state_after(world):

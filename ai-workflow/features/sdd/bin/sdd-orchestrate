@@ -976,27 +976,32 @@ class Driver:
         changes = t.setdefault("changed_on_main", {})
         for path in mine & set(changed):
             changes[path] = git(self.orch, "log", "-1", "--format=%H", main, "--", path, check=False).stdout.strip()
+
+    def answered_hold(self, t):
         q = t["held"]
-        if q and self.questions.get(q, {}).get("state") == "answered" and len(self.in_flight()) < self.settings["concurrency"]:
-            # A run here that took the PR over while it was held has it now, though the lock is free again (held, left to the user).
-            other = newest_record(os.path.dirname(self.store.dir), slug, self.name)
-            if other and had_since(other[2]) > had_since(t):
-                who = f"run {other[0]}" if other[0] else "an unnamed run"
-                self.finalize(slug, "taken", f"question {q} is answered, but {who} took PR #{t['pr']} over while it was held", keep_worktree=True)
-                return
-            taken = self.take_owner(slug, f"held on {q}, now answered")
-            if taken is None:
-                return
-            if not taken:
-                # Its worktree stays: the run that took the PR on may be on this machine, working in it.
-                self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
-                return
-            t["held"], t["owner_ref"] = None, self.owner_ref(slug)
-            if t.get("held_since"):
-                t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
-                t["held_since"] = None
-            t["inbox"].append(self.answer_line(q))
-            self.notice(f"{slug}: question {q} is answered; a fix worker takes the PR on", slug=slug)
+        return q if q and self.questions.get(q, {}).get("state") == "answered" else None
+
+    def resume_held(self, slug, t, q):
+        """Takes back on a PR this run held on question `q`, now answered, unless another run took it over meanwhile."""
+        # A run here that took the PR over while it was held has it now, though the lock is free again (held, left to the user).
+        other = newest_record(os.path.dirname(self.store.dir), slug, self.name)
+        if other and had_since(other[2]) > had_since(t):
+            who = f"run {other[0]}" if other[0] else "an unnamed run"
+            self.finalize(slug, "taken", f"question {q} is answered, but {who} took PR #{t['pr']} over while it was held", keep_worktree=True)
+            return
+        taken = self.take_owner(slug, f"held on {q}, now answered")
+        if taken is None:
+            return
+        if not taken:
+            # Its worktree stays: the run that took the PR on may be on this machine, working in it.
+            self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
+            return
+        t["held"], t["owner_ref"] = None, self.owner_ref(slug)
+        if t.get("held_since"):
+            t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
+            t["held_since"] = None
+        t["inbox"].append(self.answer_line(q))
+        self.notice(f"{slug}: question {q} is answered; a fix worker takes the PR on", slug=slug)
 
     def answer_line(self, q):
         return f"held question {q} is answered on main: its Answer section (`sdd show {q}` names the file) is the decision to apply"
@@ -1675,6 +1680,7 @@ class Driver:
     # --- picking -----------------------------------------------------------------------------
 
     def fill_slots(self):
+        self.resume_answered()
         while len(self.in_flight()) < self.settings["concurrency"]:
             slug = self.pick()
             if not slug:
@@ -1704,6 +1710,31 @@ class Driver:
             else:
                 self.run["picked"] += 1
             self.guard(slug, self.advance, slug, task)
+
+    def resume_answered(self):
+        """PRs held on a question now answered take the free slots before any new pick, whatever freed them (a merge, a
+        hold, a drop): this run's own holds, then those `adopt` found waiting only for a slot. Left to the refresh, they
+        waited behind new picks until nothing was left to pick, as every freed slot was refilled in the pass that freed it."""
+        def free():
+            return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
+        paused = self.store.control().get("paused", [])
+        try:
+            for slug, t in list(self.tasks()):
+                q = self.answered_hold(t)
+                if q and free():
+                    self.resume_held(slug, t, q)
+                    if not t["held"] and not t["final"] and slug not in paused:
+                        self.guard(slug, self.advance, slug, t)
+            for slug in sorted(self.slot_waits):
+                if not free():
+                    return
+                got = self.adopt_one(slug)
+                if got != ("waits", "for a free slot"):
+                    self.slot_waits.discard(slug)
+                if got[0] == "taken" and slug not in paused:
+                    self.guard(slug, self.advance, slug, self.run["tasks"][slug])
+        except Unreachable as e:
+            self.unreachable(e)
 
     def obstruct(self, slug, why):
         # Not skipped for good: each refresh looks again, and the run takes the task once the user cleared it.
@@ -1905,7 +1936,7 @@ class Driver:
             return False  # a merge just made more ready, which only the next refresh sees
         answered = [s for s, t in self.tasks() if t["held"] and self.questions.get(t["held"], {}).get("state") == "answered"]
         if answered:
-            self.last_refresh = None  # takes them on at the next refresh
+            self.last_refresh = None  # `resume_answered` couldn't take them on: it tries again after a refresh
             return False
         if movable or self.pick():
             return False
