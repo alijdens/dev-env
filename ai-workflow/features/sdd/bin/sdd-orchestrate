@@ -954,6 +954,8 @@ class Driver:
         for t in self.run["tasks"].values():
             if t["final"] or t["held"]:
                 self.release_owner(t)
+        if not self.stopping():
+            self.resume_answered_holds(advance=False)  # ahead of reworks and adoptions: the pass's `advance` starts them
         self.take_reworks()
         self.adopt()
         self.check_targets()
@@ -1711,26 +1713,33 @@ class Driver:
                 self.run["picked"] += 1
             self.guard(slug, self.advance, slug, task)
 
+    def free_slot(self):
+        return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
+
+    def resume_answered_holds(self, advance):
+        """This run's own holds on a question now answered take the free slots before anything else the run takes on."""
+        paused = self.store.control().get("paused", [])
+        for slug, t in list(self.tasks()):
+            q = self.answered_hold(t)
+            if q and self.free_slot():
+                self.resume_held(slug, t, q)
+                if advance and not t["held"] and not t["final"] and slug not in paused:
+                    self.guard(slug, self.advance, slug, t)
+
     def take_on_waiting(self):
         """PRs the run waits to take on take the free slots before any new pick, whatever freed them (a merge, a hold, a
         drop): this run's own holds on a question now answered, then those `adopt` found waiting only for a slot (held,
         left by an ended run, or added). Left to the refresh, they waited behind new picks until nothing was left to pick,
         as every freed slot was refilled in the pass that freed it."""
-        def free():
-            return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
         paused = self.store.control().get("paused", [])
         try:
-            for slug, t in list(self.tasks()):
-                q = self.answered_hold(t)
-                if q and free():
-                    self.resume_held(slug, t, q)
-                    if not t["held"] and not t["final"] and slug not in paused:
-                        self.guard(slug, self.advance, slug, t)
+            self.resume_answered_holds(advance=True)
             for slug in sorted(self.slot_waits):
-                if not free():
+                if not self.free_slot():
                     return
                 got = self.adopt_one(slug)
-                if got != ("waits", "for a free slot"):
+                # "later": the remote couldn't tell; it stays, so the run neither forgets it nor ends before it is taken on.
+                if got != ("waits", "for a free slot") and got[0] != "later":
                     self.slot_waits.discard(slug)
                 if got[0] == "taken" and slug not in paused:
                     self.guard(slug, self.advance, slug, self.run["tasks"][slug])
