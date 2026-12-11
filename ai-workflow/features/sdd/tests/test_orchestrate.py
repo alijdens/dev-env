@@ -1667,7 +1667,7 @@ def test_a_pr_waiting_for_a_slot_whose_take_on_the_host_cut_off_still_waits_and_
     with open(agent["log"], "a") as f:
         f.write(json.dumps({"type": "result", "result": "stopped=needs re-planning: it overlaps a"}) + "\n")
     world.runner.running.discard(agent["pid"])
-    world.host_does(lambda s: s.update(down={"pr-find": 2}))  # both of sdd's attempts
+    world.host_does(lambda s: s.update(down={"pr-find": 4}))  # both of sdd's attempts, here and at the refresh that follows
     world.clock.t += 1
     d.tick()
     assert "a" not in d.run["tasks"] and d.slot_waits == {"a"} and not d.run.get("finished")

@@ -453,7 +453,8 @@ class Driver:
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             if found and found[3] and not found[2].get("held"):
                 continue  # a run going here works on it, and holds its lock
-            if self.adopt_one(slug) == ("waits", "for a free slot"):
+            got = self.adopt_one(slug)
+            if got == ("waits", "for a free slot") or got[0] == "later":
                 self.slot_waits.add(slug)
 
     def adopt_one(self, slug, say=True):
