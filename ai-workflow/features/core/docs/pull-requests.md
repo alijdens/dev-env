@@ -6,7 +6,7 @@ Load this file only when asked to commit or open a PR. These are general prefere
 
 - Branch off the current branch unless told so; never commit directly to the main branch.
 - Write commit messages as a short imperative subject line, plus a body only when the diff alone doesn't explain the *why*.
-- Run the repository's checks (format/lint/type/tests, pre-commit hooks) before committing or opening the PR, and again after every rebase or merge from the base branch, a docs-only one included. Name the commit the checks ran on when reporting them (the PR description or the report), so a reviewer can tell whether the checked tree is the one under review.
+- Run the repository's checks (format/lint/type/tests, pre-commit hooks) before committing or opening the PR. Which of them run again after a rebase or a merge from the base branch is the repository's to say, in its own instructions; when it says nothing, run them all again. Name the commit the checks ran on when reporting them (the PR description or the report), so a reviewer can tell whether the checked tree is the one under review.
 - Before committing, make sure there are no unrelated files in the index to avoid accidentally including unrelated changes.
 
 ## PR size
