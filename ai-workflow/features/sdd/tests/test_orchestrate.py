@@ -1567,9 +1567,19 @@ def test_an_ended_runs_hold_on_a_question_that_blocks_only_another_task_now_is_t
     assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
 
 
-def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once_a_slot_frees(world):
+def tick_until_merged(world, d, slug):
+    """Ticks without a timed refresh coming due until `slug` merges, so the pass that merged it is the last one."""
+    for _ in range(10):
+        d.tick()
+        if (d.run["tasks"][slug]["final"] or {}).get("state") == "merged":
+            return
+        world.clock.t += 1
+    raise AssertionError(f"{slug} didn't merge; agents so far: {world.runner.roles()}")
+
+
+def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_once_a_slot_frees_before_a_new_pick(world):
     held_by_an_ended_run(world)
-    world.plan(("c",))
+    world.plan(("c",), ("d",))
     world.runner.behaviours["worker"] = world.runs_on
     d = world.driver("every")
     d.tick()
@@ -1578,8 +1588,91 @@ def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_only_once
     d.tick()
     assert "a" not in d.run["tasks"] and d.run["tasks"]["c"]["agent"]
     finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
-    world.drive(d)
+    tick_until_merged(world, d, "c")
     assert d.run["tasks"]["a"]["pr"] == 1 and "a: PR #1 was held on q, now answered: resuming it" in texts(d)
+    assert d.run["tasks"]["a"]["agent"]["role"] == "fix" and "d" not in d.run["tasks"]
+    assert "held question q is answered on main" in world.runner.calls[-1].prompt
+
+
+def test_a_run_at_its_concurrency_takes_its_own_answered_hold_on_in_the_slot_a_merge_frees_before_a_new_pick(world):
+    world.plan(("a",), ("c",), ("d",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.runs_on, world.runs_on], fix=world.fix())
+    d = world.driver()
+    for _ in range(2):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q" and d.run["tasks"]["c"]["agent"]
+    world.on_main(answer_q, "answer q")
+    d.tick()  # a timed refresh sees the answer, with the slot c holds full
+    assert d.run["tasks"]["a"]["held"] == "q"
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    tick_until_merged(world, d, "c")
+    assert d.run["tasks"]["a"]["held"] is None and d.run["tasks"]["a"]["agent"]["role"] == "fix" and "d" not in d.run["tasks"]
+    assert "held question q is answered on main" in world.runner.calls[-1].prompt and "Task a," in world.runner.calls[-1].prompt
+
+
+def test_a_stopping_run_leaves_its_answered_hold_held_with_a_slot_free(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[asks_and_holds(world), world.runs_on], fix=world.fix())
+    d = world.driver(concurrency=2)
+    for _ in range(2):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["a"]["held"] == "q" and d.run["tasks"]["c"]["agent"]
+    d.store.update_control(lambda c: c.update(stop=True))
+    world.on_main(answer_q, "answer q")
+    d.tick()  # a refresh sees the answer with a slot free, c still at work
+    finish_running_worker(world, d, "c", next(c for c in world.runner.calls if "Task c," in c.prompt))
+    world.drive(d)
+    assert d.run["finished"]["how"] == "stopped"
+    assert d.run["tasks"]["a"]["held"] == "q" and not d.run["tasks"]["a"]["final"]
+    assert "fix" not in world.runner.roles() and sdd_refs(world, "refs/sdd/owner/a") == ""
+
+
+def test_a_refresh_with_a_slot_free_resumes_the_runs_own_answered_hold_ahead_of_a_pr_an_ended_run_left_held(world):
+    held_by_an_ended_run(world)
+    world.plan(("c",), ("e",))
+
+    def holds_on_r(call):
+        world.on_main(lambda p: ask_q(p, blocks="c", q="r"), "ask r")
+        return world.open_pr(call, held="r")
+    world.runner.behaviours.update(worker=[holds_on_r, world.runs_on], fix=world.fix())
+    d = world.driver("every")
+    for _ in range(2):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert d.run["tasks"]["c"]["held"] == "r" and d.run["tasks"]["e"]["agent"] and "a" not in d.run["tasks"]
+    finish_running_worker(world, d, "e", next(c for c in world.runner.calls if "Task e," in c.prompt))
+    tick_until_merged(world, d, "e")  # frees e's slot, with nothing left to pick
+    world.on_main(answer_q, "answer q")
+    world.on_main(lambda p: answer_q(p, "r"), "answer r")
+    d.tick()  # the refresh the merge asks for finds both answered, and one slot free
+    assert d.run["tasks"]["c"]["held"] is None and d.run["tasks"]["c"]["agent"]
+    assert "c: question r is answered; a fix worker takes the PR on" in texts(d)
+    assert "a" not in d.run["tasks"] and d.slot_waits == {"a"}
+
+
+def test_a_pr_waiting_for_a_slot_whose_take_on_the_host_cut_off_still_waits_and_keeps_the_run_going(world):
+    held_by_an_ended_run(world)
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver("every")
+    d.tick()
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.slot_waits == {"a"} and d.run["tasks"]["c"]["agent"]
+
+    agent = d.run["tasks"]["c"]["agent"]  # c's worker stops for re-planning: its slot frees, and nothing merged
+    with open(agent["log"], "a") as f:
+        f.write(json.dumps({"type": "result", "result": "stopped=needs re-planning: it overlaps a"}) + "\n")
+    world.runner.running.discard(agent["pid"])
+    world.host_does(lambda s: s.update(down={"pr-find": 4}))  # both of sdd's attempts, here and at the refresh that follows
+    world.clock.t += 1
+    d.tick()
+    assert "a" not in d.run["tasks"] and d.slot_waits == {"a"} and not d.run.get("finished")
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "c": "dropped"}
 
 
 def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_from_saved_its_state_after(world):
