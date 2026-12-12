@@ -34,7 +34,7 @@ The new start's `run.json` held only `offline-banner-short`, which all-10 had le
 - Tests:
   - a run stopped with two PRs in flight, started again naming them, takes both on;
   - started again naming neither, it leaves both to the user;
-  - another run naming them still leaves them to the user, as today.
+  - another run naming them: out of this task's scope; `stopped-run-leaves-tasks-to-take-on` makes any run take a stopped task on.
 
 ## Notes
 
