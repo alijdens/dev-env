@@ -939,6 +939,22 @@ def test_an_agent_that_ends_without_a_report_is_tried_once_more_then_its_task_is
     assert d.run["tasks"]["a"]["final"] == {"state": "dropped", "reason": "the worker agent ended without a usable report, twice", "at": world.clock.t}
 
 
+def test_a_worker_whose_pr_line_goes_on_past_the_url_still_has_its_pr_taken_through_to_merge(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: world.open_pr(call).replace("\nchecks=", " (head abc123)\nchecks=", 1)
+    d = world.drive(world.driver())
+    assert d.run["tasks"]["a"]["pr"] == 1
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_worker_whose_pr_line_names_no_number_has_its_task_dropped_and_the_run_goes_on(world):
+    world.plan(("a",), ("b",))
+    world.runner.behaviours["worker"] = [lambda call: "pr=see the branch\nchecks=abc123", world.open_pr]
+    d = world.drive(world.driver())
+    assert d.run["tasks"]["a"]["final"]["reason"] == "the worker's report names no PR number: pr=see the branch"
+    assert world.final(d) == {"a": "dropped", "b": "merged"}
+
+
 def move_on_main(world, slug, src, dst):
     def move(p):
         (p / f"docs/tasks/{dst}").mkdir(parents=True, exist_ok=True)
