@@ -1267,7 +1267,13 @@ class Driver:
         if stopped and not first(report, "pr"):
             self.drop(slug, f"worker stopped: {stopped}")
             return
-        t["pr"] = int(re.search(r"(\d+)\s*$", first(report, "pr")).group(1))
+        pr = first(report, "pr") or ""
+        # Workers add to the URL at times ("…/pull/12 (head abc123)"): the number ends its first word.
+        number = re.search(r"(\d+)/?$", pr.split()[0]) if pr.split() else None
+        if not number:
+            self.drop(slug, f"the worker's report names no PR number: pr={pr}")
+            return
+        t["pr"] = int(number.group(1))
         t["checks"] = first(report, "checks")
         t["session"] = agent["session"]
         self.after_work(slug, t, report)
