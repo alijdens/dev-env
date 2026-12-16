@@ -35,6 +35,12 @@ A claim a run's worker makes names that run, and the lock of a PR names the run 
 
 Why: after a restart on 2026-12-09, three tasks were "in progress outside any run on this machine" with nothing naming the run that had them, and one of them, approved by a run that was then stopped, waited on the user without anything saying so.
 
+## A dropped task's work is kept, and its retake resumes it
+
+A drop doesn't mean the work is wrong: what an attempt did, committed or not, stays in git on the task's branch (pushed as the run's settings say), and any later pick of the task resumes from it, with main merged in, rather than start next to it or wait for the user to clear it. The head it resumes from is archived first, so starting over is the worker's explicit choice and never deletes the earlier work. Only what can't be told apart without the user waits for them: local and pushed heads that diverged, a checkout in the way.
+
+Why: in turnos run `all-3` (2026-12-16), 12 of 17 drops were checks broken by main or by machine load and 2 were false stalls, many with their implementation done (28 and 30 files in two of them); each retake started over from main, after the user had to save or delete the leftovers by hand.
+
 ## Merges go by the review's risk
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.

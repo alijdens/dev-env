@@ -2077,6 +2077,19 @@ def test_start_branch_fails_instead_of_branching_from_a_stale_main(repo, tmp_pat
     assert run("start", "b", "--branch", cwd=repo).stdout == "claimed b\non branch b from origin/main\n"
 
 
+def test_start_branch_on_the_task_branch_of_an_earlier_attempt_keeps_its_commits(repo, tmp_path):
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    run("new", "a", "--title", "A", cwd=repo)
+    add_remote(repo, tmp_path / "remote.git")
+    git("switch", "-q", "-c", "a", cwd=repo)
+    (repo / "x").write_text("x")
+    git("add", "x", cwd=repo)
+    git("commit", "-q", "-m", "earlier attempt", cwd=repo)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert run("start", "a", "--branch", cwd=repo).stdout == "claimed a\non branch a already, with its commits: merge origin/main into it\n"
+    assert (git("branch", "--show-current", cwd=repo), git("rev-parse", "HEAD", cwd=repo)) == ("a", head)
+
+
 def test_start_branch_in_shared_mode_needs_the_claim_on_main(shared):
     assert "--branch takes a single task" in fails("start", "a", "b", "--branch", cwd=shared)
     assert "needs the claim on main first" in fails("start", "a", "--branch", "--no-pr", cwd=shared)
@@ -2186,7 +2199,8 @@ def test_init_records_the_models_of_orchestrated_runs_per_slot_and_config_reads_
     assert "older version" not in run("validate", cwd=repo).stdout
     run("init", "--model-stronger", "none", cwd=repo)
     assert json.loads(run("config", "--json", cwd=repo).stdout) == {
-        "host": "github", "merge_method": "squash", "auto_merge": False, "models": {"default": "claude-opus-5-5", "light": "haiku"}, "review_areas": []}
+        "host": "github", "merge_method": "squash", "auto_merge": False, "models": {"default": "claude-opus-5-5", "light": "haiku"}, "review_areas": [],
+        "push_dropped": None}
     agents = repo / "AGENTS.md"
     agents.write_text(agents.read_text().replace("light=haiku", "cheap=haiku"))  # by hand
     assert "give any of default=<model> light=<model> stronger=<model>" in fails("config", cwd=repo)
@@ -2210,6 +2224,17 @@ def test_init_records_the_areas_the_user_reviews_and_config_reads_them(repo, tmp
     assert "sdd-review-areas" not in (repo / "AGENTS.md").read_text()
     assert "review areas" not in run("config", cwd=repo).stdout
     assert "only apply to shared mode" in fails("init", "--local", str(tmp_path / "data"), "--review-area", "ios", cwd=repo)
+
+
+def test_init_records_what_runs_push_of_a_dropped_tasks_work_and_config_reads_it(repo):
+    run("init", "--push-dropped", "all", cwd=repo)
+    run("init", "--review-area", "ios", cwd=repo)  # kept when not given
+    assert "sdd: docs\nsdd-review-areas: ios\nsdd-push-dropped: all\n\n" in (repo / "AGENTS.md").read_text()
+    assert json.loads(run("config", "--json", cwd=repo).stdout)["push_dropped"] == "all"
+    assert "push dropped: all" in run("config", cwd=repo).stdout
+    agents = repo / "AGENTS.md"
+    agents.write_text(agents.read_text().replace("sdd-push-dropped: all", "sdd-push-dropped: wip"))  # by hand
+    assert "`sdd-push-dropped: wip`: give one of committed, all, none" in fails("config", cwd=repo)
 
 
 def test_claims_wait_until_the_host_says_merged_and_delete_their_branch(shared, tmp_path, gh):

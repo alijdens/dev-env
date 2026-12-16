@@ -614,7 +614,8 @@ def test_an_ended_run_started_again_by_its_name_keeps_its_settings_and_tasks_unl
     assert again.run["started"] != first.run["started"]
     assert capsys.readouterr().err.splitlines()[-1] == (
         "starting ended run r again with its earlier settings: merge=all, approve=no, concurrency 4, review=none, budget 9 tasks, replan limit 5, "
-        f"models light=haiku, default=the agent tool's own, stronger={so.DEFAULT_MODELS['stronger']}; over 3 tasks; its report is now {store / 'report-1.md'}")
+        f"models light=haiku, default=the agent tool's own, stronger={so.DEFAULT_MODELS['stronger']}, push-dropped=committed; over 3 tasks; "
+        f"its report is now {store / 'report-1.md'}")
     assert (store / "report-1.md").read_text() == report and not (store / "report.md").exists()
     again.resume()
     world.drive(again)
@@ -1026,33 +1027,146 @@ def test_a_task_released_on_main_while_in_flight_stays_dropped_until_its_prerequ
     assert [c.role for c in world.runner.calls if "Task c," in c.prompt] == ["worker", "worker", "review"]
 
 
-def test_a_dropped_task_whose_worktree_kept_uncommitted_work_waits_for_the_user_to_clear_it_and_is_then_taken_again(world):
+def resumes(world, seen):
+    """A worker resuming an earlier attempt: notes where it starts, claims on main, merges main into the branch, builds."""
+    def worker(call):
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        seen.update(branch=git("branch", "--show-current", cwd=call.cwd), head=git("rev-parse", "HEAD", cwd=call.cwd), prompt=call.prompt)
+        move_on_main(world, slug, "todo", "in-progress")
+        git("fetch", "-q", "origin", cwd=call.cwd)
+        git("merge", "-q", "--no-edit", "origin/main", cwd=call.cwd)
+        return world.push_pr(call) + "\nresumed=kept: the draft fits the task"
+    return worker
+
+
+def remote_ref(world, ref):
+    return subprocess.run(["git", "rev-parse", "-q", "--verify", ref], cwd=world.remote, capture_output=True, text=True).stdout.strip()
+
+
+def test_a_dropped_tasks_uncommitted_work_is_kept_on_its_branch_and_its_retake_resumes_from_it(world):
     world.plan(("a",), ("c",))
-    world.runner.behaviours["worker"] = [world.runs_on, stops_for_re_planning(world, "c", leave="half done\n"), world.open_pr]
+    seen = {}
+    world.runner.behaviours["worker"] = [world.runs_on, stops_for_re_planning(world, "c", leave="half done\n"), resumes(world, seen)]
     d = world.driver(concurrency=2)
     d.tick()
     world.clock.t += 1
     d.tick()
-    wt = d.worktree("c")
-    assert d.run["tasks"]["c"]["final"]["state"] == "dropped" and os.path.isdir(wt)
+    reason = "worker stopped: needs re-planning: it overlaps a"
+    head = git("rev-parse", "refs/heads/c", cwd=world.repo)
+    assert git("log", "-1", "--format=%s", head, cwd=world.repo) == f"WIP: uncommitted work of the dropped attempt ({reason})"
+    assert git("show", f"{head}:draft.txt", cwd=world.repo) == "half done"
+    assert not os.path.exists(d.worktree("c")) and not remote_ref(world, "refs/heads/c")  # a WIP commit stays local by default
+    assert d.run["tasks"]["c"]["kept"] == {"branch": "c", "head": head, "commits": 1, "wip": True, "pushed": None, "pr": None}
+    assert world.pings.sent[-1] == (f"c: dropped: {reason}; work kept on branch c (1 commit, WIP; local only); `sdd release c` re-plans it, "
+                                    "and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's")
 
     move_on_main(world, "c", "in-progress", "todo")
     world.clock.t += so.REFRESH_SECONDS + 1
     d.tick()
-    why = f"the worktree of an earlier attempt is still at {wt}: save what you need from it, then `git worktree remove --force {wt}`"
-    assert world.pings.sent[-1] == f"c: waits for you: {why}; this run takes it then, if it is still going"
-    assert [q["waits"] for q in d.store.read("status.json")["queue"] if q["slug"] == "c"] == [f"waits for you: {why}"]
-    assert "skipped" not in d.run and world.runner.roles() == ["worker", "worker"]
+    assert (seen["branch"], seen["head"]) == ("c", head)
+    assert git("rev-parse", "refs/sdd/attempts/c/1", cwd=world.repo) == head
+    lines = seen["prompt"].splitlines()
+    assert lines[1].startswith(f"It resumes an earlier attempt (role-worker.md, \"Resuming an earlier attempt\"): the worktree is on branch c at {head[:12]}, "
+                               "kept as refs/sdd/attempts/c/1 too; its 1 commit(s) not on origin/main")
+    assert f"That attempt ended (dropped): {reason}" in lines and any(line.startswith("A WIP commit holds") for line in lines)
+    assert lines[-1].startswith("Merge origin/main into the branch (never rebase)")
+    assert not any("waits for you" in p for p in world.pings.sent)
 
-    git("worktree", "remove", "--force", wt, cwd=world.repo)
-    world.clock.t += so.REFRESH_SECONDS + 1
-    d.tick()
-    assert world.pings.sent[-1] == "c: waits for you: the local branch c of an earlier attempt is still there: save what you need from it, then `git branch -D c`; this run takes it then, if it is still going"
-
-    git("branch", "-D", "c", cwd=world.repo)
     finish_running_worker(world, d, "a", world.runner.calls[0])
     world.drive(d)
     assert world.final(d) == {"a": "merged", "c": "merged"}
+    assert "resumed=kept: the draft fits the task" in d.run["tasks"]["c"]["report"]
+    assert "resumed=kept: the draft fits the task" in Path(d.store.file("report.md")).read_text()
+
+
+@pytest.mark.parametrize("policy", ["committed", "all", "none"])
+def test_a_drop_pushes_the_branchs_commits_and_its_wip_commit_only_as_the_run_says(world, policy):
+    world.plan(("c",))
+
+    def commits_then_stops(call):
+        stops_for_re_planning(world, "c", leave="half done\n")(call)
+        (Path(call.cwd) / "done.txt").write_text("done\n")
+        git("add", "done.txt", cwd=call.cwd)
+        git("commit", "-q", "-m", "part one", cwd=call.cwd)
+        return "stopped=needs re-planning"
+
+    world.runner.behaviours["worker"] = [commits_then_stops]
+    d = world.driver(push_dropped=policy)
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    head = git("rev-parse", "refs/heads/c", cwd=world.repo)
+    committed = git("rev-parse", "refs/heads/c~1", cwd=world.repo)
+    assert remote_ref(world, "refs/heads/c") == {"committed": committed, "all": head, "none": ""}[policy]
+    where = {"committed": f"pushed up to {committed[:12]}, the WIP commit local only", "all": "pushed", "none": "local only"}[policy]
+    assert any(f"work kept on branch c (2 commits, WIP; {where})" in p for p in world.pings.sent)
+
+
+def test_a_stopped_run_keeps_its_tasks_uncommitted_work_on_their_branch(world):
+    world.plan(("c",))
+
+    def leaves_work(call):
+        world.runs_on(call)
+        (Path(call.cwd) / "draft.txt").write_text("half done\n")
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = [leaves_work]
+    d = world.driver()
+    d.tick()
+    d.store.update_control(lambda c: c.update(stop_now=True))
+    d.tick()
+    assert d.run["tasks"]["c"]["final"]["state"] == "user" and not os.path.exists(d.worktree("c"))
+    assert git("log", "-1", "--format=%s", "refs/heads/c", cwd=world.repo) == (
+        "WIP: uncommitted work of the dropped attempt (the run stopped before this task's next step)")
+
+
+def pushed_branch(world, slug, text):
+    """A branch of an earlier attempt with one commit, pushed from another clone."""
+    git("pull", "-q", "--ff-only", cwd=world.planner)
+    git("checkout", "-q", "-b", slug, cwd=world.planner)
+    (world.planner / f"{slug}-{text}.txt").write_text(text)
+    git("add", "-A", cwd=world.planner)
+    git("commit", "-q", "-m", text, cwd=world.planner)
+    git("push", "-q", "origin", slug, cwd=world.planner)
+    head = git("rev-parse", "HEAD", cwd=world.planner)
+    git("checkout", "-q", "main", cwd=world.planner)
+    return head
+
+
+def test_a_task_whose_branch_is_only_on_the_remote_is_resumed_from_it_and_its_archive_is_pushed(world):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "remote work")
+    seen = {}
+    world.runner.behaviours["worker"] = [resumes(world, seen)]
+    d = world.drive(world.driver())
+    assert (seen["branch"], seen["head"]) == ("c", head)
+    assert remote_ref(world, "refs/sdd/attempts/c/1") == head == git("rev-parse", "refs/sdd/attempts/c/1", cwd=world.repo)
+    assert "That attempt ended" not in seen["prompt"]  # no run here had it
+    assert world.final(d) == {"c": "merged"}
+
+
+def test_a_task_whose_local_and_pushed_branches_diverged_waits_for_the_user(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # a keeps the run going
+    remote = pushed_branch(world, "c", "remote work")
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("branch", "c", "origin/main", cwd=world.repo)
+    other = world.tmp / "other"
+    git("worktree", "add", "-q", str(other), "c", cwd=world.repo)
+    (other / "local.txt").write_text("local work\n")
+    git("add", "-A", cwd=other)
+    git("commit", "-q", "-m", "local work", cwd=other)
+    local = git("rev-parse", "HEAD", cwd=other)
+    d = world.driver(concurrency=2)
+    d.tick()
+    assert world.pings.sent[-1].startswith(f"c: waits for you: its branch c is checked out in {other}: ")
+
+    git("worktree", "remove", str(other), cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert world.pings.sent[-1].startswith(f"c: waits for you: its branch c diverged: {local[:12]} here, {remote[:12]} on origin: ")
+    assert not any("Task c," in c.prompt for c in world.runner.calls)
+    assert git("rev-parse", "refs/heads/c", cwd=world.repo) == local
 
 
 def test_a_drop_whose_look_at_main_fails_still_drops_the_task_and_says_so(world, monkeypatch):
