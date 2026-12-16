@@ -1260,6 +1260,7 @@ def test_a_worktree_left_at_the_tasks_path_on_its_branch_is_reused_with_its_unco
     wt = d.worktree("c")
     git("fetch", "-q", "origin", cwd=world.repo)
     git("worktree", "add", "-q", "-b", "c", wt, "origin/main", cwd=world.repo)
+    assert d.resume_point("c", act=False) == (None, None) and os.path.isdir(wt) and git("branch", "--list", "c", cwd=world.repo)
     (Path(wt) / "done.txt").write_text("done\n")
     git("add", "-A", cwd=wt)
     git("commit", "-q", "-m", "part one", cwd=wt)
