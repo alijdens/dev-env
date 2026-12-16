@@ -952,8 +952,13 @@ class Driver:
         self.apply_control()
         obstructed = self.run.get("obstructed", {})
         for slug, old in list(obstructed.items()):
+            if self.held_elsewhere(slug):
+                del obstructed[slug]  # no longer the user's to clear: the pick skips it
+                continue
             try:
-                why = self.resume_point(slug)[1]
+                why = self.resume_point(slug, act=False)[1]
+            except Unreachable:
+                raise
             except Failure as e:
                 why = f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
             if not why:
@@ -1701,18 +1706,22 @@ class Driver:
         out = git(self.repo, "log", "--format=%H %s", head, "--not", f"{REMOTE}/{self.default_branch()}", check=False).stdout
         return [tuple(line.split(" ", 1)) if " " in line else (line, "") for line in out.splitlines()]
 
-    def push_kept(self, slug, commits):
-        """Pushes the kept branch as the run's `push_dropped` says: its commits, the WIP ones on top of them included only
-        with `all`, since uncommitted work may hold what was never meant to leave the machine (a secret not ignored).
-        Returns the commit pushed, or None."""
+    def pushable(self, commits, remote=None):
+        """The newest of `commits` (`ahead_of_main`'s) the run's `push_dropped` lets leave the machine, or None: the WIP ones
+        on top only with `all`, since uncommitted work may hold what was never meant to leave it (a secret not ignored), and
+        any already in `remote`, the branch's pushed head."""
         policy = self.settings.get("push_dropped", PUSH_DROPPED[0])
-        if policy == "none":
+        wip_on_top = sum(1 for _ in itertools.takewhile(lambda c: c[1].startswith(WIP_SUBJECT), commits))
+        for i, (sha, _) in enumerate(commits):
+            if policy == "all" or (policy == "committed" and i >= wip_on_top) or (remote and self.is_ancestor(sha, remote)):
+                return sha
+        return None
+
+    def push_kept(self, slug, commits):
+        """Pushes the kept branch up to what `pushable` allows. Returns the commit pushed, or None."""
+        sha = self.pushable(commits)
+        if not sha:
             return None
-        if policy == "committed":
-            commits = list(itertools.dropwhile(lambda c: c[1].startswith(WIP_SUBJECT), commits))
-        if not commits:
-            return None
-        sha = commits[0][0]
         r = git(self.repo, "push", "-q", REMOTE, f"{sha}:refs/heads/{slug}", check=False)
         return sha if r.returncode == 0 else None
 
@@ -1735,11 +1744,13 @@ class Driver:
         # None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
         return {"main": sha, "claimed": claimed, "after": sorted(info["after"]) if info else None}
 
-    def resume_point(self, slug):
+    def resume_point(self, slug, act=True):
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
         head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
         the task waits for the user: a worktree at its path on another branch, the branch checked out elsewhere, or its
-        local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume."""
+        local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume. Only with `act` (a
+        pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another run's worker may be at
+        work there."""
         wt, ref, main = self.worktree(slug), f"refs/heads/{slug}", f"{REMOTE}/{self.default_branch()}"
         reuse = False
         for path, checked_out in list(self.worktrees()):
@@ -1755,17 +1766,17 @@ class Driver:
                 on = checked_out.removeprefix("refs/heads/") if checked_out else "a detached HEAD"
                 return None, (f"the worktree of an earlier attempt at {wt} is on {on}, not on {slug}: save what you need from it, "
                               f"then `git worktree remove --force {wt}`")
-            if git(wt, "status", "--porcelain").stdout.strip():
+            if act and git(wt, "status", "--porcelain").stdout.strip():
                 self.commit_wip(wt, "left uncommitted in its worktree, found at the retake")
             reuse = True
         local = git(self.repo, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip() or None
         remote = self.remote_head(slug)
         if local and not self.ahead_of_main(local):
-            if reuse:
-                git(self.repo, "worktree", "remove", wt, check=False)
-                reuse = False
-            git(self.repo, "branch", "-D", slug, check=False)
-            local = None
+            if act:
+                if reuse:
+                    git(self.repo, "worktree", "remove", wt, check=False)
+                git(self.repo, "branch", "-D", slug, check=False)
+            reuse, local = False, None
         if remote and not self.ahead_of_main(remote):
             remote = None
         if local and remote and local != remote:
@@ -1792,18 +1803,20 @@ class Driver:
         return git(self.repo, "merge-base", "--is-ancestor", a, b, check=False).returncode == 0
 
     def archive(self, slug, head):
-        """Keeps an earlier attempt's head as refs/sdd/attempts/<slug>/<n> before a retake works on its branch, pushed when the
-        branch is: whatever the retake does, starting over included, the earlier work stays."""
+        """Keeps an earlier attempt's head as refs/sdd/attempts/<slug>/<n> before a retake works on its branch: whatever the
+        retake does, starting over included, the earlier work stays. When the branch is pushed, so is the archive, up to what
+        `pushable` lets leave the machine: a WIP commit nobody reviewed yet stays here as the drop left it."""
         pattern = f"{ATTEMPT_REFS}{slug}/"
         names = git(self.repo, "for-each-ref", "--format=%(refname)", pattern).stdout.split()
-        pushed = git(self.repo, "ls-remote", REMOTE, f"refs/heads/{slug}", check=False).stdout.strip()
+        pushed = git(self.repo, "ls-remote", REMOTE, f"refs/heads/{slug}", check=False).stdout.split()[:1]
         if pushed:
             names += [line.split()[1] for line in git(self.repo, "ls-remote", REMOTE, f"{pattern}*", check=False).stdout.splitlines()]
         n = max((int(x[len(pattern):]) for x in names if x[len(pattern):].isdigit()), default=0) + 1
         ref = f"{pattern}{n}"
         git(self.repo, "update-ref", ref, head)
-        if pushed:
-            git(self.repo, "push", "-q", REMOTE, f"{head}:{ref}", check=False)
+        shared = self.pushable(self.ahead_of_main(head), pushed[0]) if pushed else None
+        if shared:
+            git(self.repo, "push", "-q", REMOTE, f"{shared}:{ref}", check=False)
         return ref
 
     def resume_on(self, slug, point):
@@ -1905,9 +1918,10 @@ class Driver:
             slug = self.pick()
             if not slug:
                 return
-            if self.claimed_elsewhere(slug):
-                self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
-                self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
+            held = self.held_elsewhere(slug)
+            if held:
+                self.run.setdefault("skipped", {})[slug] = held
+                self.notice(f"{slug}: skipped, {held} since the last refresh", slug=slug)
                 continue
             wt = self.worktree(slug)
             old = self.run["tasks"].get(slug)
@@ -1995,6 +2009,14 @@ class Driver:
         if budget.get("tasks") is not None:
             return self.run["picked"] >= budget["tasks"]
         return self.clock() - self.run["started"]["at"] >= budget["seconds"]
+
+    def held_elsewhere(self, slug):
+        """Who else has the task, or None: another run going here that works on it (before its worker claims, only that
+        run's state and the worktree it works in say so), or a claim pushed since the last refresh."""
+        found = run_having(os.path.dirname(self.store.dir), slug, self.name)
+        if found and found[3]:
+            return f"worked on by run {found[0]}"
+        return "claimed by another run or session" if self.claimed_elsewhere(slug) else None
 
     def claimed_elsewhere(self, slug):
         """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
@@ -2176,8 +2198,11 @@ class Driver:
         if self.stopping():
             for slug in movable:
                 t = self.run["tasks"][slug]
-                reason = (f"the run stopped while the host merges PR #{t['pr']}" if t.get("merging")
-                          else "the run stopped before this task's next step")
+                if t.get("merging"):
+                    # Its head is pushed, and the host may delete the branch once merged: pushing it again would bring it back.
+                    self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}")
+                    continue
+                reason = "the run stopped before this task's next step"
                 self.finalize(slug, "user", reason, keep_worktree=True)
                 self.keep_work(slug, t, reason)
             return self.end("stopped")

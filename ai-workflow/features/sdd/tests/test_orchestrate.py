@@ -79,7 +79,7 @@ elif verb in ("pr-ready", "pr-approve"):
     pass
 elif verb == "pr-state":
     failed = state["failed"].get(str(n))
-    print(json.dumps({"state": "MERGED"} if n in state["merged"] else
+    print(json.dumps({"state": "MERGED"} if n in state["merged"] else {"state": "CLOSED"} if n in state.get("closed", []) else
                      {"state": "OPEN", "mergeStateStatus": "BLOCKED", "statusCheckRollup": [{"name": c.strip(), "conclusion": "FAILURE"}
                                                                                              for c in failed.split(" ", 1)[1].split(",")]} if failed else
                      {"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"} if conflicts(state, n) else
@@ -992,6 +992,7 @@ def test_a_task_whose_worker_stopped_for_re_planning_is_taken_again_by_the_run_o
     d.tick()  # drops c before a refresh has seen its claim: the run's view still has it ready
     assert d.run["tasks"]["c"]["final"]["state"] == "dropped" and "skipped" not in d.run
     assert "`sdd release c`: this run takes it again" in world.pings.sent[-1]
+    assert not git("branch", "--list", "c", cwd=world.repo) and d.run["tasks"]["c"]["kept"] is None  # nothing main lacks: not an attempt
     assert world.runner.roles() == ["worker", "worker", "review"]
 
     move_on_main(world, "c", "in-progress", "todo")
@@ -1079,18 +1080,21 @@ def test_a_dropped_tasks_uncommitted_work_is_kept_on_its_branch_and_its_retake_r
     assert "resumed=kept: the draft fits the task" in Path(d.store.file("report.md")).read_text()
 
 
-@pytest.mark.parametrize("policy", ["committed", "all", "none"])
-def test_a_drop_pushes_the_branchs_commits_and_its_wip_commit_only_as_the_run_says(world, policy):
-    world.plan(("c",))
-
-    def commits_then_stops(call):
-        stops_for_re_planning(world, "c", leave="half done\n")(call)
+def commits_then_stops(world, slug):
+    """A worker that claims, branches, commits `part one`, leaves `draft.txt` uncommitted and stops."""
+    def worker(call):
+        stops_for_re_planning(world, slug, leave="half done\n")(call)
         (Path(call.cwd) / "done.txt").write_text("done\n")
         git("add", "done.txt", cwd=call.cwd)
         git("commit", "-q", "-m", "part one", cwd=call.cwd)
         return "stopped=needs re-planning"
+    return worker
 
-    world.runner.behaviours["worker"] = [commits_then_stops]
+
+@pytest.mark.parametrize("policy", ["committed", "all", "none"])
+def test_a_drop_pushes_the_branchs_commits_and_its_wip_commit_only_as_the_run_says(world, policy):
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = [commits_then_stops(world, "c")]
     d = world.driver(push_dropped=policy)
     d.tick()
     world.clock.t += 1
@@ -1167,6 +1171,162 @@ def test_a_task_whose_local_and_pushed_branches_diverged_waits_for_the_user(worl
     assert world.pings.sent[-1].startswith(f"c: waits for you: its branch c diverged: {local[:12]} here, {remote[:12]} on origin: ")
     assert not any("Task c," in c.prompt for c in world.runner.calls)
     assert git("rev-parse", "refs/heads/c", cwd=world.repo) == local
+
+
+def test_a_resume_pushes_the_archive_of_its_head_only_up_to_what_the_drop_pushed(world):
+    world.plan(("a",), ("c",))
+    seen = {}
+    world.runner.behaviours["worker"] = [world.runs_on, commits_then_stops(world, "c"), resumes(world, seen)]
+    d = world.driver(concurrency=2)
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    head, committed = (git("rev-parse", ref, cwd=world.repo) for ref in ("refs/heads/c", "refs/heads/c~1"))
+    move_on_main(world, "c", "in-progress", "todo")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert seen["head"] == head == git("rev-parse", "refs/sdd/attempts/c/1", cwd=world.repo)
+    assert remote_ref(world, "refs/sdd/attempts/c/1") == committed
+
+
+def test_taking_a_pr_on_archives_a_local_branch_with_commits_the_pr_lacks_and_pushes_none_of_its_wip(world):
+    world.plan(("c",))
+    pr_head = pushed_branch(world, "c", "pr work")
+    git("fetch", "-q", "origin", cwd=world.repo)
+    other = world.tmp / "other"
+    git("worktree", "add", "-q", "-b", "c", str(other), "origin/c", cwd=world.repo)
+    (other / "draft.txt").write_text("half done\n")
+    git("add", "-A", cwd=other)
+    git("commit", "-q", "-m", f"{so.WIP_SUBJECT} (the run stopped before this task's next step)", cwd=other)
+    wip = git("rev-parse", "HEAD", cwd=other)
+    git("worktree", "remove", str(other), cwd=world.repo)
+    d = world.driver()
+    wt, problem = d.worktree_to_take("c")
+    assert problem is None and git("rev-parse", "HEAD", cwd=wt) == pr_head
+    assert git("rev-parse", "refs/sdd/attempts/c/1", cwd=world.repo) == wip and remote_ref(world, "refs/sdd/attempts/c/1") == pr_head
+    assert d.run["notices"][-1]["text"] == f"c: its local branch had commits the PR doesn't ({wip[:12]}): kept as refs/sdd/attempts/c/1"
+
+
+def test_a_run_waiting_on_the_user_for_a_task_leaves_it_alone_once_another_run_here_took_it(world):
+    world.plan(("a",), ("c",))
+    other = world.tmp / "other"
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("worktree", "add", "-q", "-b", "c", str(other), "origin/main", cwd=world.repo)
+    # c's worker is still reading its brief: not claimed, its worktree still detached.
+    world.runner.behaviours["worker"] = lambda call: world.runs_on(call) if "Task a," in call.prompt else "RUNNING"
+    first = world.driver(run="first", concurrency=2)
+    first.tick()
+    assert first.run["obstructed"]["c"].startswith(f"its branch c is checked out in {other}")
+
+    git("worktree", "remove", str(other), cwd=world.repo)
+    second = world.driver(run="second", slugs=["c"])
+    second.tick()
+    wt = second.worktree("c")
+    assert second.run["tasks"]["c"]["agent"] and os.path.isdir(wt)
+    assert not git("branch", "--list", "c", cwd=world.repo)  # nothing main lacks: not an attempt
+    pings = len(world.pings.sent)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    first.tick()
+    assert first.run["skipped"] == {"c": "worked on by run second"} and "c" not in first.run["obstructed"]
+    assert not any("waits for you" in p for p in world.pings.sent[pings:])
+    assert os.path.isdir(wt) and [c.cwd for c in world.runner.calls if "Task c," in c.prompt] == [wt]
+
+
+def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_the_user_is_the_runs_wait_not_the_users(world, monkeypatch):
+    world.plan(("a",), ("c",))
+    other = world.tmp / "other"
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("worktree", "add", "-q", "-b", "c", str(other), "origin/main", cwd=world.repo)
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver(concurrency=2)
+    d.tick()
+    why = d.run["obstructed"]["c"]
+
+    def out_of_reach(slug):
+        raise so.Unreachable(["git", "ls-remote"], "fatal: Could not resolve host: example.com")
+
+    monkeypatch.setattr(d, "remote_head", out_of_reach)
+    git("worktree", "remove", str(other), cwd=world.repo)
+    pings = len(world.pings.sent)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["obstructed"]["c"] == why and d.run["unreachable"]
+    assert [p for p in world.pings.sent[pings:] if p.startswith("c:")] == []
+
+
+def test_a_worktree_left_at_the_tasks_path_on_its_branch_is_reused_with_its_uncommitted_work_committed_first(world):
+    world.plan(("c",))
+    d = world.driver()
+    wt = d.worktree("c")
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("worktree", "add", "-q", "-b", "c", wt, "origin/main", cwd=world.repo)
+    (Path(wt) / "done.txt").write_text("done\n")
+    git("add", "-A", cwd=wt)
+    git("commit", "-q", "-m", "part one", cwd=wt)
+    part = git("rev-parse", "HEAD", cwd=wt)
+    (Path(wt) / "draft.txt").write_text("half done\n")
+    assert d.resume_point("c", act=False) == ({"head": part, "reuse": True}, None)
+    assert git("status", "--porcelain", cwd=wt) == "?? draft.txt"  # a look alone changes nothing
+
+    seen = {}
+    world.runner.behaviours["worker"] = [resumes(world, seen)]
+    world.drive(d)
+    assert seen["branch"] == "c" and git("rev-parse", f"{seen['head']}~1", cwd=world.repo) == part
+    assert git("log", "-1", "--format=%s", seen["head"], cwd=world.repo) == (
+        f"{so.WIP_SUBJECT} (left uncommitted in its worktree, found at the retake)")
+    assert world.final(d) == {"c": "merged"}
+
+
+@pytest.mark.parametrize("pr_state, line", [
+    ("closed", "Its PR #1 was closed without merging: open a new one; the old one keeps the reviews it had."),
+    ("open", "Its PR #1 is still open on the branch: push to it and report it as pr=, without opening another."),
+])
+def test_a_resumed_attempt_is_told_what_main_changed_of_its_task_since_the_drop_and_what_became_of_its_pr(world, pr_state, line):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    dropped_on = git("rev-parse", "HEAD", cwd=world.planner)
+    world.on_main(lambda p: (p / "docs/tasks/todo/c.md").write_text((p / "docs/tasks/todo/c.md").read_text() + "\nA new criterion.\n"), "re-plan c")
+    world.host_does(lambda s: s["open"].update(c=[1]) if pr_state == "open" else s.update(closed=[1]))
+    d = world.driver()
+    old = {"final": {"state": "dropped", "reason": "checks failed"}, "report": ["failed=checks: main is broken", "note=slow"],
+           "kept": {"pr": 1}, "dropped_on": {"main": dropped_on}}
+    lines = d.resume_lines("c", head, "refs/sdd/attempts/c/1", old)
+    assert "That attempt ended (dropped): checks failed" in lines and "failed=checks: main is broken" in lines and "note=slow" not in lines
+    assert f"Changed on main since then: the task file (`git diff {dropped_on[:12]} origin/main -- docs/tasks docs/specs` shows how)." in lines
+    assert line in lines
+
+
+def test_a_drop_puts_uncommitted_work_left_on_a_detached_head_on_the_tasks_branch(world):
+    world.plan(("c",))
+
+    def leaves_detached(call):
+        move_on_main(world, "c", "todo", "in-progress")
+        (Path(call.cwd) / "draft.txt").write_text("half done\n")
+        return "stopped=needs re-planning"
+
+    world.runner.behaviours["worker"] = [leaves_detached]
+    d = world.driver()
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    assert git("show", "refs/heads/c:draft.txt", cwd=world.repo) == "half done"
+    assert not os.path.exists(d.worktree("c")) and d.run["tasks"]["c"]["kept"]["wip"]
+
+
+def test_a_run_stopped_while_the_host_merges_a_pr_pushes_nothing_back_to_its_branch(world, monkeypatch):
+    world.plan(("c",))
+    world.host_does(lambda s: s.update(wait=True))
+    d = world.driver()
+    for _ in range(3):
+        d.tick()
+    assert world.host_state()["requested"] == [1]
+    # The host merged the PR and deleted its branch, which the run hasn't seen yet.
+    git("update-ref", "-d", "refs/heads/c", cwd=world.remote)
+    monkeypatch.setattr(d, "check_merge", lambda slug, t: None)
+    d.store.update_control(lambda c: c.update(stop_now=True))
+    d.tick()
+    assert d.run["tasks"]["c"]["final"]["reason"] == "the run stopped while the host merges PR #1"
+    assert not remote_ref(world, "refs/heads/c")
 
 
 def test_a_drop_whose_look_at_main_fails_still_drops_the_task_and_says_so(world, monkeypatch):
