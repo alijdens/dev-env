@@ -1227,19 +1227,69 @@ def test_a_run_waiting_on_the_user_for_a_task_leaves_it_alone_once_another_run_h
     pings = len(world.pings.sent)
     world.clock.t += so.REFRESH_SECONDS + 1
     first.tick()
-    assert first.run["skipped"] == {"c": "worked on by run second"} and "c" not in first.run["obstructed"]
+    assert first.run["elsewhere"] == {"c": "worked on by run second"} and "c" not in first.run["obstructed"]
     assert not any("waits for you" in p for p in world.pings.sent[pings:])
     assert os.path.isdir(wt) and [c.cwd for c in world.runner.calls if "Task c," in c.prompt] == [wt]
 
 
-def test_a_pick_shows_to_other_runs_here_before_its_worktree_is_touched(world, monkeypatch):
-    world.plan(("c",))
+def picking_at_once(world, monkeypatch, at):
+    """Runs `first` (over a and c, a keeps it going) and `second` (over c) here, with all of second's pass run while first's
+    pick of c is at step `at`."""
+    world.plan(("a",), ("c",))
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    first, second = world.driver(run="first", concurrency=2), world.driver(run="second", slugs=["c"])
+    step, interleaved = getattr(first, at), []
+
+    def interleave(slug):
+        if slug == "c" and not interleaved:
+            interleaved.append(second.tick())
+        return step(slug)
+
+    def bounded(d):
+        pick, picks = d.pick, []
+
+        def counted():
+            picks.append(pick())
+            assert picks.count("c") < 5, f"run {d.name} keeps picking c"
+            return picks[-1]
+        return counted
+
+    monkeypatch.setattr(first, at, interleave)
+    for d in (first, second):
+        monkeypatch.setattr(d, "pick", bounded(d))
+    first.tick()
+    assert interleaved
+    return first, second
+
+
+@pytest.mark.parametrize("at, taker, other", [
+    ("claimed_elsewhere", "second", "first"),  # first hasn't saved its pick yet: second takes c, first's look sees it
+    ("run_elsewhere", "first", "second"),  # first saved its pick: second's look sees it
+])
+def test_two_runs_here_picking_a_task_at_once_never_both_work_on_it(world, monkeypatch, at, taker, other):
+    runs = dict(zip(("first", "second"), picking_at_once(world, monkeypatch, at)))
+    assert runs[taker].run["tasks"]["c"]["agent"] and "c" not in runs[taker].run.get("elsewhere", {})
+    assert "c" not in runs[other].run["tasks"] and runs[other].run["elsewhere"] == {"c": f"worked on by run {taker}"}
+    assert [c.cwd for c in world.runner.calls if "Task c," in c.prompt] == [runs[taker].worktree("c")]
+
+
+def test_a_task_another_run_here_lets_go_before_its_claim_is_taken_by_the_run_that_gave_way(world, monkeypatch):
+    first, second = picking_at_once(world, monkeypatch, "claimed_elsewhere")
+    second.drop("c", "the agent stalled")
+    second.save()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    first.tick()
+    assert first.run["tasks"]["c"]["agent"] and "c" not in first.run["elsewhere"]
+    assert [c.cwd for c in world.runner.calls if "Task c," in c.prompt][-1] == first.worktree("c")
+
+
+def test_a_pushed_attempt_that_cant_be_fetched_isnt_taken_for_no_attempt(world):
+    world.plan(("c",))
     d = world.driver()
-    seen, look = [], d.resume_point
-    monkeypatch.setattr(d, "resume_point", lambda slug: (seen.append((so.run_having(str(world.tmp), slug) or [None] * 4)[3]), look(slug))[1])
-    d.tick()
-    assert seen == [True]
+    pushed_branch(world, "c", "remote work")
+    git("update-ref", "refs/remotes/origin/c/x", "HEAD", cwd=world.repo)  # refs/remotes/origin/c can't be written now
+    with pytest.raises(so.Failure, match="cannot lock ref"):
+        d.resume_point("c", act=False)
 
 
 def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_the_user_is_the_runs_wait_not_the_users(world, monkeypatch):
@@ -1291,20 +1341,22 @@ def test_a_worktree_left_at_the_tasks_path_on_its_branch_is_reused_with_its_unco
 @pytest.mark.parametrize("pr_state, line", [
     ("closed", "Its PR #1 was closed without merging: open a new one; the old one keeps the reviews it had."),
     ("open", "Its PR #1 is still open on the branch: push to it and report it as pr=, without opening another."),
+    ("unread", "It had PR #1, whose state couldn't be read ("),
 ])
 def test_a_resumed_attempt_is_told_what_main_changed_of_its_task_since_the_drop_and_what_became_of_its_pr(world, pr_state, line):
     world.plan(("c",))
     head = pushed_branch(world, "c", "earlier work")
     dropped_on = git("rev-parse", "HEAD", cwd=world.planner)
     world.on_main(lambda p: (p / "docs/tasks/todo/c.md").write_text((p / "docs/tasks/todo/c.md").read_text() + "\nA new criterion.\n"), "re-plan c")
-    world.host_does(lambda s: s["open"].update(c=[1]) if pr_state == "open" else s.update(closed=[1]))
+    world.host_does({"open": lambda s: s["open"].update(c=[1]), "closed": lambda s: s.update(closed=[1]),
+                     "unread": lambda s: s.update(down={"pr-state": 2})}[pr_state])  # both of sdd's attempts
     d = world.driver()
     old = {"final": {"state": "dropped", "reason": "checks failed"}, "report": ["failed=checks: main is broken", "note=slow"],
            "kept": {"pr": 1}, "dropped_on": {"main": dropped_on}}
     lines = d.resume_lines("c", head, "refs/sdd/attempts/c/1", old)
     assert "That attempt ended (dropped): checks failed" in lines and "failed=checks: main is broken" in lines and "note=slow" not in lines
     assert f"Changed on main since then: the task file (`git diff {dropped_on[:12]} origin/main -- docs/tasks docs/specs` shows how)." in lines
-    assert line in lines
+    assert len([x for x in lines if x.startswith(line)]) == 1
 
 
 def test_a_drop_puts_uncommitted_work_left_on_a_detached_head_on_the_tasks_branch(world):

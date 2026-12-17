@@ -965,6 +965,10 @@ class Driver:
                 del obstructed[slug]
             elif why != old:
                 self.obstruct(slug, why)
+        elsewhere = self.run.get("elsewhere", {})
+        for slug in list(elsewhere):
+            if not self.run_elsewhere(slug):
+                del elsewhere[slug]  # let go before a claim: the pick takes it, a claim since then skips it
         self.check_locks()
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel, new)
@@ -1796,7 +1800,8 @@ class Driver:
         sha = r.stdout.split()[:1]
         if not sha:
             return None
-        offline(git(self.repo, "fetch", "-q", REMOTE, f"+refs/heads/{slug}:refs/remotes/{REMOTE}/{slug}", check=False))
+        # Unfetched, the head isn't here to compare with main, and the pushed attempt would read as nothing to resume.
+        git(self.repo, "fetch", "-q", REMOTE, f"+refs/heads/{slug}:refs/remotes/{REMOTE}/{slug}")
         return sha[0]
 
     def is_ancestor(self, a, b):
@@ -1843,7 +1848,9 @@ class Driver:
         if len(commits) > 20:
             lines.append(f"  … and {len(commits) - 20} more")
         if any(subject.startswith(WIP_SUBJECT) for _, subject in commits):
-            lines.append("A WIP commit holds what that attempt left uncommitted: review it like the rest, it was never checked.")
+            lines.append("A WIP commit holds what that attempt left uncommitted: review it like the rest, it was never checked. Unless "
+                         f"{REMOTE} has it already, take out of it what mustn't leave the machine before you push: pushed, it stays in the "
+                         "branch's history, even once a later commit deletes it.")
         old = old or {}
         final = old.get("final") or {}
         if final.get("reason"):
@@ -1853,8 +1860,12 @@ class Driver:
         if changed:
             lines.append(f"Changed on main since then: {changed}.")
         pr = (old.get("kept") or {}).get("pr") or old.get("pr")
-        state = host(self.orch, "pr-state", pr, check=False).stdout.split()[:1] if pr else []
-        if state == ["closed"]:
+        r = host(self.orch, "pr-state", pr, check=False) if pr else None
+        state = r.stdout.split()[:1] if r else []
+        if r and r.returncode != 0:
+            lines.append(f"It had PR #{pr}, whose state couldn't be read ({last_line(r)}): `sdd host pr-state {pr}` tells. Still open, "
+                         "push to it and report it as pr=, without opening another; closed without merging, open a new one.")
+        elif state == ["closed"]:
             lines.append(f"Its PR #{pr} was closed without merging: open a new one; the old one keeps the reviews it had.")
         elif state and state[0] not in ("merged", "closed"):
             lines.append(f"Its PR #{pr} is still open on the branch: push to it and report it as pr=, without opening another.")
@@ -1918,16 +1929,23 @@ class Driver:
             slug = self.pick()
             if not slug:
                 return
-            held = self.held_elsewhere(slug)
-            if held:
-                self.run.setdefault("skipped", {})[slug] = held
-                self.notice(f"{slug}: skipped, {held} since the last refresh", slug=slug)
+            if self.claimed_elsewhere(slug):
+                self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
+                self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
                 continue
             wt = self.worktree(slug)
             old = self.run["tasks"].get(slug)
-            # Saved before the worktree is touched: another run here picking the task sees it then (`held_elsewhere`).
+            # The pick is saved before this run looks at the runs here, and each of them does the same: of two runs picking
+            # the task at once, the later look sees the other's pick, so they never both touch its worktree. Both may give
+            # it up; the refresh looks again (adr: 2026-11-25-runs-share-a-repo-through-git).
             task = self.new_task(slug, wt)
             self.save()
+            held = self.run_elsewhere(slug)
+            if held:
+                self.unpick(slug, old)
+                self.run.setdefault("elsewhere", {})[slug] = held
+                self.notice(f"{slug}: not taken, {held}", slug=slug)
+                continue
             try:
                 point, why = self.resume_point(slug)
                 if why:
@@ -2024,12 +2042,14 @@ class Driver:
         return self.clock() - self.run["started"]["at"] >= budget["seconds"]
 
     def held_elsewhere(self, slug):
-        """Who else has the task, or None: another run going here that works on it (before its worker claims, only that
-        run's state and the worktree it works in say so), or a claim pushed since the last refresh."""
+        """Who else has the task, or None: another run going here that works on it (`run_elsewhere`), or a claim pushed
+        since the last refresh."""
+        return self.run_elsewhere(slug) or ("claimed by another run or session" if self.claimed_elsewhere(slug) else None)
+
+    def run_elsewhere(self, slug):
+        """Which other run going here works on the task, or None. Before its worker claims, only that run's state says so."""
         found = run_having(os.path.dirname(self.store.dir), slug, self.name)
-        if found and found[3]:
-            return f"worked on by run {found[0]}"
-        return "claimed by another run or session" if self.claimed_elsewhere(slug) else None
+        return f"worked on by run {found[0]}" if found and found[3] else None
 
     def claimed_elsewhere(self, slug):
         """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
@@ -2078,6 +2098,9 @@ class Driver:
                 continue
             if slug in self.run.get("obstructed", {}):
                 yield slug, target, f"waits for you: {self.run['obstructed'][slug]}"
+                continue
+            if slug in self.run.get("elsewhere", {}):
+                yield slug, target, self.run["elsewhere"][slug]
                 continue
             if r["needs"] and slug not in named:
                 yield slug, target, f"needs {', '.join(r['needs'])}"
@@ -2285,6 +2308,8 @@ class Driver:
                 reasons.append(f"waits for you: {self.run['obstructed'][s]}")
             if s in self.run.get("skipped", {}):
                 reasons.append(f"skipped: {self.run['skipped'][s]}")
+            if s in self.run.get("elsewhere", {}):
+                reasons.append(self.run["elsewhere"][s])
             if not reasons:
                 reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
             never[s] = reasons
