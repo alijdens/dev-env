@@ -1055,7 +1055,7 @@ class Driver:
             if t["final"] or t["held"]:
                 self.release_owner(t)
             if t.get("dropped_on") and self.list.get(slug, {}).get("state") == "in-progress":
-                t["dropped_on"]["claimed"] = True  # a claim that landed after the run let it go: ready again means released
+                t["dropped_on"].update(claimed=True, unseen=False)  # also a claim that landed after the run let it go: ready again means released
             if (t["final"] or {}).get("state") == "taken" and not self.lost_again(t):
                 # That claim may never land, so once the task is ready the pick looks for it, as for any task. Not twice in a
                 # row: a worker that keeps reporting a claim nobody has would start again on every refresh.
@@ -1928,12 +1928,25 @@ class Driver:
         nobody acted on stays final."""
         rel = self.data_rel()
         info = self.list.get(slug)
+        unseen = False
         if rel:
             claimed, sha = self.claimed_on_main(slug, rel)
         else:
-            claimed, sha = (info or {}).get("state") == "in-progress", None
-        # None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
-        return {"main": sha, "claimed": claimed, "after": sorted(info["after"]) if info else None}
+            try:
+                tasks = sdd_json(self.orch, "--main", "list")
+            except Failure:
+                tasks = sdd_json(self.orch, "list")  # local mode: its data has no main
+            claimed, sha = any(x["slug"] == slug and x["state"] == "in-progress" for x in tasks), None
+            unseen = claimed and (info or {}).get("state") != "in-progress"
+        # `after` is None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
+        return {"main": sha, "claimed": claimed, "unseen": unseen, "after": sorted(info["after"]) if info else None}
+
+    def predates(self, snap):
+        """Whether the run's view of main is older than `snap` (`main_snapshot`): a claim made since the last refresh isn't
+        in it yet."""
+        if snap["main"]:
+            return git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0
+        return bool(snap.get("unseen"))
 
     def resume_point(self, slug, act=True):
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
@@ -2100,11 +2113,11 @@ class Driver:
         """Whether the run had already lost the task to someone's claim when it last took it."""
         return (t.get("earlier") or [{}])[-1].get("state") == "taken"
 
-    def retake_line(self, slug, t):
+    def retake_line(self, slug, t, once="it is ready"):
         """How a task the run let go, and main has unclaimed, goes on in this run."""
         with contextlib.suppress(Failure):
-            if self.retakeable(slug, t) and self.in_scope(slug):
-                return "this run takes it again once it is ready, if it is still going"
+            if self.retakeable(slug, t) and self.in_scope(slug) and not self.skips_for_needs(slug):
+                return f"this run takes it again once {once}, if it is still going"
         return f"`sdd orchestrate add {slug} --run {self.name}` has this run take it again"
 
     def retakeable(self, slug, t):
@@ -2113,8 +2126,7 @@ class Driver:
         snap = t.get("dropped_on")
         if not snap:
             return False
-        # Until a refresh has seen the main of the drop, the run's view of the task predates it (a worker's claim, say).
-        if snap["main"] and git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0:
+        if self.predates(snap):
             return False
         # Those at the pick: a release that re-plans it while in flight is on main by the drop. A record from before they were
         # kept has only the drop's.
@@ -2502,16 +2514,17 @@ class Driver:
             return False
         return self.end("done")
 
-    def unstarted(self, scope, ending=False):
+    def unstarted(self, scope, ending=False, released=()):
         """What holds each task of `scope` the run hasn't started (or gave up as another's) and that isn't done: {slug:
         reasons}. `ending`: for the report of this run's end, which lists the tasks skipped for their `needs` in a section of
         its own, and a prerequisite of `scope` someone else has in progress on its own line; before the end, that prerequisite
-        holds the task as one outside the run does."""
+        holds the task as one outside the run does. `released`: tasks the run let go that main has unclaimed, added to the
+        result with what holds them now, if anything."""
         waits = {slug: why for slug, _, why in self.candidates()}
         mine = {s for s, t in self.run["tasks"].items() if ending or (t["final"] or {}).get("state") != "taken"}
         unstarted = [s for s in dict.fromkeys(scope) if s not in mine and self.list.get(s, {}).get("state") != "done"]
         never, named = {}, self.named()
-        for s in unstarted:
+        for s in [*unstarted, *released]:
             if ending and (waits.get(s) or "").startswith("needs "):
                 continue
             info = self.list.get(s)
@@ -2534,7 +2547,7 @@ class Driver:
                     if (waits.get(p) or "").startswith("needs "):
                         reasons.append(f"prerequisite {p} is skipped: it {waits[p]}")
                     else:
-                        reasons.append(f"waits on {p}, which never started either")
+                        reasons.append(f"waits on {p}, which never started" + ("" if s in released else " either"))
                 elif t and t["held"]:
                     reasons.append(f"prerequisite {p} is held on question {t['held']}")
                 elif t and t["final"] and t["final"]["state"] != "taken":
@@ -2550,10 +2563,10 @@ class Driver:
                 reasons.append(f"skipped: {self.run['skipped'][s]}")
             if s in self.run.get("elsewhere", {}):
                 reasons.append(self.run["elsewhere"][s])
-            if not reasons and s in self.run["tasks"]:
+            if not reasons and s in self.run["tasks"] and s not in released:
                 t = self.run["tasks"][s]  # taken, by a claim main doesn't have yet
                 reasons.append(t["final"]["reason"] + (f"; {self.retake_line(s, t)}" if self.lost_again(t) else ""))
-            if not reasons:
+            if not reasons and s not in released:
                 reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
             never[s] = reasons
         return never
@@ -2561,15 +2574,17 @@ class Driver:
     def blocked_on(self):
         """What holds each task of the run that isn't done, once nothing of its own can move: {slug: reasons}. Empty once
         they all are, and the run ends. A listed task removed on main is none of them: there is nothing left to do."""
-        holds, scope = {}, list(self.run["allowed"] or [])
+        holds, released, scope = {}, [], list(self.run["allowed"] or [])
         for slug, t in self.run["tasks"].items():
             state = (t["final"] or {}).get("state")
             if self.list.get(slug, {}).get("state") in (None, "done") or state in ("merged", "taken"):
                 continue
             pr = f"its PR #{t['pr']}" if t["pr"] else "it"
             holds[slug] = [f"{pr} is held on question {t['held']}" if not state else
-                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"
-                           + ("" if self.list[slug]["state"] == "in-progress" else f"; {self.retake_line(slug, t)}")]
+                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"]
+            snap = t.get("dropped_on")
+            if state and self.list[slug]["state"] != "in-progress" and not (snap and snap["claimed"] and self.predates(snap)):
+                released.append(slug)
         for target, info in self.run["targets"].items():
             if info["reached"]:
                 continue
@@ -2579,7 +2594,17 @@ class Driver:
                 scope += sorted(self.plan(target))
         # With the PRs it waits to take on, which its list may not have: an ended run's, say.
         scope += [s for s, info in self.list.items() if info["state"] == "in-progress" and self.covers(s)]
-        return holds | {s: r for s, r in self.unstarted(scope).items() if s in self.list and s not in holds}
+        why = self.unstarted(scope, released=released)
+        for slug in released:
+            waiting_on = [target for target, info in self.run["targets"].items()
+                          if not info["reached"] and target in self.list and slug in self.plan(target)]
+            if waiting_on and all(self.run["targets"][target]["paused"] for target in waiting_on):
+                # Nothing of a paused target's plan is picked, whatever else holds it. A target's own pause is in `holds`.
+                holds[slug] += [f"target {target}, which waits on it, is paused" for target in waiting_on if target != slug]
+            else:
+                holds[slug] += why[slug]
+            holds[slug].append(self.retake_line(slug, self.run["tasks"][slug], "that clears" if len(holds[slug]) > 1 else "it is ready"))
+        return holds | {s: r for s, r in why.items() if s in self.list and s not in holds}
 
     def alert_blocked(self, holds):
         """A run that nothing of its own can move stays, as its tasks may start once what holds them moves, and tells the

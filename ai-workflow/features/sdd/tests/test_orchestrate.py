@@ -1111,13 +1111,105 @@ def test_a_task_released_and_re_planned_in_one_push_while_in_flight_is_taken_aga
         world.clock.t += so.REFRESH_SECONDS + 1
     world.on_main(lambda p: (os.rename(p / "docs/tasks/in-progress/c.md", p / "docs/tasks/todo/c.md"), sdd("dep", "add", "c", "p", cwd=p)), "re-plan c")
     world.until_blocked(d)
-    again = "this run takes it again once it is ready, if it is still going"
-    assert world.pings.sent[0].endswith(f"; {again}") and f"  c: it was dropped: {d.run['tasks']['c']['final']['reason']}; {again}" in blocked_alerts(d)[0]
+    assert world.pings.sent[0].endswith("; this run takes it again once it is ready, if it is still going")
+    first, held, again = d.run["blocked"]["holds"]["c"]
+    assert first == f"it was dropped: {d.run['tasks']['c']['final']['reason']}" and held.startswith("prerequisite p is in-progress")
+    assert again == "this run takes it again once that clears, if it is still going"
 
     world.finish_on_main("p")
     world.clock.t += so.REFRESH_SECONDS + 1
     world.drive(d)
     assert world.final(d) == {"c": "merged"}
+
+
+DROPPED_C = "it was dropped: worker stopped: needs re-planning: it overlaps a"
+
+
+@pytest.mark.parametrize("settings", [{}, {"targets": ["t"]}], ids=["every task", "target"])
+def test_a_dropped_task_released_with_new_needs_blocks_the_run_naming_them_and_the_add_that_takes_it_again(world, settings):
+    world.plan(("c",), ("t", "--after", "c"))
+    world.runner.behaviours["worker"] = [stops_for_re_planning(world, "c"), lambda call: "RUNNING"]
+    d = world.until_blocked(world.driver(**settings))
+
+    def release_with_needs(p):
+        text = (p / "docs/tasks/in-progress/c.md").read_text()
+        (p / "docs/tasks/todo/c.md").write_text(text.replace("\nafter:", "\nneeds: [secret]\nafter:", 1))
+        os.remove(p / "docs/tasks/in-progress/c.md")
+
+    world.on_main(release_with_needs, "release c, which needs a secret")
+    world.tick_until(d, world.clock.t + 3 * so.REFRESH_SECONDS)
+    assert d.run["blocked"]["holds"]["c"] == [DROPPED_C, "needs secret", "`sdd orchestrate add c --run state` has this run take it again"]
+    assert world.runner.roles() == ["worker"]
+
+    add(d, "c")
+    d.tick()
+    assert world.runner.roles() == ["worker", "worker"]
+
+
+def test_a_released_task_whose_branch_is_checked_out_elsewhere_blocks_the_run_with_an_alert_saying_so(world):
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = [stops_for_re_planning(world, "c", leave="draft"), lambda call: "RUNNING"]
+    d = world.until_blocked(world.driver())
+    elsewhere = world.tmp / "elsewhere"
+    git("worktree", "add", "-q", str(elsewhere), "c", cwd=world.repo)
+    move_on_main(world, "c", "in-progress", "todo")
+    world.tick_until(d, world.clock.t + 2 * so.REFRESH_SECONDS)
+    first, why, again = d.run["blocked"]["holds"]["c"]
+    assert first == DROPPED_C and why.startswith(f"waits for you: its branch c is checked out in {elsewhere}")
+    assert again == "this run takes it again once that clears, if it is still going"
+
+
+def test_a_released_task_only_a_paused_target_waits_on_blocks_the_run_with_an_alert_saying_so(world):
+    world.plan(("c",), ("t", "--after", "c"))
+    world.runner.behaviours["worker"] = [stops_for_re_planning(world, "c"), lambda call: "RUNNING"]
+    d = world.until_blocked(world.driver(targets=["t"], replan_limit=0))
+
+    def split(p):
+        os.rename(p / "docs/tasks/in-progress/c.md", p / "docs/tasks/todo/c.md")
+        sdd("new", "n", "--title", "N", cwd=p)
+        sdd("dep", "add", "t", "n", cwd=p)
+
+    world.on_main(split, "split c")
+    world.tick_until(d, world.clock.t + 2 * so.REFRESH_SECONDS)
+    assert d.run["blocked"]["holds"]["c"] == [DROPPED_C, "target t, which waits on it, is paused",
+                                              "this run takes it again once that clears, if it is still going"]
+
+
+@pytest.mark.parametrize("data", ["in the repo", "elsewhere", "local"])
+def test_a_task_dropped_right_after_its_claim_is_told_to_be_released_not_added_and_is_taken_again_once_it_is(world, monkeypatch, data):
+    world.plan(("c",))
+    local = world.tmp / "data/tasks"
+
+    def move(src, dst):
+        if data == "local":
+            os.rename(local / src / "c.md", local / dst / "c.md")
+        else:
+            move_on_main(world, "c", src, dst)
+
+    def stops(call):
+        move("todo", "in-progress")
+        return "stopped=needs re-planning: it overlaps a"
+
+    if data == "local":
+        git("pull", "-q", "--ff-only", cwd=world.repo)
+        shutil.copytree(world.repo / "docs", world.tmp / "data")
+        git("config", "sdd.root", str(world.tmp / "data"), cwd=world.repo)
+    world.runner.behaviours["worker"] = [stops, lambda call: "RUNNING"]
+    d = world.driver()
+    if data == "elsewhere":
+        monkeypatch.setattr(d, "data_rel", lambda: None)
+    d.tick()
+    world.clock.t += 1
+    d.tick()  # before a refresh has seen the claim
+    assert "`sdd release c`: this run takes it again" in world.pings.sent[0]
+    assert blocked_alerts(d) == [BLOCKED + f"  c: {DROPPED_C}"] and world.runner.roles() == ["worker"]
+
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    move("in-progress", "todo")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert world.runner.roles() == ["worker", "worker"]
 
 
 def test_a_task_dropped_before_its_claim_is_taken_again_once_added_which_its_notice_and_the_alert_name(world):
@@ -1144,7 +1236,7 @@ def test_a_released_task_no_target_waits_on_any_more_blocks_the_run_naming_the_a
     move_on_main(world, "t", "in-progress", "todo")
     d.store.update_control(lambda c: c.update(targets=["u"]))
     assert not d.tick()
-    assert d.run["blocked"]["holds"]["t"] == ["it was dropped: worker stopped: needs re-planning: it overlaps a; "
+    assert d.run["blocked"]["holds"]["t"] == ["it was dropped: worker stopped: needs re-planning: it overlaps a",
                                               "`sdd orchestrate add t --run state` has this run take it again"]
     add(d, "t")
     world.clock.t += 1

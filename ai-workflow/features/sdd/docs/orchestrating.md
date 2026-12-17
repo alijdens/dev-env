@@ -32,7 +32,7 @@ The driver keeps the user's checkout untouched: it works in a worktree of its ow
   - an open question: its answer ("Held PRs" for a PR, its own or one it waits to take on);
   - its `needs`, when nobody named it: `sdd orchestrate add <slug>`;
   - someone else who has it in progress: the run is done with it once they finish, and takes it if they release it, or if their claim is gone without having landed (a second one in a row needs `add`, as a worker that reports a claim nobody has would start on every refresh);
-  - the user, for a PR left to them or a dropped task: merging the PR, `rework` or `add`, or releasing the task (`sdd release`), which the run then takes again. A dropped task with no claim left to release (dropped before its worker claimed it, or released while the worker was on it) is taken again once its prerequisites on main differ from those it was picked with, or with `add`, which the alert names;
+  - the user, for a PR left to them or a dropped task: merging the PR, `rework` or `add`, or releasing the task (`sdd release`), which the run then takes again once nothing else in this list holds it (the alert names what does: `needs` it was released with, say, still take an `add`). A dropped task with no claim left to release (dropped before its worker claimed it, or released while the worker was on it) is taken again once its prerequisites on main differ from those it was picked with, or with `add`, which the alert names;
   - a paused target: `continue`, or `targets` for one removed on main;
   - the spent budget: nothing, so the user stops the run. The same goes for a run whose PRs are all left to the user, when they don't want it to wait for the merges.
 
