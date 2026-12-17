@@ -5,6 +5,7 @@ after: []
 arch: [2026-12-17-features-ship-stdlib-libraries-beside-bin, 2026-10-31-tools-load-pinned-rendered-copies, 2026-11-02-the-setup-installs-by-feature]
 rules: []
 spec: [sdd-library-and-dst]
+claimed: 2026-12-17T17:59:34-03:00 axel.lijdens@gmail.com dd1bbf run=axel-Precision-5570:orchestrate-dst-harness
 ---
 
 ## Goal
