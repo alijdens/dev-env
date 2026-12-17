@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,8 @@ elif verb == "pr-merge":
         state["requested"].append(n)
     else:
         land(state, n)
+        with open(os.path.join(os.path.dirname(path), "fetches-to-fail"), "a") as f:
+            f.write("x\\n" * state.pop("fail_fetches", 0))
 elif verb == "pr-cancel-merge":
     state["requested"] = [x for x in state["requested"] if x != n]
 else:
@@ -1249,6 +1252,105 @@ def test_a_question_asked_on_the_pr_branch_that_blocks_the_task_holds_the_pr_unt
     assert world.final(again) == {"a": "merged"}
 
 
+def fail_fetches_after_the_next_merge(world, monkeypatch, times):
+    """The next PR the host merges is followed by `times` fetches that lose the ref to another one."""
+    script = world.tmp / "ghbin" / "git"
+    script.write_text(f"""#!/bin/sh
+f="{world.tmp}/fetches-to-fail"
+if [ "$1" = fetch ] && [ -s "$f" ]; then
+  sed -i 1d "$f"
+  echo "error: cannot lock ref 'refs/remotes/origin/main': is at 0a1be5e but expected 7ed339c" >&2
+  exit 1
+fi
+exec "{shutil.which('git')}" "$@"
+""")
+    script.chmod(0o755)
+    world.host_does(lambda s: s.update(fail_fetches=times))
+
+
+def holds_on_its_branch(world):
+    """A run going (c keeps it so) whose worker on a has its question only on the PR's branch, so the driver ships it to
+    main to hold the PR."""
+    world.plan(("a",), ("c",))
+
+    def worker(call):
+        if "Task c," in call.prompt:
+            return "RUNNING"
+        ask_q(Path(call.cwd))
+        return world.open_pr(call, held="q")
+
+    world.runner.behaviours.update(worker=worker, fix=world.fix())
+    return world.driver(concurrency=2)
+
+
+def roles_on(world, slug):
+    return [c.role for c in world.runner.calls if c.role == "triage" or f"Task {slug}," in c.prompt]
+
+
+def answer_and_merge_the_same_pr(world, d):
+    assert d.run["tasks"]["a"]["held"] == "q" and d.run["tasks"]["a"]["pr"] == 1
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
+    assert roles_on(world, "a")[-2:] == ["fix", "review"] and roles_on(world, "a").count("worker") == 1
+    assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
+
+
+# One is tried again by `sdd ship`; two outlast its tries here, and the driver sees that the question is on main.
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_hold_that_merged_and_whose_next_fetch_fails_is_held_and_goes_on_with_the_same_pr_once_answered(world, monkeypatch, times):
+    d = holds_on_its_branch(world)
+    fail_fetches_after_the_next_merge(world, monkeypatch, times)
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    assert (world.tmp / "fetches-to-fail").read_text() == ""
+    assert roles_on(world, "a") == ["worker"] and world.pings.sent == ["a: PR #1 is held on question q; answer it to let the run go on"]
+    answer_and_merge_the_same_pr(world, d)
+
+
+@pytest.mark.parametrize("verdict", ["drop=the hold landed, nothing is left to run again", "user=answer q", None])
+def test_a_hold_that_lands_while_triage_looks_at_its_failure_is_held_whatever_triage_says(world, verdict):
+    d = holds_on_its_branch(world)
+    world.host_does(lambda s: s.update(wait=True, failed={"2": "failed ci"}))
+
+    def triage(call):
+        world.host_does(lambda s: (s.update(wait=False, failed={}), world.fake.land(s, 2)))
+        return verdict
+
+    world.runner.behaviours["triage"] = triage
+    for _ in range(3):
+        d.tick()
+        world.clock.t += 1
+    assert roles_on(world, "a") == ["worker", "triage"]
+    answer_and_merge_the_same_pr(world, d)
+
+
+CHECK_FAILS = {"wait": True, "failed": {"2": "failed ci"}}
+
+
+@pytest.mark.parametrize("failure, verdict", [(CHECK_FAILS, "retry=the check was flaky"), (CHECK_FAILS, "drop=the check fails"), ({"down": {"pr-merge": 2}}, None)],
+                         ids=["run again", "dropped and added back", "the host is out of reach"])
+def test_a_hold_that_failed_before_it_landed_is_shipped_again_before_the_pr_goes_on(world, failure, verdict):
+    d = holds_on_its_branch(world)
+    world.host_does(lambda s: s.update(failure))
+
+    def triage(call):
+        world.host_does(lambda s: s.update(wait=False, failed={}))
+        return verdict
+
+    world.runner.behaviours["triage"] = triage
+    for _ in range(5):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+        if d.run["tasks"]["a"]["final"]:
+            add(d, "a")
+    assert "review" not in world.runner.roles()
+    git("pull", "-q", "--ff-only", cwd=world.planner)
+    assert [q["slug"] for q in json.loads(sdd("questions", "--json", cwd=world.planner))] == ["q"]
+    answer_and_merge_the_same_pr(world, d)
+
+
 @pytest.mark.parametrize("role", ["worker", "fix"])
 def test_a_question_that_blocks_only_a_later_task_rides_in_the_pr_and_holds_that_task_not_the_pr(world, role):
     world.plan(("a",), ("b", "--after", "a"))
@@ -2213,6 +2315,81 @@ def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_re
     assert "round: 2" in world.runner.calls[2].prompt
     assert world.final(second) == {"a": "user"}
     assert git("ls-remote", str(world.remote), "refs/sdd/*", cwd=world.tmp) == ""
+
+
+def dropped_with_a_pr(world, commit=False):
+    """A run going (c keeps it so) that dropped a, with PR #1 open, after its fix agent stopped twice; `commit`: the first
+    one left a commit it never pushed."""
+    def stops(call):
+        if commit and not (Path(call.cwd) / "late.txt").exists():
+            (Path(call.cwd) / "late.txt").write_text("late\n")
+            git("add", "-A", cwd=call.cwd)
+            git("commit", "-q", "-m", "late", cwd=call.cwd)
+        return "stopped=the checks time out"
+
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",
+                                   fix=[world.fix(), stops, stops, world.fix()], review=world.review("0/0/1/0"), rereview=world.review())
+    d = world.driver(str(world.repo / ".git/sdd-orchestrate/r"), concurrency=2)
+    for _ in range(4):
+        d.tick()
+        world.clock.t += 1
+    d.run["tasks"]["a"]["inbox"].append("merge origin/main into the branch")  # what the fix agent stops on
+    while not d.run["tasks"]["a"]["final"]:
+        d.tick()
+        world.clock.t += 1
+    return d
+
+
+@pytest.mark.parametrize("how", ["rework", "add"])
+def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notice_gives(world, monkeypatch, how):
+    d = dropped_with_a_pr(world)
+    assert world.final(d)["a"] == "dropped"
+    assert world.pings.sent[-1].endswith(
+        ': dropped: the fix agent stopped: the checks time out, twice; once what stopped it is settled, `sdd orchestrate rework a -m "<finding>"` sends '
+        "PR #1 back with what to fix, or `sdd orchestrate add a --run r` takes it on as it stands while this run is going")
+    monkeypatch.chdir(world.repo)
+    args = ["rework", "a", "-m", "Rename x"] if how == "rework" else ["add", "a", "--run", "r"]
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
+    so.main()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    before = len(world.runner.calls)
+    tick_until_merged(world, d, "a")
+    roles = [c.role for c in world.runner.calls[before:] if "Task a," in c.prompt]
+    assert roles == ["fix", "rereview"]
+    fix = world.runner.calls[before].prompt
+    assert "merge origin/main into the branch" in fix  # what the dropped attempt never applied
+    assert ("PR 1, round: 3" in fix) == (how == "rework")
+    assert any("1. Rename x" in c["body"] for c in world.host_state()["comments"]["1"]) == (how == "rework")
+    assert not any("--delete a" in n["text"] for n in d.run["notices"]) and world.runner.roles().count("worker") == 2
+
+
+def test_what_a_fix_agent_running_at_the_drop_was_given_reaches_the_fix_after_it(world):
+    world.plan(("a",))
+    world.runner.behaviours["fix"] = [lambda call: "RUNNING", world.fix()]
+    d = world.driver()
+    d.tick()
+    d.run["tasks"]["a"]["inbox"].append("merge origin/main into the branch")
+    world.clock.t += 1
+    d.tick()
+    d.drop("a", "it gained unfinished prerequisites on main")
+    add(d, "a")
+    tick_until_merged(world, d, "a")
+    assert ["merge origin/main into the branch" in c.prompt for c in world.runner.calls if c.role == "fix"] == [True, True]
+
+
+def test_a_dropped_attempts_commits_that_were_never_pushed_hold_the_rework_until_the_user_settles_them(world):
+    d = dropped_with_a_pr(world, commit=True)
+    late = git("rev-parse", "a", cwd=world.repo)
+    send_back(world, "a", 1, 3)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert "the local branch a has commits that aren't pushed" in world.pings.sent[-1]
+    assert world.final(d)["a"] == "dropped" and git("rev-parse", "a", cwd=world.repo) == late
+
+    git("push", "-q", "origin", "a", cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
 
 
 def test_a_run_from_before_runs_had_names_gets_the_commands_that_make_it_resumable(tmp_path):

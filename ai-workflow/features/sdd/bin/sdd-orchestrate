@@ -540,9 +540,11 @@ class Driver:
         task = self.new_task(slug, wt)
         task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
         if old:
-            # Held on a question or left to the user: the wait since then was on the user, and the task goes on from where it was.
+            # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where
+            # it was. What no agent got to apply comes along: nothing on the PR says it, which could then be approved without it.
             since = old.get("held_since") or (old["final"] or {}).get("at")
-            task.update(started=old["started"], agents=old.get("agents", []),
+            task.update({k: list(old.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")})
+            task.update(started=old["started"], agents=old.get("agents", []), holding=old.get("holding"), changed_on_main=dict(old.get("changed_on_main") or {}),
                         user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
         self.run.get("cant_take", {}).pop(slug, None)
         return task
@@ -572,6 +574,10 @@ class Driver:
             r = git(self.repo, "worktree", "remove", path, check=False)
             if r.returncode != 0:
                 return None, f"the worktree {path} couldn't be removed: {last_line(r)}"
+        # A dropped attempt's clean worktree is removed, but its branch keeps what it never pushed, which the reset below would lose.
+        if git(self.repo, "rev-list", "-n1", branch, "--not", f"--remotes={REMOTE}", check=False).stdout.strip():
+            return None, (f"the local branch {slug} has commits that aren't pushed: `git push {REMOTE} {slug}` puts them on the PR, "
+                          f"`git branch -D {slug}` drops them, and either lets the run take it on")
         os.makedirs(self.wt_root, exist_ok=True)
         r = git(self.repo, "worktree", "add", "-q", "-B", slug, wt, f"{REMOTE}/{slug}", check=False)
         return (wt, None) if r.returncode == 0 else (None, f"its worktree {wt} couldn't be created: {last_line(r)}")
@@ -1249,7 +1255,8 @@ class Driver:
         t["attempts"][key] = t["attempts"].get(key, 0) + 1
         self.notice(f"{slug}: the {agent['role']} agent {why}", slug=slug)
         if agent["role"] == "triage":
-            self.drop(slug, f"triage {why}")
+            if not self.hold_if_landed(slug, t):
+                self.drop(slug, f"triage {why}")
         elif t["attempts"][key] >= ATTEMPTS:
             self.drop(slug, f"the {agent['role']} agent {why}, twice")
 
@@ -1362,6 +1369,8 @@ class Driver:
         t["disputed"] = []
 
     def handle_triage(self, slug, t, agent, report):
+        if self.hold_if_landed(slug, t):
+            return
         if first(report, "drop") is not None:
             self.drop(slug, f"triage: {first(report, 'drop')}")
         elif first(report, "user") is not None:
@@ -1371,6 +1380,9 @@ class Driver:
 
     def advance(self, slug, t):
         if t["held"] or t["queued"]:
+            return
+        if t.get("holding"):
+            self.hold(slug, t, t["holding"])
             return
         if t["pr"] and not t.get("owner_ref"):
             # From its PR on, the task's lock keeps another run from taking the PR on while this one works on it.
@@ -1590,19 +1602,62 @@ class Driver:
     def hold(self, slug, t, q):
         """The PR waits on a question only the user answers: the question goes to main so the
         decisions band shows it, and the slot is freed."""
+        again = t.get("holding") == q
+        t["holding"] = q  # until it is held: a step that fails on the way runs the hold again, never the PR on without it
         rel = self.data_rel()
         if rel:
-            src = os.path.join(t["worktree"], rel, "questions", "open", f"{q}.md")
-            dst = os.path.join(self.orch, rel, "questions", "open", f"{q}.md")
-            if os.path.exists(src) and (not os.path.exists(dst) or open(src).read() != open(dst).read()):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
-                title = self.question_title(src) or q
-                sdd(self.orch, "ship", "--title", f"Hold {slug}: {title}", "--body", f"PR #{t['pr']} ({slug}) waits on this question.", "--merge")
+            self.ship_question(slug, t, q, rel, again)
+        t["holding"] = None
         t["held"], t["held_since"] = q, self.clock()
         # Nobody works on the PR while it's held: whichever run takes it on once it's answered takes the lock.
         self.release_owner(t)
         self.notice(f"{slug}: PR #{t['pr']} is held on question {q}; answer it to let the run go on", slug=slug, blocking=True)
+
+    def ship_question(self, slug, t, q, rel, again):
+        """Puts the PR's question on main, unless it is there. `again`: an earlier try failed on the way."""
+        path = os.path.join(rel, "questions", "open", f"{q}.md")
+        src, dst = os.path.join(t["worktree"], path), os.path.join(self.orch, path)
+        if not os.path.exists(src) or self.question_landed(t, q, rel):
+            return
+        branch = f"ship/hold-{slug}-{q}"
+        if again:
+            git(self.orch, "push", "-q", REMOTE, "--delete", branch, check=False)  # what the earlier try left would refuse this one's push
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        try:
+            sdd(self.orch, "ship", "--title", f"Hold {slug}: {self.question_title(src) or q}", "--body",
+                f"PR #{t['pr']} ({slug}) waits on this question.", "--branch", branch, "--merge")
+        except Failure:
+            # The copy would go out with another task's question, or outlive its answer on main.
+            git(self.orch, "reset", "-q", "--hard")
+            git(self.orch, "clean", "-fdq", "--", f"{rel}/questions")
+            self.fetch(self.orch)
+            if not self.question_landed(t, q, rel):
+                raise
+            self.last_refresh = None  # only a step after the merge failed: the question is on main, and the next pass reads it
+
+    def question_landed(self, t, q, rel):
+        """Whether the main last fetched has the question as the PR asks it, or answered already."""
+        main = f"{REMOTE}/{self.default_branch()}:{rel}/questions"
+        on_main = git(self.orch, "show", f"{main}/open/{q}.md", check=False)
+        if on_main.returncode != 0:
+            return git(self.orch, "cat-file", "-e", f"{main}/answered/{q}.md", check=False).returncode == 0
+        src = os.path.join(t["worktree"], rel, "questions", "open", f"{q}.md")
+        return not os.path.exists(src) or open(src).read() == on_main.stdout
+
+    def hold_if_landed(self, slug, t):
+        """Holds a task whose hold failed on the way when its question reached main after all, whatever triage made of the
+        failure. Returns whether it did."""
+        q = t.get("holding")
+        rel = self.data_rel() if q else None
+        if not rel:
+            return False
+        self.fetch(self.orch)
+        if not self.question_landed(t, q, rel):
+            return False
+        self.hold(slug, t, q)
+        self.last_refresh = None
+        return True
 
     @staticmethod
     def question_title(path):
@@ -1624,9 +1679,21 @@ class Driver:
             self.drop_branch(slug)
         except Error:
             pass  # a drop runs from guard's failure handler too, where a failure here would stop the driver; without a snapshot the task stays dropped
-        hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
-                if (t["dropped_on"] or {}).get("claimed") else "")
+        claimed = (t["dropped_on"] or {}).get("claimed")
+        pr = t["pr"] or (self.open_pr(slug) if claimed else None)
+        hint = ""
+        if pr and claimed is not False:
+            # Not a release: the fresh start it leads to wants the PR closed, and its reviews and work are lost.
+            hint = (f"; once what stopped it is settled, `sdd orchestrate rework {slug} -m \"<finding>\"` sends PR #{pr} back with what to fix, "
+                    f"or `sdd orchestrate add {slug} --run {self.name}` takes it on as it stands while this run is going")
+        elif claimed:
+            hint = f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
         self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
+
+    def open_pr(self, slug):
+        """The task's open PR, for one whose worker never reported it; None without exactly one."""
+        prs = host(self.orch, "pr-find", slug, check=False).stdout.split()
+        return int(prs[0]) if len(prs) == 1 else None
 
     def main_snapshot(self, slug):
         """The task as main has it when the run drops it: the run takes it again only once someone changed it there
@@ -1675,6 +1742,7 @@ class Driver:
         t = self.run["tasks"][slug]
         if t["agent"]:
             self.runner.stop(t["agent"]["pid"])
+            self.hand_back(t, t["agent"])
             self.agent_ended(slug, t)
         t["final"] ={"state": state, "reason": reason, "at": self.clock()}
         t["queued"] = False
