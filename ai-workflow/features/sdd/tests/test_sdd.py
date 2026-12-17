@@ -1,9 +1,13 @@
 """Drives the `sdd` CLI against throwaway git repos and bare remotes.
 
-The CLI is the lowest layer here, so these tests cover its behavior in detail; every PR-opening
-command runs with `--no-pr`, and the commands that read a PR's comments reach a fake `gh` (the
-`gh` fixture, on PATH in every test) instead of GitHub.
+The CLI is the lowest layer here, so these tests cover its behavior in detail, in process through
+`sdd.cli.invoke()`; a few at the end run the real executable. Every PR-opening command runs with
+`--no-pr`, and the commands that read a PR's comments reach a fake `gh` (the `gh` fixture, on PATH
+in every test) instead of GitHub.
 """
+import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -16,7 +20,14 @@ from pathlib import Path
 
 import pytest
 
-TASKS = Path(__file__).resolve().parents[1] / "bin" / "sdd"
+FEATURE = Path(__file__).resolve().parents[1]
+TASKS = FEATURE / "bin" / "sdd"
+LIB = FEATURE / "lib"
+sys.path.insert(0, str(LIB))
+
+import sdd  # noqa: E402
+import sdd.cli  # noqa: E402
+import sdd.project  # noqa: E402
 
 FAKE_GH = """\
 #!/usr/bin/env python3
@@ -127,22 +138,63 @@ class FakeGh:
         return self.load()["calls"]
 
 
+FAKE_GH_CODE = compile(FAKE_GH, "gh", "exec")
+SPAWN = subprocess.run
+
+
+def spawn(command, *args, **kwargs):
+    """`subprocess.run`, except that the fake `gh`, when it is the one on PATH, runs in this process: starting Python
+    for each of the few hundred `gh` calls would take most of the suite's time."""
+    script = os.path.join(os.path.dirname(os.environ["FAKE_GH_STATE"]), "ghbin", "gh")
+    if command[0] != "gh" or shutil.which("gh") != script:
+        return SPAWN(command, *args, **kwargs)
+    out, err, argv, code = io.StringIO(), io.StringIO(), sys.argv, 0
+    sys.argv = [script, *command[1:]]
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            exec(FAKE_GH_CODE, {"__name__": "__main__"})
+    except SystemExit as e:
+        code = 0 if e.code is None else 1
+        err.write(f"{e.code}\n" if code else "")
+    finally:
+        sys.argv = argv
+    return subprocess.CompletedProcess(command, code, out.getvalue(), err.getvalue())
+
+
 @pytest.fixture(autouse=True)
 def gh(tmp_path, monkeypatch):
     """A `gh` on PATH for every test: offline until a test gives it a PR, so no test reaches the real one."""
     bin_dir = tmp_path / "ghbin"
     bin_dir.mkdir()
     script = bin_dir / "gh"
-    script.write_text(FAKE_GH)
+    script.write_text(FAKE_GH.replace("#!/usr/bin/env python3", f"#!{sys.executable} -IS", 1))  # starts several times faster
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_GH_STATE", str(tmp_path / "gh-state.json"))
     monkeypatch.setenv("SDD_RETRY_SECONDS", "0,0")
+    monkeypatch.setattr(sdd.ports.subprocess, "run", spawn)
     return FakeGh(tmp_path / "gh-state.json")
 
 
+@pytest.fixture(autouse=True)
+def git_config(monkeypatch):
+    """Git without the machine's configuration, and without the work that only protects real repos. In the environment,
+    not as `-c` arguments, which would move the subcommand the tests' `git` wrappers look at."""
+    set_git_config(monkeypatch)
+
+
+def set_git_config(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    settings = {"gc.auto": "0", "core.fsync": "none", "user.email": "dev@example.com", "user.name": "Dev"}
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(settings)))
+    for i, (key, value) in enumerate(settings.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+
+
 def run(*args, cwd, check=True):
-    r = subprocess.run([str(TASKS), *map(str, args)], cwd=cwd, capture_output=True, text=True)
+    r = sdd.cli.invoke([*map(str, args)], cwd=cwd)
     if check and r.returncode != 0:
         raise AssertionError(f"sdd {' '.join(map(str, args))} failed:\n{r.stdout}{r.stderr}")
     return r
@@ -161,8 +213,6 @@ def git(*args, cwd):
 def init_repo(path, branch="main"):
     path.mkdir(parents=True, exist_ok=True)
     git("init", "-q", "-b", branch, cwd=path)
-    git("config", "user.email", "dev@example.com", cwd=path)
-    git("config", "user.name", "Dev", cwd=path)
     return path
 
 
@@ -187,12 +237,21 @@ def states(repo):
     return {line.split("\t")[0]: line.split("\t")[1] for line in run("list", cwd=repo).stdout.splitlines()}
 
 
-@pytest.fixture
-def repo(tmp_path):
-    repo = init_repo(tmp_path / "repo")
-    run("init", cwd=repo)
-    commit_all(repo, "set up task workflow")
+@pytest.fixture(scope="session")
+def initialized_repo(tmp_path_factory):
+    """What `repo` copies: setting one up runs several git commands, and almost every test needs one."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        set_git_config(monkeypatch)
+        repo = init_repo(tmp_path_factory.mktemp("initialized") / "repo")
+        shutil.rmtree(repo / ".git/hooks", ignore_errors=True)  # samples
+        run("init", cwd=repo)
+        commit_all(repo, "set up task workflow")
     return repo
+
+
+@pytest.fixture
+def repo(tmp_path, initialized_repo):
+    return Path(shutil.copytree(initialized_repo, tmp_path / "repo"))
 
 
 @pytest.fixture
@@ -2974,7 +3033,8 @@ def test_round_names_the_installed_dispatch_rules(repo, gh, tmp_path):
     (installed / "bin").mkdir(parents=True)
     (installed / "docs/sdd").mkdir(parents=True)
     shutil.copy(TASKS, installed / "bin/sdd")
-    r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
+    shutil.copytree(LIB / "sdd", installed / "lib/sdd")
+    r =subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
     assert parsed(r.stdout)["rules"] == "dispatch.md", r.stderr
     (installed / "docs/sdd/dispatch.md").write_text("Rules.\n")
     r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
@@ -3053,3 +3113,225 @@ def test_brief_review_adds_the_earlier_reviews_decisions_and_the_fixes_range(rep
     out = run("brief", "a", "--review", cwd=repo).stdout
     assert out.index(f"sdd-review comment {r1}") < out.index(f"sdd-review comment {r2}") and "fixes since" not in out
     assert "fixes since" not in run("brief", "a", cwd=repo).stdout
+
+
+# --- the package: snapshots, ports and running in process ------------------------------------
+
+
+class CountingVcs:
+    """Counts every call that reaches git or the filesystem, through whatever path it was reached."""
+
+    def __init__(self, vcs, calls=None):
+        self.vcs, self.calls = vcs, [] if calls is None else calls
+
+    @property
+    def path(self):
+        return self.vcs.path
+
+    def for_path(self, path):
+        return CountingVcs(self.vcs.for_path(path), self.calls)
+
+    def __getattr__(self, name):
+        def counted(*args, **kwargs):
+            self.calls.append(name)
+            return getattr(self.vcs, name)(*args, **kwargs)
+        return counted
+
+
+def query_everything(snapshot):
+    """Everything the read-only commands take from a snapshot, as text."""
+    data = sdd.project.Loaded(snapshot)
+    return (sorted(snapshot.tasks), sorted(snapshot.questions), sorted(snapshot.ideas), sorted(snapshot.records), sorted(snapshot.specs),
+            sorted(snapshot.graph.edges), snapshot.get("a").state, sdd.cli.blockers(snapshot), sdd.cli.brief_costs(data),
+            sdd.cli.brief_parts(data, "a", review=True, full=True), snapshot.files.markdown())
+
+
+@pytest.fixture
+def planned(shared):
+    """`shared` with one of each kind of file, all on main."""
+    name = adr(shared, "store", "--title", "Store", "--areas", "backend")
+    run("spec", "disk", "--title", "Disk", cwd=shared)
+    run("link", "a", "--arch", name, "--spec", "disk", cwd=shared)
+    run("idea", "later", "--title", "Later", cwd=shared)
+    fill_question(Path(run("ask", "q", "--title", "Q", "--task", "a", "--blocks", "b", cwd=shared).stdout.strip()))
+    run("doc", "new", "goal", cwd=shared)
+    commit_all(shared, "plan more")
+    git("push", "-q", "origin", "main", cwd=shared)
+    return shared
+
+
+def test_a_snapshot_answers_every_query_without_reaching_git_or_the_files_again(planned):
+    vcs = CountingVcs(sdd.GitVcs(planned))
+    project = sdd.Project.open(vcs)
+    snapshot = project.snapshot()
+    assert {"toplevel", "list_files", "read_file"} <= set(vcs.calls)
+    vcs.calls.clear()
+    first = query_everything(snapshot)
+    (planned / "docs/tasks/todo/a.md").unlink()
+    assert query_everything(snapshot) == first and vcs.calls == []
+    assert "a" not in project.snapshot().tasks
+
+    with pytest.raises(TypeError):
+        snapshot.tasks["b"].meta["title"] = "Changed"
+    with pytest.raises(TypeError):
+        snapshot.tasks["c"] = snapshot.tasks["b"]
+    assert snapshot.tasks["b"].meta["after"] == ("a",)
+
+
+def test_a_snapshot_of_a_commit_reads_nothing_from_the_working_tree(planned):
+    here = sdd.Project.open(sdd.GitVcs(planned))
+    committed = query_everything(here.snapshot())
+    run("idea", "new-one", "--title", "New", cwd=planned)
+    for path in (planned / "docs").rglob("*.md"):
+        path.write_text("Not what the commit has.\n")
+    shutil.rmtree(planned / "docs/specs")
+    vcs = CountingVcs(sdd.GitVcs(planned))
+    snapshot = sdd.RevProject(sdd.Project.open(vcs), "origin/main").snapshot()
+    assert not {"read_file", "is_file", "is_dir", "exists", "worktree_add"} & set(vcs.calls[vcs.calls.index("batch_read_blobs"):])
+    assert query_everything(snapshot)[:-2] == committed[:-2] and sorted(query_everything(snapshot)[-1]) == sorted(committed[-1])
+
+
+def test_a_malformed_file_only_fails_the_commands_that_read_its_kind(planned):
+    (planned / "docs/ideas/open/later.md").write_text("no frontmatter\n")
+    assert run("list", cwd=planned).stdout.startswith("a\t")
+    assert run("brief", "a", cwd=planned).returncode == 0
+    assert "later.md: missing frontmatter" in fails("ideas", cwd=planned)
+
+
+def test_only_the_ports_run_git_or_gh():
+    for module in (LIB / "sdd").glob("*.py"):
+        commands = [n.elts[0].value for n in ast.walk(ast.parse(module.read_text()))
+                    if isinstance(n, ast.List) and n.elts and isinstance(n.elts[0], ast.Constant)]
+        assert bool({"git", "gh"} & set(commands)) == (module.name == "ports.py"), module
+
+
+def test_the_adapters_have_what_the_protocols_ask_for(repo):
+    assert isinstance(sdd.GitVcs(repo), sdd.Vcs) and isinstance(sdd.GitHubHost(repo), sdd.Host)
+
+
+def test_batch_read_blobs_leaves_out_what_the_commit_lacks_and_reads_lines_as_files_are_read(repo):
+    (repo / "crlf.md").write_bytes("Café\r\nb\r\n".encode())
+    (repo / "empty.md").write_text("")
+    commit_all(repo)
+    vcs = sdd.GitVcs(repo)
+    assert vcs.batch_read_blobs("HEAD", ["gone.md", "crlf.md", "empty.md", "AGENTS.md"]) == {
+        "crlf.md": vcs.read_file("crlf.md"), "empty.md": "", "AGENTS.md": vcs.read_file("AGENTS.md", rev="HEAD")}
+    assert vcs.batch_read_blobs("HEAD", []) == {}
+
+
+def test_local_mode_is_read_from_any_worktree_of_the_clone(repo, tmp_path):
+    other = tmp_path / "other"
+    git("worktree", "add", "-q", "--detach", str(other), cwd=repo)
+    assert run("root", cwd=other).stdout == f"{other / 'docs'}\nmode: shared\n"
+    run("init", "--local", tmp_path / "data", cwd=repo)
+    assert run("root", cwd=other).stdout == f"{tmp_path / 'data'}\nmode: local\n"
+
+
+def test_a_command_runs_in_the_given_directory_wherever_the_process_is(planned, tmp_path, monkeypatch):
+    code = planned / "src"
+    code.mkdir()
+    (code / "limits.py").write_text("# Kept (adr: 2020-01-01-gone)\n")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    commands = [["root"], ["validate"], ["config"], ["--dir", "../docs", "list"], ["context", "--path", "limits.py"], ["context", "--path", "gone.py"],
+                ["doc", "check"], ["show", "a"], ["--main", "ready"], ["--dir", "gone", "root"]]
+    monkeypatch.chdir(code)
+    there = [sdd.cli.invoke(c) for c in commands]
+    monkeypatch.chdir(unrelated)
+    argv = list(sys.argv)
+    assert [sdd.cli.invoke(c, cwd=code) for c in commands] == there
+    assert (os.getcwd(), sys.argv) == (str(unrelated), argv)
+    assert "warning: limits.py:1: cites adr: 2020-01-01-gone" in there[1].stdout
+    assert "2020-01-01-gone" in there[4].stdout and there[5].returncode == there[9].returncode == 1
+
+    run("init", "--local", "../data", cwd=code)
+    run("--dir", "../more", "init", cwd=code)
+    assert run("root", cwd=code).stdout == f"{planned / 'data'}\nmode: local\n" and (planned / "more/tasks/todo").is_dir()
+    assert list(unrelated.iterdir()) == []
+
+
+@pytest.mark.parametrize("raised, expected", [
+    (SystemExit(None), (0, "", "")), (SystemExit(3), (3, "", "")), (SystemExit("why"), (1, "", "why\n")),
+    (sdd.Error("no"), (1, "", "sdd: no\n")), (sdd.Unreachable("offline"), (75, "", "sdd: offline\n"))])
+def test_invoke_returns_an_exit_code_whatever_the_command_raises(repo, monkeypatch, raised, expected):
+    def command(args):
+        raise raised
+    monkeypatch.setattr(sdd.cli, "run_command", command)
+    assert sdd.cli.invoke(["root"], cwd=repo) == expected
+
+
+def test_invoke_uses_the_vcs_and_host_it_is_given(shared, tmp_path):
+    class Host:
+        def pr_find(self, branch):
+            return [4, 5]
+
+    vcs = CountingVcs(sdd.GitVcs(shared))
+    assert sdd.cli.invoke(["root"], vcs=vcs).stdout == f"{shared / 'docs'}\nmode: shared\n" and vcs.calls
+    assert sdd.cli.invoke(["root"], cwd=tmp_path, vcs=vcs).returncode == 1
+    assert sdd.cli.invoke(["host", "pr-find", "a"], vcs=vcs, host=Host()).stdout == "4\n5\n"
+    assert "several open PRs have head branch a: #4, #5" in sdd.cli.invoke(["round", "a"], vcs=vcs, host=Host()).stderr
+
+
+def test_the_agent_section_links_where_sdd_comes_from_not_the_repo_it_is_in(tmp_path):
+    repo = init_repo(tmp_path / "r")
+    git("remote", "add", "origin", "git@github.com:someone/else.git", cwd=repo)
+    run("init", cwd=repo)
+    tooling = subprocess.run(["git", "remote", "get-url", "origin"], cwd=FEATURE, capture_output=True, text=True).stdout.strip()
+    section = (repo / "AGENTS.md").read_text()
+    assert "someone/else" not in section
+    assert ("installed from https://" if tooling.startswith(("https://", "git@")) else "installed") in section
+
+
+def test_host_bodies_are_read_where_the_command_runs(repo, gh):
+    gh.online()
+    (repo / "body.md").write_bytes("Café.\r\n\nTwo.\n".encode())
+    assert run("host", "pr-create", "main", "a", "Title", "body.md", cwd=repo).stdout == "https://github.com/o/r/pull/9\n"
+    assert gh.load()["prs"]["a"] == [[9, "Café.\n\nTwo.\n"]]  # the fake reads lines as text does
+    assert "can't read gone.md" in fails("host", "pr-create", "main", "a", "Title", "gone.md", cwd=repo)
+
+
+def test_start_branch_waits_for_the_claim_as_long_as_the_retries_say(shared, monkeypatch):
+    waits = []
+    monkeypatch.setattr(sdd.cli.time, "sleep", waits.append)
+    monkeypatch.setenv("SDD_RETRY_SECONDS", "0.25,9")
+    vcs = sdd.GitVcs(shared)
+    with pytest.raises(sdd.Error, match="doesn't have the claim"):
+        sdd.cli.start_branch(vcs, "a", sdd.Project.open(vcs))
+    assert waits == [0.25, 0.25]
+
+
+# --- the executable ------------------------------------------------------------------------
+
+
+def execute(*args, cwd, script=TASKS, env=None):
+    return subprocess.run([sys.executable, str(script), *map(str, args)], cwd=cwd, env={**os.environ, **(env or {})},
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+
+def test_the_executable_prints_and_exits_as_invoke_does(shared, gh):
+    gh.online()
+    gh.down("pr view", -1)
+    for args, code in ((["ready"], 0), (["show", "nope"], 1), (["nope"], 2), (["host", "pr-state", "9"], 75)):
+        r = execute(*args, cwd=shared)
+        assert (r.returncode, r.stdout, r.stderr) == run(*args, cwd=shared, check=False) and r.returncode == code
+    assert subprocess.run([str(TASKS), "root"], cwd=shared, capture_output=True).returncode == 0
+
+
+def test_orchestrate_is_handed_to_its_own_executable(repo):
+    for r in (execute("orchestrate", "status", "--help", cwd=repo), run("orchestrate", "status", "--help", cwd=repo)):
+        assert r.returncode == 0 and "usage: sdd orchestrate status" in r.stdout
+    assert execute("orchestrate", "nope", cwd=repo).returncode == run("orchestrate", "nope", cwd=repo, check=False).returncode == 2
+    assert "drop --dir" in fails("--dir", "docs", "orchestrate", "status", cwd=repo)
+
+
+def test_an_installed_copy_runs_its_own_lib_whatever_pythonpath_says(repo, tmp_path):
+    rendered = tmp_path / ".rendered"
+    shutil.copytree(FEATURE / "bin", rendered / "bin")
+    (rendered / "lib/sdd").mkdir(parents=True)
+    (rendered / "lib/sdd/__init__.py").write_text("")
+    (rendered / "lib/sdd/cli.py").write_text("def main():\n    print('installed')\n")
+    link = tmp_path / "sdd"
+    link.symlink_to(rendered / "bin/sdd")
+    for script in (rendered / "bin/sdd", link):
+        assert execute("root", cwd=repo, script=script, env={"PYTHONPATH": str(LIB)}).stdout == "installed\n"
+    assert execute("root", cwd=repo, env={"PYTHONPATH": str(rendered / "lib")}).stdout == f"{repo / 'docs'}\nmode: shared\n"
