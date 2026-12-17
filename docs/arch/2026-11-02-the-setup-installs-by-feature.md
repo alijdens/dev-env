@@ -15,7 +15,7 @@ Install only part of the setup when the rest isn't wanted. The user: "We do feat
 
 ## Decision
 
-- Everything installable lives in a feature, one directory under `ai-workflow/features/` holding all its parts (docs, skills, `bin/`, shell snippets, plugins, tests), found by name. `core` is always installed.
+- Everything installable lives in a feature, one directory under `ai-workflow/features/` holding all its parts (docs, skills, `bin/`, `lib/`, shell snippets, plugins, tests), found by name. `core` is always installed.
 - `install.sh --features` selects which ones; the selection is remembered, and leaving a feature out unlinks everything it installed.
 - Instructions, docs and skills are tool-agnostic; what only works in one tool lives under the feature's `plugins/<tool>/`.
 - Two features shipping the same skill, command or plugin name fail the install instead of one replacing the other.
