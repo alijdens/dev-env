@@ -45,6 +45,12 @@ Every fix round, whatever its findings, merges main when the branch conflicts wi
 
 Why: on 2026-12-07 (run `all-4`), a PR conflicted with main after another task's PR landed; the two fix agents sent to it for a spec change saw the conflict and left it, as their findings didn't need it, so the run learned of it only when the host turned the merge back, one fix round and one re-review later.
 
+## A PR's progress outlives a failed step
+
+A hold whose question reached main is a hold, whatever fails after it, and one that didn't get there is tried again before the PR goes on: a PR never goes on past a question that blocks it. A dropped task with an open PR goes on with that PR when the user sends it back or adds it, with what no agent had applied yet; it isn't released and started over. What was pending (a hold not on main yet, findings not applied) is in the state of the runs on this machine, so any run here that takes the PR on gets it. A run on another machine can't: it goes by what the PR and main say.
+
+Why: on 2026-12-12 (run `all-11`), a hold merged and the fetch after it lost a ref's lock to another fetch. The task was dropped, and its notice's `sdd release` led to a fresh start that wanted PR #889 closed, with its review history and +631 lines.
+
 ## Limits
 
 At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task. A fix round that finds the findings in its prompt need no change ends the round, and isn't a failed attempt.
