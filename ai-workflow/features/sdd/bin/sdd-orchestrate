@@ -316,12 +316,13 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None):
+    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None, earlier=None):
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
         tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
         its record of each (`left_unfinished`). `outside_ok`: the user allowed tasks waiting on prerequisites
-        outside the run (`refuse_outside_prereqs`). `let_go`: its records of those it dropped or left to the user (`let_go`)."""
+        outside the run (`refuse_outside_prereqs`). `let_go`: its records of those it dropped or left to the user (`let_go`).
+        `earlier`: the tasks that ended run let go (`earlier_starts`)."""
         created = not os.path.isdir(self.orch)
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
@@ -349,13 +350,16 @@ class Driver:
                 self.run["allowed"] = list(dict.fromkeys(every + list(added)))
                 if added:
                     self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
-            left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"}
+            left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"
+                    and (not t.get("left_to_user") or self.still_mine(s))}
             if left:
                 # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
                 # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
                 self.run["left"], self.run["take_on"] = left, list(left)
                 if self.run["allowed"] is not None:  # so one released meanwhile is the run's to start
                     self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
+            # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
+            self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
             if not outside_ok:
                 self.refuse_outside_prereqs(settings["targets"] or settings["slugs"], "start")
         except Error:
@@ -697,6 +701,11 @@ class Driver:
         if not holder or holder == self.me or self.lock_left(holder, slug):
             return None
         return f"{describe_holder(holder)} holds the lock of PR #{prs[0]}"
+
+    def still_mine(self, slug):
+        """Whether a task this run's earlier start left to the user is still this run's: main's claim names it, and its lock
+        is this run's or nobody's. A PR someone took on since, or a task claimed anew, isn't the run's to take back."""
+        return claim_run(self.list[slug].get("claimed")) == self.me and self.lock_holder(self.owner_ref(slug))[0] in (None, self.me)
 
     def lock_left(self, holder, slug):
         """Whether the lock's holder is a run of this machine that is gone: ended, or with neither its driver nor the
@@ -2898,6 +2907,8 @@ def newest_record(base, slug, but=None):
         t = (state.get("tasks") or {}).get(slug)
         if not t and slug in (state.get("take_on") or []):
             t = (state.get("left") or {}).get(slug)
+        if not t:
+            t = (state.get("earlier") or {}).get(slug)  # let go by the run's earlier start, as its state had it before the restart
         if not t or (t.get("final") or {}).get("state") == "taken":
             continue
         going = is_going(state) and not t.get("final")
@@ -3062,8 +3073,9 @@ def cmd_start(args):
                     "models": models, "review_areas": review_areas}
         try:
             # Read before `start` replaces the ended run's state: nothing else records these tasks.
-            driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs), left=left_unfinished(previous or {}),
-                         outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}))
+            driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs),
+                         left=left_unfinished(previous or {}, named=(args.target or []) + (args.slugs or [])),
+                         outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}), earlier=earlier_starts(previous or {}))
         except Error:
             if created:  # a leftover directory would take the run's name from the next start (`free_name`)
                 shutil.rmtree(store.dir, ignore_errors=True)
@@ -3359,22 +3371,26 @@ def claim_verdict(base, slug, holder):
             state = run_state(base, name)
     t = ((state or {}).get("tasks") or {}).get(slug)
     left = slug in ((state or {}).get("left") or {}) or slug in ((state or {}).get("take_on") or [])
-    if t is None and not left:
+    # The run started again since: its earlier start's record says what became of the task.
+    earlier = None if t is not None or left else ((state or {}).get("earlier") or {}).get(slug)
+    if t is None and not left and earlier is None:
         return "orphaned", NO_STATE, None, False
-    held = (t or {}).get("held")
-    final = (t or {}).get("final")
+    record = earlier if earlier is not None else t or {}
+    held = record.get("held")
+    final = record.get("final")
     did = FINAL_WORDS.get(final.get("state"), "let it go") if final else None
     yours = bool(final) and final.get("state") == "user"
+    who = "its earlier start " if earlier else ""
     # What the run did with the task outlives the run: a PR it left to the user waits on them after it ended too.
-    after = f", after it {did}" if did else ""
+    after = f", after {who or 'it '}{did}" if did else ""
     if state.get("finished"):
         return "orphaned", "ended" + after, held, yours
     if not alive(state.get("pid")):
         return "orphaned", "driver not running" + after, held, yours
-    if t is None:
+    if t is None and earlier is None:
         return "orphaned", "going, and takes its PR on once nothing holds it", None, False
     if did:
-        return "orphaned", f"going, but {did}", None, yours
+        return "orphaned", f"going, but {who}{did}", None, yours
     if held:
         return "orphaned", f"going, but holds it on question {held}", held, False
     return "running", "running", None, False
@@ -3410,12 +3426,16 @@ def run_covers(repo, base, name, state, slug):
     return every_task(state) and bool(left_by_ended_run(base, slug, name))
 
 
-def left_unfinished(state):
+def left_unfinished(state, named=()):
     """The tasks an ended run left unfinished, by slug, with its record of each: held or in flight at its end, or
-    waiting to be taken on (`take_on`), with the record of the earlier start that left it."""
+    waiting to be taken on (`take_on`), with the record of the earlier start that left it. With them, those it left to
+    the user that the new start names (`named`), its earlier starts' included, as records still in flight: the PR is the
+    run's again (`Driver.start` checks its claim and lock)."""
     tasks, earlier = state.get("tasks") or {}, state.get("left") or {}
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
     left.update({s: t for s, t in tasks.items() if not t.get("final")})
+    gone = {**(state.get("earlier") or {}), **tasks}
+    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") == "user"})
     return left
 
 
@@ -3425,6 +3445,14 @@ def let_go(state):
     tasks = state.get("tasks") or {}
     return {**{s: t for s, t in (state.get("let_go") or {}).items() if s not in tasks},
             **{s: t for s, t in tasks.items() if (t.get("final") or {}).get("state") in ("dropped", "user")}}
+
+
+def earlier_starts(state):
+    """The tasks an ended run let go (left to the user, dropped, merged, taken), with its record of each, and those its
+    own earlier starts let go: a start that replaces the run's state keeps what the run did with each."""
+    gone = dict(state.get("earlier") or {})
+    gone.update({s: t for s, t in (state.get("tasks") or {}).items() if t.get("final")})
+    return gone
 
 
 def had_since(task):
