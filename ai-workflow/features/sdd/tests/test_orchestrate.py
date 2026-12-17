@@ -1534,11 +1534,11 @@ def test_a_sent_back_pr_waits_for_a_run_over_its_task_and_one_whose_target_waits
     assert sdd_refs(world) == ""
 
 
-def held_by_an_ended_run(world):
+def held_by_an_ended_run(world, run="first"):
     """Task a's PR #1, held on question q by run `first`, which ended."""
     world.plan(("a",))
     world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
-    first = world.drive(world.driver("first"))
+    first = world.drive(world.driver(run))
     assert first.run["tasks"]["a"]["held"] == "q" and first.run["finished"]
     return first
 
@@ -3378,6 +3378,41 @@ def test_a_start_takes_a_task_whose_prerequisite_an_ended_run_left_in_progress_w
     assert world.driver("first", slugs=["b"], left=so.left_unfinished(first.run)).covers("a")
 
 
+def left_out_of_reach(cant, verb, who="run first"):
+    return (f"b waits on prerequisites outside the run:\n  a: was left in progress by {who} (PR #1), which ended: this run can't take its PR on: "
+            f"{cant} (wait for it, or pass --allow-outside-prereqs)\nor pass --allow-outside-prereqs to {verb} anyway")
+
+
+FAR_HOLDS_IT = "run far on elsewhere holds the lock of PR #1"
+
+
+def test_a_start_refuses_a_task_whose_prerequisite_an_ended_run_left_while_another_machines_run_holds_its_lock(world):
+    first = held_by_an_ended_run(world)
+    world.plan(("b", "--after", "a"))
+    lock_from(world, "a", "elsewhere:far")
+    again = {"run": "first", "slugs": ["a", "b"], "left": so.left_unfinished(first.run)}
+    # Out of scope too, naming it or targeting b wouldn't take it from the run that has it.
+    for scope in ({"targets": ["b"]}, {"slugs": ["b"]}, {"slugs": ["a", "b"]}, again):
+        with pytest.raises(so.Error) as e:
+            world.driver(**{"run": "second", **scope})
+        assert str(e.value) == left_out_of_reach(FAR_HOLDS_IT, "start", "this run's earlier start" if scope is again else "run first")
+    git("update-ref", "-d", "refs/sdd/owner/a", cwd=world.remote)
+    assert world.driver("second", targets=["b"]).covers("a")
+    assert world.driver(**again).run["take_on"] == ["a"]
+
+
+@pytest.mark.parametrize("prs, cant", [([], "it has no open PR"), ([1, 9], "it has several open PRs (#1, #9)")])
+def test_a_start_refuses_a_task_whose_prerequisite_an_ended_run_left_without_a_single_open_pr(world, prs, cant):
+    held_by_an_ended_run(world)
+    world.plan(("b", "--after", "a"))
+    world.host_does(lambda s: s["open"].update(a=prs))
+    with pytest.raises(so.Error) as e:
+        world.driver("second", targets=["b"])
+    assert str(e.value) == left_out_of_reach(cant, "start")
+    world.host_does(lambda s: s.update(down={"pr-find": 99}))  # the host can't tell
+    assert world.driver("second", targets=["b"]).covers("a")
+
+
 def orchestrate_add(world, monkeypatch, *args):
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "--run", "r", *args])
@@ -3431,6 +3466,21 @@ def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_t
     assert d.store.control() == {"add": ["f", "a", "y", "v", "u", "c"]}
     # The adds read locks in r's orchestrator worktree, whose FETCH_HEAD its driver reads.
     assert git("rev-parse", "FETCH_HEAD", cwd=d.orch) == fetch_head
+
+
+def test_an_add_refuses_a_task_whose_prerequisite_an_ended_run_left_while_another_machines_run_holds_its_lock(world, monkeypatch):
+    held_by_an_ended_run(world, "repo/.git/sdd-orchestrate/first")
+    world.on_main(answer_q, "answer q")
+    world.plan(("b", "--after", "a"), ("x",))
+    d = world.driver(RUN_R, slugs=["x"])
+    lock_from(world, "a", "elsewhere:far")
+    for given in (["b", "a"], ["b"]):
+        with pytest.raises(SystemExit) as e:
+            orchestrate_add(world, monkeypatch, *given)
+        assert str(e.value) == "sdd orchestrate: " + left_out_of_reach(FAR_HOLDS_IT, "add")
+    git("update-ref", "-d", "refs/sdd/owner/a", cwd=world.remote)
+    orchestrate_add(world, monkeypatch, "b", "a")
+    assert d.store.control() == {"add": ["b", "a"]}
 
 
 def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_skipped_for_its_needs(world, monkeypatch):

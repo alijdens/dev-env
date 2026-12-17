@@ -482,7 +482,7 @@ class Driver:
             return "later", None
         prs = r.stdout.split()
         if len(prs) != 1:
-            return "not", self.cant_take(slug, "it has no open PR" if not prs else f"it has several open PRs (#{', #'.join(prs)})", say=say)
+            return "not", self.cant_take(slug, no_single_pr(prs), say=say)
         taken = self.take_owner(slug, why)
         if taken is None:
             return "later", None
@@ -652,11 +652,19 @@ class Driver:
         r = git(self.orch, "log", "-1", "--format=%s", sha[0], check=False)
         return (r.stdout.split(" ", 1)[0], sha[0]) if r.returncode == 0 else (None, None)
 
-    def lock_open(self, slug):
-        """Whether `take_owner` would get the task's lock, read without taking it: nobody's, this run's, or one a gone run
-        here left. So too when the remote couldn't tell."""
+    def out_of_reach(self, slug):
+        """Why `adopt_one` couldn't take the task's PR on, read without taking its lock: no single open PR, or a lock
+        `take_owner` wouldn't get. None when it could, and when the remote couldn't tell."""
+        r = host(self.orch, "pr-find", slug, check=False)
+        if r.returncode != 0:
+            return None
+        prs = r.stdout.split()
+        if len(prs) != 1:
+            return no_single_pr(prs)
         holder = self.lock_holder(self.owner_ref(slug))[0]
-        return not holder or holder == self.me or self.lock_left(holder, slug)
+        if not holder or holder == self.me or self.lock_left(holder, slug):
+            return None
+        return f"{describe_holder(holder)} holds the lock of PR #{prs[0]}"
 
     def lock_left(self, holder, slug):
         """Whether the lock's holder is a run of this machine that is gone: ended, or with neither its driver nor the
@@ -900,31 +908,39 @@ class Driver:
         return self.left_by(slug) if mine else run_having(os.path.dirname(self.store.dir), slug, self.name) or self.left_by(slug)
 
     def left_to_others(self, slug):
-        """Whether the run leaves a task in progress to whoever has it, as `held_outside` tells them apart: a run going
-        here, or none here (a session's claim, another machine's run). What a run here left is the next covering run's,
-        and so is a PR the user sent back (`take_reworks`)."""
+        """What `held_outside` says of a task in progress the run leaves to whoever has it: a run going here, or none here
+        (a session's claim, another machine's run). None for one the run takes on: a PR the user sent back (`take_reworks`),
+        or what a run here left, unless its PR is out of reach."""
         t = self.run["tasks"].get(slug)
-        if (t and not t["final"]) or slug in self.run.get("take_on", []):
-            return False
-        found = self.holder(slug)
-        if found:
-            return found[3]
-        return slug not in [s for _, s, _ in self.sent_back()]
+        if t and not t["final"]:
+            return None
+        found, cant = self.holder(slug), None
+        if found and not found[3]:
+            # Also when it is in `take_on`: a run started again lists there all it left, whoever holds the lock now.
+            cant = self.out_of_reach(slug)
+            if not cant:
+                return None
+        elif slug in self.run.get("take_on", []) or (not found and slug in [s for _, s, _ in self.sent_back()]):
+            return None
+        return self.held_outside(slug, self.list[slug], cant=cant)["text"]
 
     def refuse_outside_prereqs(self, given, verb):
         """Fails when a given task waits on a prerequisite the run won't work on: out of its scope, skipped for its
-        `needs`, or in progress and left to whoever has it. The run would start it anyway and say so only at its end;
-        taking scope it can't finish is the user's call, made with --allow-outside-prereqs
+        `needs`, or in progress and not the run's to take on (`left_to_others`). The run would start it anyway and say so
+        only at its end; taking scope it can't finish is the user's call, made with --allow-outside-prereqs
         (rule: 2026-10-31-the-user-owns-the-decisions). `verb`: the command, start or add."""
         name = "name it too" if verb == "start" else "add it too"
         blocks = []
+        prereqs = {slug: sorted(self.plan(slug) - {slug}) for slug in given}
+        # Once per prerequisite, however many given tasks wait on it: it asks the remote.
+        left = {p: self.left_to_others(p) for p in sorted(set().union(*prereqs.values())) if self.list[p]["state"] == "in-progress"}
         for slug in given:
             rows = []
-            for p in sorted(self.plan(slug) - {slug}):
+            for p in prereqs[slug]:
                 task = self.list[p]
                 # Naming or targeting it doesn't take it from whoever has it.
-                if task["state"] == "in-progress" and self.left_to_others(p):
-                    rows.append(f"{p}: {self.held_outside(p, task)['text']} (wait for it, or pass --allow-outside-prereqs)")
+                if left.get(p):
+                    rows.append(f"{p}: {left[p]} (wait for it, or pass --allow-outside-prereqs)")
                     continue
                 needs = task["needs"] if task["state"] != "in-progress" and self.skips_for_needs(p) else []
                 skipped = f"skipped for its needs ({', '.join(needs)})"
@@ -1117,9 +1133,10 @@ class Driver:
             self.notice(f"target {target} is held up by tasks skipped for their needs ({what}): {how}", blocking=True, ping=not ending)
         return bool(held)
 
-    def held_outside(self, slug, task, ending=False):
+    def held_outside(self, slug, task, ending=False, cant=None):
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
-        user can get it going again. `ending`: for the report of this run's end."""
+        user can get it going again. `ending`: for the report of this run's end. `cant`: why this run couldn't take
+        on what a run here left (`out_of_reach`), from a caller that checked."""
         base = os.path.dirname(self.store.dir)
         found = self.holder(slug)
         if not found:
@@ -1140,6 +1157,10 @@ class Driver:
         where = who + (f" (PR #{t['pr']})" if t.get("pr") else "")
         if going:
             return {"text": f"belongs to {where}, which is going: this run leaves it to that one", "blocking": False}
+        ended = "which ended" if state.get("finished") else "whose driver isn't running"
+        if cant:
+            # Whatever else it waits on: covering it, or an answer to its question, wouldn't get this run the PR.
+            return {"text": f"was left in progress by {where}, {ended}: this run can't take its PR on: {cant}", "blocking": True}
         covered = self.covers(slug)
         if not covered and not state.get("finished"):
             return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(base, name, state)}", "blocking": True}
@@ -1158,7 +1179,6 @@ class Driver:
             how = f"this run can't take its PR on: {cant}"
         else:
             how = f"this run takes its PR on{when}"
-        ended = "which ended" if state.get("finished") else "whose driver isn't running"
         return {"text": f"was left in progress by {where}, {ended}: {how}", "blocking": not how.startswith("this run takes")}
 
     @property
@@ -2688,18 +2708,15 @@ def cmd_add(args):
 def refuse_outside_prereqs_of_add(repo, store, main, tasks, slugs):
     """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
     takes them, against main as it is now: one in progress is the run's only when it would take its PR on (`not_addable`,
-    then `adopt_one`'s single open PR and a lock it can have), and so when the remote couldn't tell. Nothing is saved: the
-    driver decides the add on its own."""
+    then `out_of_reach`). Nothing is saved: the driver decides the add on its own."""
     d = Driver(repo, store)
     d.list, run = tasks, d.run
     for s in [t for t in run.get("targets") or {} if t in tasks] + slugs:
         d.closures[s] = set(sdd_json(repo, *main, "ready", "--for", s).get("closure") or [])
 
     def taken_on(s):
-        if tasks[s]["state"] != "in-progress" or d.not_addable(s):
-            return False
-        r = host(repo, "pr-find", s, check=False)
-        return r.returncode != 0 or (len(r.stdout.split()) == 1 and d.lock_open(s))
+        # What a run here left, `left_to_others` checks itself, given or not.
+        return tasks[s]["state"] == "in-progress" and not d.holder(s) and not d.not_addable(s) and not d.out_of_reach(s)
 
     run["take_on"] = run.get("take_on", []) + [s for s in slugs if taken_on(s)]
     if run.get("targets"):
@@ -2792,6 +2809,10 @@ def cmd_claims(args):
     if stray:
         print(f"{', '.join(stray)}: an orphaned task goes on with `sdd orchestrate add <slug>` to a run going, "
               "`sdd orchestrate start --detach <slug>`, or `sdd release <slug>`", file=sys.stderr)
+
+
+def no_single_pr(prs):
+    return f"it has several open PRs (#{', #'.join(prs)})" if prs else "it has no open PR"
 
 
 def describe_holder(holder):
