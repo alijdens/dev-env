@@ -910,17 +910,19 @@ class Driver:
     def left_to_others(self, slug):
         """What `held_outside` says of a task in progress the run leaves to whoever has it: a run going here, or none here
         (a session's claim, another machine's run). None for one the run takes on: a PR the user sent back (`take_reworks`),
-        or what a run here left, unless its PR is out of reach."""
+        or what a run here left, or holds on a question while this one is to take it on, unless its PR is out of reach."""
         t = self.run["tasks"].get(slug)
         if t and not t["final"]:
             return None
+        take_on = slug in self.run.get("take_on", [])
         found, cant = self.holder(slug), None
-        if found and not found[3]:
-            # Also when it is in `take_on`: a run started again lists there all it left, whoever holds the lock now.
+        # Being in `take_on` isn't enough: a run started again lists there all it left, whoever has it now. From a run
+        # going here, `adopt` takes only what that run holds on a question.
+        if found and (not found[3] or (take_on and found[2].get("held"))):
             cant = self.out_of_reach(slug)
             if not cant:
                 return None
-        elif slug in self.run.get("take_on", []) or (not found and slug in [s for _, s, _ in self.sent_back()]):
+        elif not found and (take_on or slug in [s for _, s, _ in self.sent_back()]):
             return None
         return self.held_outside(slug, self.list[slug], cant=cant)["text"]
 

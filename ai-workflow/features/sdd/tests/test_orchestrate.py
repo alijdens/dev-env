@@ -3401,6 +3401,34 @@ def test_a_start_refuses_a_task_whose_prerequisite_an_ended_run_left_while_anoth
     assert world.driver(**again).run["take_on"] == ["a"]
 
 
+def test_a_run_started_again_refuses_a_task_whose_prerequisite_it_left_and_a_going_run_here_has_unless_that_one_holds_it(world):
+    first = held_by_an_ended_run(world)
+    world.plan(("b", "--after", "a"))
+    world.on_main(answer_q, "answer q")
+    world.clock.t += 60
+    second = world.driver("second", slugs=["a"])
+    assert second.run["tasks"]["a"]["owner_ref"] == "refs/sdd/owner/a"
+
+    def again():
+        return world.driver("first", slugs=["a", "b"], left=so.left_unfinished(first.run))
+
+    def refused():
+        with pytest.raises(so.Error) as e:
+            again()
+        assert str(e.value) == ("b waits on prerequisites outside the run:\n  a: belongs to run second (PR #1), which is going: this run leaves it "
+                                "to that one (wait for it, or pass --allow-outside-prereqs)\nor pass --allow-outside-prereqs to start anyway")
+
+    refused()
+    git("update-ref", "-d", "refs/sdd/owner/a", cwd=world.remote)
+    refused()  # second still works on it, so first wouldn't take it on even with the lock free
+    second.run["tasks"]["a"]["held"] = "q"
+    second.save()
+    lock_from(world, "a", "elsewhere:far")
+    refused()
+    git("update-ref", "-d", "refs/sdd/owner/a", cwd=world.remote)
+    assert again().run["tasks"]["a"]["pr"] == 1
+
+
 @pytest.mark.parametrize("prs, cant", [([], "it has no open PR"), ([1, 9], "it has several open PRs (#1, #9)")])
 def test_a_start_refuses_a_task_whose_prerequisite_an_ended_run_left_without_a_single_open_pr(world, prs, cant):
     held_by_an_ended_run(world)
