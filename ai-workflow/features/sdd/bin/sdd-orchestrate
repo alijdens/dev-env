@@ -962,7 +962,7 @@ class Driver:
         self.take_reworks()
         self.adopt()
         self.check_targets()
-        self.run["skipped"] = {}  # last: a refresh the remote cuts off leaves them skipped, as nothing is picked after it
+        self.run.pop("skipped", None)  # last:a refresh the remote cuts off leaves them skipped, as nothing is picked after it
 
     def check_task_on_main(self, slug, t, changed, rel, main):
         info = self.list.get(slug)

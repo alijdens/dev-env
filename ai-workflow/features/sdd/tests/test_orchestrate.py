@@ -2274,7 +2274,7 @@ def test_a_task_skipped_for_a_claim_is_told_once_and_starts_once_the_claim_is_go
     assert blocked_alerts(d) == [BLOCKED + "  b: skipped: claimed by another run or session"]
     assert [n["text"] for n in d.run["notices"] if n["slug"] == "b"] == ["b: skipped, claimed by another run or session"]
     git("push", "-q", "origin", "--delete", "claim/b", cwd=world.planner)
-    world.drive(d)
+    world.drive(d, ticks=10)
     assert world.final(d) == {"b": "merged"}
 
 
@@ -2291,7 +2291,7 @@ def test_a_task_whose_worktree_couldnt_be_created_starts_once_it_can_be(world):
     hook.unlink()
     git("worktree", "remove", "--force", os.path.join(d.wt_root, "b"), cwd=world.repo)
     world.clock.t += so.REFRESH_SECONDS + 1
-    world.drive(d)
+    world.drive(d, ticks=10)
     assert world.final(d) == {"b": "merged"}
 
 
