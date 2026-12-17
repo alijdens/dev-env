@@ -2472,10 +2472,14 @@ def test_what_was_pending_on_a_pr_comes_from_the_newest_record_of_it_here(world)
     d = world.driver()
     assert d.unapplied("a", 1)["inbox"] == []
     run("dropped-it", started=10, final={"state": "dropped"}, inbox=["old"], holding="q")
-    run("died-with-it", started=15, taken_at=20, inbox=["later"], agent={"carried": {"inbox": ["given"], "for_fix": ["hold=f1"]}})
+    run("died-with-it", started=15, taken_at=20, inbox=["later"],
+        agent={"role": "fix", "log": str(world.tmp / "log"), "carried": {"inbox": ["given"], "for_fix": ["hold=f1"]}})
     run("gave-it-up", started=30, final={"state": "taken"}, inbox=["not its"])
     got = d.unapplied("a", 1, {"pr": 1, "final": {"state": "dropped"}, "started": 12, "inbox": ["mine"]})
     assert (got["inbox"], got["for_fix"], got["holding"]) == (["given", "later"], ["hold=f1"], None)
+    for report, again in (("stopped=no disk", ["given"]), ("checks=1a2b\nnoop=it has it", ["given"]), ("checks=1a2b\ndecisions=502", [])):
+        (world.tmp / "log").write_text(json.dumps({"type": "result", "result": report}))  # the agent outlived its run
+        assert d.unapplied("a", 1)["inbox"] == [*again, "later"]
     assert d.unapplied("a", 2) == {}  # another attempt's PR
     run("started-again", kept="let_go", started=40, final={"state": "dropped"}, holding="q2")
     assert d.unapplied("a", 1)["holding"] == "q2"

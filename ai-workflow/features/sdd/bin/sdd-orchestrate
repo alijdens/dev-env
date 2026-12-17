@@ -143,6 +143,10 @@ def first(report, key):
     return found[0] if found else None
 
 
+def did_its_step(role, report):
+    return bool({k for k, _ in report} & (set(FIRST_KEY[role]) - {"stopped", "unreachable"}))
+
+
 def risk_allowed(policy, risk):
     if policy == "all":
         return True
@@ -560,7 +564,12 @@ class Driver:
         if t.get("pr") not in (None, pr):
             return {}  # an earlier attempt's PR
         lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")}
-        for step in (t.get("redo"), t.get("agent")):  # waiting to run again, or cut short with its run
+        agent = t.get("agent")
+        if agent:
+            # It may have outlived its driver and done its step; whether a `noop=` ends the round is `noop_refused`'s to say.
+            report = parse_report(ClaudeRunner.result(agent["log"]))
+            agent = None if did_its_step(agent["role"], report) and first(report, "noop") is None else agent
+        for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
         return {**lines, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"), "changed_on_main": dict(t.get("changed_on_main") or {})}
 
@@ -1237,7 +1246,7 @@ class Driver:
         if not keys & set(FIRST_KEY[agent["role"]]):
             self.failed_attempt(slug, t, agent, "ended without a usable report")
             return
-        if not keys & (set(FIRST_KEY[agent["role"]]) - {"stopped", "unreachable"}):
+        if not did_its_step(agent["role"], report):
             stopped = first(report, "stopped") or ""
             why = first(report, "unreachable") or (stopped if NETWORK_RE.search(stopped) else None)
             if why:
