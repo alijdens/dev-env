@@ -285,6 +285,7 @@ class Driver:
         self.closures = {}
         self.holders = {}  # who holds a task's lock, as `take_owner` last found it
         self.slot_waits = set()  # PRs the last `adopt` would have taken on but for a free slot
+        self.skips_said = {}  # why a task was last skipped, so a skip found again on each refresh is told once
 
     # --- setup -------------------------------------------------------------------------------
 
@@ -961,6 +962,7 @@ class Driver:
         self.take_reworks()
         self.adopt()
         self.check_targets()
+        self.run["skipped"] = {}  # last: a refresh the remote cuts off leaves them skipped, as nothing is picked after it
 
     def check_task_on_main(self, slug, t, changed, rel, main):
         info = self.list.get(slug)
@@ -1696,8 +1698,7 @@ class Driver:
             if not slug:
                 return
             if self.claimed_elsewhere(slug):
-                self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
-                self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
+                self.skip(slug, "claimed by another run or session")
                 continue
             why = self.in_the_way(slug)
             if why:
@@ -1707,8 +1708,7 @@ class Driver:
             os.makedirs(self.wt_root, exist_ok=True)
             r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
             if r.returncode != 0:
-                self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
-                self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
+                self.skip(slug, f"its worktree {wt} couldn't be created: {r.stderr.strip()}")
                 continue
             old = self.run["tasks"].get(slug)
             task = self.new_task(slug, wt)
@@ -1758,6 +1758,13 @@ class Driver:
         # Not skipped for good: each refresh looks again, and the run takes the task once the user cleared it.
         self.run.setdefault("obstructed", {})[slug] = why
         self.notice(f"{slug}: waits for you: {why}; this run takes it then, if it is still going", slug=slug, blocking=True)
+
+    def skip(self, slug, why):
+        """Leaves the task out until the next refresh, when `fill_slots` tries it again."""
+        self.run.setdefault("skipped", {})[slug] = why
+        if self.skips_said.get(slug) != why:
+            self.skips_said[slug] = why
+            self.notice(f"{slug}: skipped, {why}", slug=slug)
 
     def over_budget(self):
         budget = self.settings.get("budget")
@@ -1995,7 +2002,8 @@ class Driver:
     def unstarted(self, scope, ending):
         """What holds each task of `scope` the run hasn't started and that isn't done, but for those it skips for their
         `needs`: ({slug: reasons}, the reasons that hold nothing the user can act on). `ending`: for the report of this
-        run's end."""
+        run's end, where a prerequisite of `scope` someone else has in progress is listed on its own; before it, that
+        prerequisite holds the task as one outside the run does."""
         waits = {slug: why for slug, _, why in self.candidates()}
         unstarted = [s for s in scope if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
         never, idle = {}, {"the run's budget was spent before it started", "the run ended before it started"}
@@ -2019,7 +2027,7 @@ class Driver:
                 pre, t = self.list.get(p), self.run["tasks"].get(p)
                 if not pre or pre["state"] == "done":
                     continue  # an unknown one is in `stuck`
-                if p in unstarted:
+                if p in unstarted and (ending or pre["state"] != "in-progress"):
                     if (waits.get(p) or "").startswith("needs "):
                         reasons.append(f"prerequisite {p} is skipped: it {waits[p]}")
                     else:
@@ -2080,10 +2088,13 @@ class Driver:
         self.write_status()  # the pass wrote it before it knew
 
     def moving(self):
-        self.run["blocked"] = None
+        if self.run.get("blocked"):
+            self.run["blocked"] = None
+            self.write_status()  # the pass wrote it before it knew
         return False
 
     def end(self, how):
+        self.run["blocked"] = None
         self.run["finished"] = {"at": self.clock(), "how": how}
         escalations = sdd(self.orch, "escalations", check=False).stdout.strip().splitlines()
         status = self.status()
@@ -2910,9 +2921,14 @@ STARTING_SECONDS = 60  # a detached start leaves the run without a pid until its
 
 def watch(store, since, sleep=time.sleep, clock=time.time, is_alive=alive):
     """Waits until the run needs someone: a blocking notice after `since`, the run's end, or its driver gone
-    without ending it. Returns (exit code, lines to print), the lines ending with what to run next."""
+    without ending it. Without `since`, from now, but for the last alert of a run blocked now: one blocked from its start
+    alerts seconds after it, before a session that reports the start gets to `wait`. Returns (exit code, lines to print),
+    the lines ending with what to run next."""
     name = os.path.basename(store.dir.rstrip(os.sep))
     without_pid = None
+    if since is None:
+        blocked = (store.read("run.json") or {}).get("blocked")
+        since = blocked["alerted"] - 0.001 if blocked else clock()
     while True:
         run = store.read("run.json") or {}
         notices = [n for n in run.get("notices", []) if n.get("blocking") and n["at"] > since]
@@ -2947,7 +2963,7 @@ def describe_notice(run, n):
 
 def cmd_wait(args):
     _, base = repo_and_runs()
-    code, lines = watch(pick_run(base, args.run), time.time() if args.since is None else args.since)
+    code, lines = watch(pick_run(base, args.run), args.since)
     print("\n".join(lines))
     return code
 
@@ -3074,7 +3090,7 @@ def main():
     s = sub.add_parser("wait", help=f"block until the run needs someone, print what and the command to run next; exits {WAIT_NEEDS_YOU} when "
                        f"something needs you, {WAIT_DRIVER_GONE} when the driver stopped without ending the run, {WAIT_ENDED} when the run ended")
     s.add_argument("--run", metavar="NAME", help=run_help)
-    s.add_argument("--since", type=float, metavar="TIME", help="report what happened after this time (default: now); "
+    s.add_argument("--since", type=float, metavar="TIME", help="report what happened after this time (default: now, and what blocks the run if it is blocked); "
                    "each wait prints the value for the next one")
     s.set_defaults(fn=cmd_wait)
 

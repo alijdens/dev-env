@@ -2252,6 +2252,77 @@ def test_a_blocked_run_takes_a_task_once_its_prerequisite_is_done_on_main_counts
     assert world.runner.roles() == ["worker", "review", "worker", "review"]
 
 
+@pytest.mark.parametrize("settings", [{"slugs": ["b", "c"]}, {"targets": ["c"]}, {}], ids=["named", "target", "every-task"])
+def test_a_run_stays_for_a_task_behind_one_of_its_own_that_someone_else_claimed_and_starts_it_once_that_is_done(world, settings):
+    world.plan(("b",), ("c", "--after", "b"))
+    d = world.driver(outside_ok=True, **settings)
+    claim_on_main(world, "b")  # after the start, as a run over every task has only what was free then
+    world.until_blocked(d)
+    assert blocked_alerts(d) == [BLOCKED + "  c: prerequisite b is in-progress outside any run on this machine, claimed "
+                                 "2026-12-09T10:00:00+01:00 dev@example.com a1b2c3: this run leaves it to whoever has it"]
+    world.finish_on_main("b")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"c": "merged"}
+
+
+def test_a_task_skipped_for_a_claim_is_told_once_and_starts_once_the_claim_is_gone(world):
+    world.plan(("b",))
+    d = world.driver()
+    git("push", "-q", "origin", "HEAD:refs/heads/claim/b", cwd=world.planner)
+    world.tick_until(d, world.clock.t + 10 * 60)
+    assert blocked_alerts(d) == [BLOCKED + "  b: skipped: claimed by another run or session"]
+    assert [n["text"] for n in d.run["notices"] if n["slug"] == "b"] == ["b: skipped, claimed by another run or session"]
+    git("push", "-q", "origin", "--delete", "claim/b", cwd=world.planner)
+    world.drive(d)
+    assert world.final(d) == {"b": "merged"}
+
+
+def test_a_task_whose_worktree_couldnt_be_created_starts_once_it_can_be(world):
+    world.plan(("b",))
+    d = world.driver()
+    git("config", "core.hooksPath", str(world.tmp / "hooks"), cwd=world.repo)
+    hook = world.tmp / "hooks" / "post-checkout"
+    hook.parent.mkdir()
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    world.until_blocked(d)
+    assert world.runner.roles() == [] and "couldn't be created" in blocked_alerts(d)[0]
+    hook.unlink()
+    git("worktree", "remove", "--force", os.path.join(d.wt_root, "b"), cwd=world.repo)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"b": "merged"}
+
+
+def test_a_wait_started_after_a_blocked_runs_alert_returns_it_at_once_and_the_next_wait_doesnt_repeat_it(world):
+    world.plan(("p",), ("b", "--after", "p"))
+    d = world.until_blocked(world.driver(slugs=["b"], outside_ok=True))
+    world.clock.t += 5
+
+    def waited(_):
+        raise TimeoutError
+
+    code, lines = so.watch(d.store, None, sleep=waited, clock=world.clock, is_alive=lambda pid: True)
+    assert code == so.WAIT_NEEDS_YOU and lines[1] == f"- {blocked_alerts(d)[0]}"
+    with pytest.raises(TimeoutError):
+        so.watch(d.store, float(lines[-1].rsplit(" ", 1)[1]), sleep=waited, clock=world.clock, is_alive=lambda pid: True)
+
+
+def test_the_status_of_a_run_that_moves_again_or_ends_no_longer_says_it_is_blocked(world):
+    world.plan(("p",), ("b", "--after", "p"), ("q",), ("c", "--after", "q"))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    moves = world.until_blocked(world.driver(run="moves", slugs=["b"], outside_ok=True))
+    stops = world.until_blocked(world.driver(run="stops", slugs=["c"], outside_ok=True))
+    assert moves.store.read("status.json")["blocked"] and stops.store.read("status.json")["blocked"]
+    world.finish_on_main("p")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    assert not moves.tick() and world.runner.roles() == ["worker"]
+    stops.store.update_control(lambda c: c.update(stop=True))
+    assert stops.tick()
+    assert moves.store.read("status.json")["blocked"] is None and stops.store.read("status.json")["blocked"] is None
+
+
 def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_review(world, monkeypatch, capsys):
     world.plan(("a",))
     world.runner.behaviours["fix"] = world.fix()
