@@ -287,17 +287,17 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings, added=(), stored=False, left=None, outside_ok=False):
+    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None):
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
         tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
         its record of each (`left_unfinished`). `outside_ok`: the user allowed tasks waiting on prerequisites
-        outside the run (`refuse_outside_prereqs`)."""
+        outside the run (`refuse_outside_prereqs`). `let_go`: its records of those it dropped or left to the user (`let_go`)."""
         created = not os.path.isdir(self.orch)
         self.ensure_orchestrator_worktree()
         main = git(self.orch, "rev-parse", f"{REMOTE}/{self.default_branch()}").stdout.strip()
         self.run = {"started": {"at": self.clock(), "main": main}, "settings": settings, "main_seen": main, "pid": os.getpid(),
-                    "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0}
+                    "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0, "let_go": let_go or {}}
         self.load_data()
         unknown = [s for s in settings["targets"] + settings["slugs"] + list(added) if s not in self.list]
         try:
@@ -540,14 +540,29 @@ class Driver:
         task = self.new_task(slug, wt)
         task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
         if old:
-            # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where
-            # it was. What no agent got to apply comes along: nothing on the PR says it, which could then be approved without it.
+            # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where it was.
             since = old.get("held_since") or (old["final"] or {}).get("at")
-            task.update({k: list(old.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")})
-            task.update(started=old["started"], agents=old.get("agents", []), holding=old.get("holding"), changed_on_main=dict(old.get("changed_on_main") or {}),
+            task.update(started=old["started"], agents=old.get("agents", []),
                         user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
+        task.update(self.unapplied(slug, pr, old))
         self.run.get("cant_take", {}).pop(slug, None)
         return task
+
+    def unapplied(self, slug, pr, old=None):
+        """What no agent got to apply to the PR, for the task's new record: nothing on the PR says it, which could then be
+        approved without it. From the newest record a run on this machine has of the task, this run's `old` one included."""
+        others = [state for name, state in run_states(os.path.dirname(self.store.dir)) if name != self.name]
+        records = [old] if old else []
+        records += [state[k][slug] for state in [self.run, *others] for k in ("left", "let_go") if (state.get(k) or {}).get(slug)]
+        records += [state["tasks"][slug] for state in others if (state.get("tasks") or {}).get(slug)]
+        # A run that gave the task up as taken knows less of it than the one that took it.
+        t = max(records, key=lambda t: ((t.get("final") or {}).get("state") != "taken", had_since(t)), default={})
+        if t.get("pr") not in (None, pr):
+            return {}  # an earlier attempt's PR
+        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")}
+        for step in (t.get("redo"), t.get("agent")):  # waiting to run again, or cut short with its run
+            self.hand_back(lines, step or {})
+        return {**lines, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"), "changed_on_main": dict(t.get("changed_on_main") or {})}
 
     def worktree_to_take(self, slug):
         """Where to take the task's PR on, as (path, None), or (None, why) when something in the way is the user's. A
@@ -1363,7 +1378,9 @@ class Driver:
     handle_final_fix = handle_fix
 
     def handle_judge(self, slug, t, agent, report):
-        decisions = values(report, "decision")
+        review = t.get("disputed_review")
+        # Reviews number their findings alike, and the next agent may have a newer one to answer.
+        decisions = [d + (f" (on review comment {review})" if review else "") for d in values(report, "decision")]
         t["for_review"] += [f"decision={d}" for d in decisions]
         t["for_fix"] += [f"decision={d}" for d in decisions if re.search(r":\s*fix\s*:", d)]
         t["disputed"] = []
@@ -1419,11 +1436,13 @@ class Driver:
             return
         self.forward_changes(slug, t)
         r = sdd_json(self.orch, "round", slug, "--pr", str(t["pr"]))
+        reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
         if t["disputed"]:
-            reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
-            self.dispatch(slug, "judge", self.judge_prompt(slug, t, reviews[-1] if reviews else "?", decisions[-1] if decisions else "?"), cwd,
-                          model=self.model("default"))
+            self.dispatch(slug, "judge", self.judge_prompt(slug, t, t.get("disputed_review") or (reviews[-1] if reviews else "?"),
+                                                           decisions[-1] if decisions else "?"), cwd, model=self.model("default"))
             return
+        # The review a fix of this pass answers, and so disputes: the user may post another before the judge decides (`rework`).
+        t["disputed_review"] = reviews[-1] if reviews else None
         nxt = r["next"]
         # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
         # waits to be applied (a hold, a judge's fix) lets the PR be approved.
@@ -1482,7 +1501,7 @@ class Driver:
         return self.settings["models"].get(name, self.settings["models"].get("default"))
 
     def judge_prompt(self, slug, t, review, decisions):
-        return (f"You decide the disputed findings of an orchestrated run's PR {t['pr']} (task {slug}). Read the latest review (comment {review}) and "
+        return (f"You decide the disputed findings of an orchestrated run's PR {t['pr']} (task {slug}). Read the review they are of (comment {review}) and "
                 f"the worker's decisions (comment {decisions}) with `sdd host comment-get {t['pr']} <id>`, and the task "
                 f"with `sdd brief {slug}`. The worker rejected these findings again after the re-review re-raised them:\n" + "\n".join(t["disputed"]) +
                 "\nFor each, decide whether it stands (the next fix worker applies it) or is dropped (the next re-review doesn't raise it again), "
@@ -2521,7 +2540,7 @@ def cmd_start(args):
         try:
             # Read before `start` replaces the ended run's state: nothing else records these tasks.
             driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs), left=left_unfinished(previous or {}),
-                         outside_ok=args.allow_outside_prereqs)
+                         outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}))
         except Error:
             if created:  # a leftover directory would take the run's name from the next start (`free_name`)
                 shutil.rmtree(store.dir, ignore_errors=True)
@@ -2870,6 +2889,14 @@ def left_unfinished(state):
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
     left.update({s: t for s, t in tasks.items() if not t.get("final")})
     return left
+
+
+def let_go(state):
+    """An ended run's records of the tasks it dropped or left to the user, by slug, with its earlier starts': whoever takes
+    such a PR on later needs what no agent applied (`Driver.unapplied`), and the run started again replaces the state that has it."""
+    tasks = state.get("tasks") or {}
+    return {**{s: t for s, t in (state.get("let_go") or {}).items() if s not in tasks},
+            **{s: t for s, t in tasks.items() if (t.get("final") or {}).get("state") in ("dropped", "user")}}
 
 
 def had_since(task):

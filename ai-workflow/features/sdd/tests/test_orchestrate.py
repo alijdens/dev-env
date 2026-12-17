@@ -352,11 +352,11 @@ class World:
 
     # --- the driver ---
 
-    def driver(self, run="state", outside_ok=False, left=None, **settings):
+    def driver(self, run="state", outside_ok=False, left=None, let_go=None, **settings):
         d = self.make_driver(run)
         defaults = {"targets": [], "slugs": [], "concurrency": 1, "merge": "all", "approve": True, "budget": None, "replan_limit": 3,
                     "models": dict(so.DEFAULT_MODELS), "review_areas": []}
-        d.start({**defaults, **settings}, left=left, outside_ok=outside_ok)
+        d.start({**defaults, **settings}, left=left, outside_ok=outside_ok, let_go=let_go)
         return d
 
     def make_driver(self, run="state"):
@@ -651,6 +651,18 @@ def test_an_ended_run_over_every_task_covers_every_task_again_and_those_added_to
     err = capsys.readouterr().err
     assert "run r drops what is no longer a task on main: x\n" in err
     assert "; over 2 tasks: every startable task, and those added to it; its report is now " in err
+
+
+def test_a_run_started_again_by_its_name_keeps_what_was_pending_on_a_pr_it_dropped(world, monkeypatch):
+    world.plan(("a",))
+    claim_on_main(world, "a")
+    store = so.Store(str(world.repo / ".git/sdd-orchestrate/r"))
+    store.write("run.json", {"finished": 1, "settings": {"slugs": ["a"]}, "tasks": {"a": {"pr": 1, "holding": "q", "final": {"state": "dropped"}}}})
+    for _ in range(2):  # started again without having taken the PR on, too
+        start_detached(world, monkeypatch, "--run", "r")
+        again = world.make_driver(RUN_R)
+        assert again.run["let_go"]["a"]["holding"] == "q"
+        store.write("run.json", {**again.run, "finished": 1})
 
 
 @pytest.mark.parametrize("scope", [[], ["--target"]])
@@ -1351,6 +1363,43 @@ def test_a_hold_that_failed_before_it_landed_is_shipped_again_before_the_pr_goes
     answer_and_merge_the_same_pr(world, d)
 
 
+def test_a_hold_that_lands_and_is_answered_while_triage_looks_at_its_failure_goes_on_with_the_answer(world):
+    d = holds_on_its_branch(world)
+    world.host_does(lambda s: s.update(CHECK_FAILS))
+
+    def triage(call):
+        world.host_does(lambda s: (s.update(wait=False, failed={}), world.fake.land(s, 2)))
+        world.on_main(answer_q, "answer q")
+        return "drop=the check fails"
+
+    world.runner.behaviours["triage"] = triage
+    tick_until_merged(world, d, "a")
+    assert roles_on(world, "a") == ["worker", "triage", "fix", "review"] and len(world.host_calls("pr-create")) == 1
+    assert next(c for c in world.runner.calls if c.role == "fix").prompt.count("held question q is answered on main") == 1
+
+
+@pytest.mark.parametrize("run, how", [("two", "rework"), ("two", "add"), ("state", "add")], ids=["another run, rework", "another run, add", "the run started again"])
+def test_a_dropped_pr_whose_hold_never_landed_is_held_by_whichever_run_here_takes_it_on(world, run, how):
+    d = holds_on_its_branch(world)
+    world.host_does(lambda s: s.update(CHECK_FAILS))
+    world.runner.behaviours["triage"] = lambda call: "drop=the check fails"
+    tick_until_dropped(world, d, "a")
+    world.host_does(lambda s: s.update(wait=False, failed={}))
+    world.plan(("e",))  # keeps the taker going while it holds a
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    taker = world.driver(run, slugs=["a", "e"], concurrency=2, let_go=so.let_go(d.run) if run == "state" else None)
+    if how == "rework":
+        send_back(world, "a", 1, 1)
+    else:
+        add(taker, "a")
+    taker.tick()
+    assert taker.run["tasks"]["a"]["held"] == "q" and roles_on(world, "a") == ["worker", "triage"]
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, taker, "a")
+    assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
+
+
 @pytest.mark.parametrize("role", ["worker", "fix"])
 def test_a_question_that_blocks_only_a_later_task_rides_in_the_pr_and_holds_that_task_not_the_pr(world, role):
     world.plan(("a",), ("b", "--after", "a"))
@@ -1685,14 +1734,18 @@ def test_an_ended_runs_hold_on_a_question_that_blocks_only_another_task_now_is_t
     assert "held question q is answered on main" in next(c for c in world.runner.calls if c.role == "fix").prompt
 
 
-def tick_until_merged(world, d, slug):
+def tick_until_merged(world, d, slug, state="merged"):
     """Ticks without a timed refresh coming due until `slug` merges, so the pass that merged it is the last one."""
     for _ in range(10):
         d.tick()
-        if (d.run["tasks"][slug]["final"] or {}).get("state") == "merged":
+        if (d.run["tasks"][slug]["final"] or {}).get("state") == state:
             return
         world.clock.t += 1
-    raise AssertionError(f"{slug} didn't merge; agents so far: {world.runner.roles()}")
+    raise AssertionError(f"{slug} wasn't {state}; agents so far: {world.runner.roles()}")
+
+
+def tick_until_dropped(world, d, slug):
+    tick_until_merged(world, d, slug, "dropped")
 
 
 def test_a_run_at_its_concurrency_takes_on_an_ended_runs_answered_hold_once_a_slot_frees_before_a_new_pick(world):
@@ -2348,6 +2401,11 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     assert world.pings.sent[-1].endswith(
         ': dropped: the fix agent stopped: the checks time out, twice; once what stopped it is settled, `sdd orchestrate rework a -m "<finding>"` sends '
         "PR #1 back with what to fix, or `sdd orchestrate add a --run r` takes it on as it stands while this run is going")
+    world.on_main(lambda p: (p / "spec.txt").write_text("changed\n"))
+    pending = d.run["tasks"]["a"]
+    pending["for_fix"].append("decision=f1: fix: it is shared")
+    pending["for_review"].append("decision=f2: drop: it is per process")
+    pending["changed_on_main"]["spec.txt"] = git("rev-parse", "main", cwd=world.remote)
     monkeypatch.chdir(world.repo)
     args = ["rework", "a", "-m", "Rename x"] if how == "rework" else ["add", "a", "--run", "r"]
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
@@ -2358,24 +2416,69 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     roles = [c.role for c in world.runner.calls[before:] if "Task a," in c.prompt]
     assert roles == ["fix", "rereview"]
     fix = world.runner.calls[before].prompt
-    assert "merge origin/main into the branch" in fix  # what the dropped attempt never applied
+    for line in ("merge origin/main into the branch", "decision=f1: fix: it is shared", "task changed on main (spec.txt)"):
+        assert line in fix  # what the dropped attempt never applied
+    assert "decision=f2: drop: it is per process" in world.runner.calls[-1].prompt
     assert ("PR 1, round: 3" in fix) == (how == "rework")
     assert any("1. Rename x" in c["body"] for c in world.host_state()["comments"]["1"]) == (how == "rework")
     assert not any("--delete a" in n["text"] for n in d.run["notices"]) and world.runner.roles().count("worker") == 2
 
 
-def test_what_a_fix_agent_running_at_the_drop_was_given_reaches_the_fix_after_it(world):
+@pytest.mark.parametrize("report", ["RUNNING", "unreachable=git push: Could not resolve host: github.com"], ids=["running", "waiting to run again"])
+def test_what_a_fix_agent_had_at_the_drop_reaches_the_fix_after_it(world, report):
     world.plan(("a",))
-    world.runner.behaviours["fix"] = [lambda call: "RUNNING", world.fix()]
+    world.runner.behaviours["fix"] = [lambda call: report, world.fix()]
     d = world.driver()
     d.tick()
     d.run["tasks"]["a"]["inbox"].append("merge origin/main into the branch")
     world.clock.t += 1
     d.tick()
+    d.reap("a", d.run["tasks"]["a"])
     d.drop("a", "it gained unfinished prerequisites on main")
     add(d, "a")
     tick_until_merged(world, d, "a")
     assert ["merge origin/main into the branch" in c.prompt for c in world.runner.calls if c.role == "fix"] == [True, True]
+
+
+def test_a_dispute_pending_at_the_drop_is_judged_on_the_review_it_is_of_and_not_the_users_newer_one(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/1/0"), fix=[world.fix("\ndisputed=1: the cache is per process"), world.fix()],
+                                   judge=[lambda call: None, lambda call: None, lambda call: "decision=1: drop: the cache is per process"])
+    d = world.driver(slugs=["a"])
+    tick_until_dropped(world, d, "a")
+    send_back(world, "a", 1, 2)
+    d = world.driver("two", slugs=["a"])
+    tick_until_merged(world, d, "a")
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "judge", "judge", "fix", "rereview"]
+    judge, _, rereview = world.runner.calls[5:]
+    assert "Read the review they are of (comment 501) and the worker's decisions (comment 502)" in judge.prompt
+    assert "decision=1: drop: the cache is per process (on review comment 501)" in rereview.prompt.splitlines()
+
+
+def test_a_worker_dropped_without_reporting_the_pr_it_opened_has_that_pr_sent_back_not_its_task_released(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: world.open_pr(call) and None, lambda call: None]
+    d = world.drive(world.driver())
+    assert world.final(d) == {"a": "dropped"}
+    [dropped] = [p for p in world.pings.sent if p.startswith("a: dropped")]
+    assert "sends PR #1 back with what to fix" in dropped and "sdd release" not in dropped
+
+
+def test_what_was_pending_on_a_pr_comes_from_the_newest_record_of_it_here(world):
+    def run(name, kept="tasks", **task):
+        (world.tmp / name).mkdir()
+        (world.tmp / name / "run.json").write_text(json.dumps({"pid": None, "finished": 1, kept: {"a": {"pr": 1, "final": None, **task}}}))
+
+    d = world.driver()
+    assert d.unapplied("a", 1)["inbox"] == []
+    run("dropped-it", started=10, final={"state": "dropped"}, inbox=["old"], holding="q")
+    run("died-with-it", started=15, taken_at=20, inbox=["later"], agent={"carried": {"inbox": ["given"], "for_fix": ["hold=f1"]}})
+    run("gave-it-up", started=30, final={"state": "taken"}, inbox=["not its"])
+    got = d.unapplied("a", 1, {"pr": 1, "final": {"state": "dropped"}, "started": 12, "inbox": ["mine"]})
+    assert (got["inbox"], got["for_fix"], got["holding"]) == (["given", "later"], ["hold=f1"], None)
+    assert d.unapplied("a", 2) == {}  # another attempt's PR
+    run("started-again", kept="let_go", started=40, final={"state": "dropped"}, holding="q2")
+    assert d.unapplied("a", 1)["holding"] == "q2"
 
 
 def test_a_dropped_attempts_commits_that_were_never_pushed_hold_the_rework_until_the_user_settles_them(world):
@@ -2525,7 +2628,7 @@ def test_a_disputed_finding_is_decided_before_the_re_review_and_both_sides_hear_
     assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview"]
     judge, rereview = world.runner.calls[3:5]
     assert "f1: the cache is per process, not shared" in judge.prompt and "comment 501" in judge.prompt
-    assert "decision=f1: drop: the cache is per process" in rereview.prompt.splitlines()
+    assert "decision=f1: drop: the cache is per process (on review comment 501)" in rereview.prompt.splitlines()
     assert world.final(d) == {"a": "merged"}
 
 
@@ -2540,7 +2643,7 @@ def test_a_judges_fix_decision_keeps_the_pr_from_approval_until_a_fix_applies_it
     world.drive(d)
     assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "rereview"]
     fix = world.runner.calls[5]
-    assert "A finding that comes in the prompt" in fix.prompt and "decision=f1: fix: the cache is shared through redis" in fix.prompt.splitlines()
+    assert "A finding that comes in the prompt" in fix.prompt and "decision=f1: fix: the cache is shared through redis (on review comment 501)" in fix.prompt.splitlines()
     assert ", decisions: 502 " in fix.prompt or ", decisions: 502." in fix.prompt  # where the finding the decision is on is spelled out
     assert world.final(d) == {"a": "merged"}
 

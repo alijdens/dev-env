@@ -47,7 +47,7 @@ Why: on 2026-12-07 (run `all-4`), a PR conflicted with main after another task's
 
 ## A PR's progress outlives a failed step
 
-A hold whose question reached main is a hold, whatever fails after it, and one that didn't get there is tried again before the PR goes on: a PR never goes on past a question that blocks it. A dropped task with an open PR goes on with that PR when the user sends it back or adds it, with what no agent had applied yet; it isn't released and started over.
+A hold whose question reached main is a hold, whatever fails after it, and one that didn't get there is tried again before the PR goes on: a PR never goes on past a question that blocks it. A dropped task with an open PR goes on with that PR when the user sends it back or adds it, with what no agent had applied yet; it isn't released and started over. What was pending (a hold not on main yet, findings not applied) is in the state of the runs on this machine, so any run here that takes the PR on gets it. A run on another machine can't: it goes by what the PR and main say.
 
 Why: on 2026-12-12 (run `all-11`), a hold merged and the fetch after it lost a ref's lock to another fetch. The task was dropped, and its notice's `sdd release` led to a fresh start that wanted PR #889 closed, with its review history and +631 lines.
 
