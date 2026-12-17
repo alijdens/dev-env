@@ -2311,6 +2311,16 @@ def test_a_run_over_every_task_takes_on_a_pr_an_ended_run_held_once_its_question
     assert "held question q is answered on main" in fix.prompt and "Task a," in fix.prompt
 
 
+def test_a_run_over_every_task_with_only_a_pr_an_ended_run_left_held_stays_and_takes_it_on_once_its_question_is_answered(world):
+    held_by_an_ended_run(world)
+    d = world.until_blocked(world.driver("every"))
+    assert blocked_alerts(d) == [BLOCKED + "  a: it was left in progress by run first (PR #1), which ended: this run takes its PR on once question q is answered"]
+    world.on_main(answer_q, "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"} and d.run["finished"]["how"] == "done"
+
+
 def test_a_task_an_ended_run_left_held_is_reported_as_left_by_it_and_as_this_runs_to_take_on(world):
     held_by_an_ended_run(world)
     d = world.drive(world.driver("target", targets=["a"]))
