@@ -861,6 +861,70 @@ def test_a_pr_a_run_started_again_and_going_waits_to_take_on_is_that_runs_and_is
     assert any("a belongs to run r (PR #1), which is going" in t for t in added_notices(d))
 
 
+def stopped_with_two_prs(world, monkeypatch):
+    """Run r over a and b at concurrency 2, stopped once both workers opened their PRs (#1, #2), whose claims name r as
+    `sdd start` stamps them: the stop leaves both to the user."""
+    world.plan(("a",), ("b",))
+
+    def worker(call):
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        claim_on_main(world, slug, run=f"{so.socket.gethostname()}:r")
+        git("fetch", "-q", "origin", cwd=call.cwd)
+        git("checkout", "-q", "-b", slug, "origin/main", cwd=call.cwd)
+        return world.push_pr(call)
+
+    world.runner.behaviours["worker"] = worker
+    start_detached(world, monkeypatch, "a", "b", "--run", "r", "--merge", "all", "--concurrency", "2")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    first.tick()
+    first.store.update_control(lambda c: c.update(stop=True))
+    world.drive(first)
+    assert {s: t["final"]["reason"] for s, t in first.run["tasks"].items()} == {
+        s: "the run stopped before this task's next step" for s in ("a", "b")}
+    return first
+
+
+def test_an_ended_run_started_again_naming_the_prs_its_stop_left_to_the_user_takes_them_on_review_first(world, monkeypatch):
+    stopped_with_two_prs(world, monkeypatch)
+    start_detached(world, monkeypatch, "a", "b", "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert again.run["take_on"] == ["a", "b"]
+    again.resume()
+    world.drive(again)
+    assert {s: t["pr"] for s, t in again.run["tasks"].items()} == {"a": 1, "b": 2}
+    assert world.runner.roles()[2:] == ["review", "review"]
+    assert world.final(again) == {"a": "merged", "b": "merged"}
+
+
+@pytest.mark.parametrize("since", ["claimed anew by another run", "taken on by another run"])
+def test_a_pr_the_stop_left_to_the_user_that_another_run_has_since_isnt_taken_back_by_the_run_started_again(world, monkeypatch, since):
+    stopped_with_two_prs(world, monkeypatch)
+    other = f"{so.socket.gethostname()}:other"
+    if since.startswith("claimed"):
+        path = "docs/tasks/in-progress/a.md"
+        world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace(":r\n", ":other\n", 1)), "claim a anew")
+    else:
+        lock_from(world, "a", other)
+    start_detached(world, monkeypatch, "a", "b", "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert again.run["take_on"] == ["b"] and again.run["earlier"]["a"]["final"]["state"] == "user"
+
+
+def test_an_ended_run_started_again_naming_neither_pr_its_stop_left_leaves_both_to_the_user_and_says_what_its_earlier_start_did(world, monkeypatch):
+    stopped_with_two_prs(world, monkeypatch)
+    world.plan(("c", "--after", "a"))
+    start_detached(world, monkeypatch, "c", "--run", "r", "--allow-outside-prereqs")
+    again = world.make_driver(RUN_R)
+    again.resume()
+    world.drive(again)
+    assert world.runner.roles()[2:] == [] and again.run["tasks"] == {}
+    assert never_started(again) == ["c never started: prerequisite a is in-progress, claimed by run r (going, but its earlier start left it to you): "
+                                    "this run leaves it to whoever has it"]
+    base = os.path.dirname(again.store.dir)
+    assert so.claim_verdict(base, "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None, True)
+
+
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
     world.plan(("a",))
     world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
