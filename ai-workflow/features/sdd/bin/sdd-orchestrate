@@ -1816,12 +1816,18 @@ class Driver:
         prs = host(self.orch, "pr-find", slug, check=False).stdout.split()
         return int(prs[0]) if len(prs) == 1 else None
 
+    def may_have_pr(self, slug):
+        """Whether the task's branch has an open PR, or the host can't say: a PR its worker never reported, at a drop or a
+        stop. Unsure, the branch isn't pushed."""
+        r = host(self.orch, "pr-find", slug, check=False)
+        return r.returncode != 0 or bool(r.stdout.split())
+
     def keep_work(self, slug, t, reason, pr=None):
         """Keeps what a dropped or stopped attempt did in git, where a retake resumes from it (`resume_point`): uncommitted
         changes as a WIP commit on the task's branch, the branch kept here and pushed as the run's setting says, the worktree
         removed. Most drops aren't the task's fault (main broken, the machine overloaded), and starting over loses the work.
-        The branch of an open PR (`pr`, else the task's) isn't pushed: what goes on the PR is the user's to settle before the
-        run takes it on again (`worktree_to_take`)."""
+        The branch of an open PR (`pr`, else the task's, else one the host finds or can't rule out) isn't pushed: what goes
+        on the PR is the user's to settle before the run takes it on again (`worktree_to_take`)."""
         t["kept"] = None
         pr = pr or t["pr"]
         wt = t["worktree"]
@@ -1845,7 +1851,7 @@ class Driver:
             if not commits:
                 git(self.repo, "branch", "-D", slug, check=False)  # nothing on it that main doesn't have
                 return
-            pushed = None if pr else self.push_kept(slug, commits)
+            pushed = None if pr or self.may_have_pr(slug) else self.push_kept(slug, commits)
             t["kept"] = {"branch": slug, "head": head, "commits": len(commits), "wip": wip or commits[0][1].startswith(WIP_SUBJECT),
                          "pushed": pushed, "pr": pr}
             t["report"].append(f"kept={self.kept_line(slug, t['kept'])}")
@@ -1853,11 +1859,15 @@ class Driver:
             t["report"].append(f"failed=keep the dropped attempt's work: {str(e).splitlines()[0]}")
 
     def onto_branch(self, wt, slug):
-        """Whether the worktree is on the task's branch, after moving a detached HEAD onto it."""
+        """Whether the worktree is on the task's branch, after moving a detached HEAD onto it: onto a new branch, or one
+        the HEAD has all of (`sdd start --branch` made it, then the HEAD was detached)."""
         current = git(wt, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
         if current:
             return current == slug
-        return git(wt, "switch", "-q", "-c", slug, check=False).returncode == 0
+        tip = git(self.repo, "rev-parse", "-q", "--verify", f"refs/heads/{slug}", check=False).stdout.strip()
+        if tip and git(wt, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode != 0:
+            return False
+        return git(wt, "switch", "-q", "-C", slug, check=False).returncode == 0
 
     @staticmethod
     def commit_wip(wt, reason):
@@ -1915,8 +1925,8 @@ class Driver:
     def resume_point(self, slug, act=True):
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
         head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
-        the task waits for the user: a worktree at its path on another branch, the branch checked out elsewhere, or its
-        local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume. Only with `act` (a
+        the task waits for the user: a worktree at its path on another branch, or one that can't be removed, a directory
+        there that isn't a worktree, the branch checked out elsewhere, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume. Only with `act` (a
         pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another run's worker may be at
         work there."""
         wt, ref, main = self.worktree(slug), f"refs/heads/{slug}", f"{REMOTE}/{self.default_branch()}"
@@ -1937,12 +1947,16 @@ class Driver:
             if act and git(wt, "status", "--porcelain").stdout.strip():
                 self.commit_wip(wt, "left uncommitted in its worktree, found at the retake")
             reuse = True
+        if not reuse and os.path.lexists(wt):
+            return None, f"{wt} is in the way, and isn't a worktree of the repo: save what you need from it, then remove it"
         local = git(self.repo, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip() or None
         remote = self.remote_head(slug)
         if local and not self.ahead_of_main(local):
             if act:
                 if reuse:
-                    git(self.repo, "worktree", "remove", wt, check=False)
+                    r = git(self.repo, "worktree", "remove", wt, check=False)
+                    if r.returncode != 0:
+                        return None, f"the worktree at {wt} couldn't be removed: {last_line(r)}"
                 git(self.repo, "branch", "-D", slug, check=False)
             reuse, local = False, None
         if remote and not self.ahead_of_main(remote):
@@ -1960,8 +1974,8 @@ class Driver:
 
     def remote_head(self, slug):
         """The head of the task's branch on the remote, fetched, or None when it isn't pushed."""
-        r = offline(git(self.repo, "ls-remote", REMOTE, f"refs/heads/{slug}", check=False))
-        sha = r.stdout.split()[:1]
+        # A branch that isn't there lists nothing: a failure isn't "not pushed", which would start the pick from main.
+        sha = git(self.repo, "ls-remote", REMOTE, f"refs/heads/{slug}").stdout.split()[:1]
         if not sha:
             return None
         # Unfetched, the head isn't here to compare with main, and the pushed attempt would read as nothing to resume.

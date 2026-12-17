@@ -1496,6 +1496,94 @@ def test_a_drop_puts_uncommitted_work_left_on_a_detached_head_on_the_tasks_branc
     assert not os.path.exists(d.worktree("c")) and d.run["tasks"]["c"]["kept"]["wip"]
 
 
+@pytest.mark.parametrize("detached_at", ["the branch", "main"])
+def test_a_drop_puts_work_left_on_a_detached_head_on_the_existing_branch_only_when_the_head_has_all_of_it(world, detached_at):
+    world.plan(("c",))
+    seen = {}
+
+    def detaches(call):
+        stops_for_re_planning(world, "c")(call)
+        (Path(call.cwd) / "done.txt").write_text("done\n")
+        git("add", "done.txt", cwd=call.cwd)
+        git("commit", "-q", "-m", "part one", cwd=call.cwd)
+        seen["part"] = git("rev-parse", "HEAD", cwd=call.cwd)
+        git("checkout", "-q", "--detach", "HEAD" if detached_at == "the branch" else "origin/main", cwd=call.cwd)
+        (Path(call.cwd) / "draft.txt").write_text("half done\n")
+        return "stopped=needs re-planning"
+
+    world.runner.behaviours["worker"] = [detaches]
+    d = world.driver()
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    if detached_at == "the branch":
+        assert git("rev-parse", "refs/heads/c~1", cwd=world.repo) == seen["part"] and not os.path.exists(d.worktree("c"))
+        assert git("show", "refs/heads/c:draft.txt", cwd=world.repo) == "half done"
+    else:  # moving the branch would drop part one from it
+        assert git("rev-parse", "refs/heads/c", cwd=world.repo) == seen["part"] and os.path.exists(d.worktree("c"))
+
+
+@pytest.mark.parametrize("ends, pr_find", [("drop", "down"), ("stop", "up"), ("stop", "down")])
+def test_a_dropped_or_stopped_attempt_whose_branch_may_have_an_unreported_pr_pushes_nothing_to_it(world, ends, pr_find):
+    world.plan(("c",))
+    seen = {}
+
+    def opens_pr_and_goes_on(call):
+        world.open_pr(call)
+        seen["pr_head"] = git("rev-parse", "HEAD", cwd=call.cwd)
+        (Path(call.cwd) / "late.txt").write_text("late\n")
+        git("add", "late.txt", cwd=call.cwd)
+        git("commit", "-q", "-m", "late", cwd=call.cwd)
+        return "stopped=needs re-planning" if ends == "drop" else "RUNNING"
+
+    world.runner.behaviours["worker"] = [opens_pr_and_goes_on]
+    d = world.driver()
+    d.tick()
+    if pr_find == "down":
+        world.host_does(lambda s: s.update(down={"pr-find": 99}))
+    if ends == "stop":
+        d.store.update_control(lambda c: c.update(stop_now=True))
+    world.clock.t += 1
+    d.tick()
+    assert d.run["tasks"]["c"]["final"]
+    assert remote_ref(world, "refs/heads/c") == seen["pr_head"] != git("rev-parse", "refs/heads/c", cwd=world.repo)
+
+
+def test_a_look_whose_remote_cant_be_listed_fails_rather_than_finding_no_attempt(world):
+    world.plan(("c",))
+    d = world.driver()
+    world.cut_remote()
+    with pytest.raises(so.Failure, match="ls-remote"):
+        d.resume_point("c", act=False)
+
+
+def test_a_directory_at_the_tasks_path_that_isnt_a_worktree_waits_for_the_user_until_it_is_gone(world):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    wt = d.worktree("c")
+    os.makedirs(wt)
+    (Path(wt) / "notes.txt").write_text("mine\n")
+    d.tick()
+    assert d.run["obstructed"]["c"].startswith(f"{wt} is in the way, and isn't a worktree of the repo")
+    os.remove(Path(wt) / "notes.txt")
+    os.rmdir(wt)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["c"]["agent"] and "c" not in d.run.get("skipped", {})
+
+
+def test_a_pick_waits_for_the_user_when_a_worktree_with_nothing_to_resume_cant_be_removed(world):
+    world.plan(("c",))
+    d = world.driver()
+    wt = d.worktree("c")
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("worktree", "add", "-q", "-b", "c", wt, "origin/main", cwd=world.repo)
+    git("worktree", "lock", wt, cwd=world.repo)
+    point, why = d.resume_point("c")
+    assert point is None and why.startswith(f"the worktree at {wt} couldn't be removed: ")
+
+
 def test_a_run_stopped_while_the_host_merges_a_pr_pushes_nothing_back_to_its_branch(world, monkeypatch):
     world.plan(("c",))
     world.host_does(lambda s: s.update(wait=True))
