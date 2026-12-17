@@ -1148,6 +1148,9 @@ MERGE_METHODS = ("squash", "merge", "rebase")
 MODELS_RE = re.compile(r"^sdd-models:[ \t]*(.*?)[ \t]*$", re.M)
 MODEL_SLOTS = ("default", "light", "stronger")
 REVIEW_AREAS_RE = re.compile(r"^sdd-review-areas:[ \t]*(.*?)[ \t]*$", re.M)
+PUSH_DROPPED_RE = re.compile(r"^sdd-push-dropped:[ \t]*(.*?)[ \t]*$", re.M)
+# What a run pushes of a dropped task's work (orchestrating.md, "Dropped tasks"); the first is the built-in default.
+PUSH_DROPPED = ("committed", "all", "none")
 # The first word `pr-state` prints (hosting.md).
 PR_STATES = ("open", "waiting", "merged", "closed", "conflict", "behind", "failed")
 MERGE_WAIT_SECONDS = 30 * 60
@@ -1214,6 +1217,18 @@ def review_areas_config(repo=None):
     """The areas whose PRs the repo's orchestrated runs leave to the user (orchestrating.md, "Merge"), from its `sdd-review-areas:` line."""
     m = REVIEW_AREAS_RE.search(agent_files_text(repo))
     return parse_review_areas(m.group(1)) if m else []
+
+
+def parse_push_dropped(value):
+    if value not in PUSH_DROPPED:
+        raise Error(f"`sdd-push-dropped: {value}`: give one of {', '.join(PUSH_DROPPED)}")
+    return value
+
+
+def push_dropped_config(repo=None):
+    """What the repo's orchestrated runs push of a dropped task's work, from its `sdd-push-dropped:` line, or None."""
+    m = PUSH_DROPPED_RE.search(agent_files_text(repo))
+    return parse_push_dropped(m.group(1)) if m else None
 
 
 def host_config(repo=None):
@@ -1316,7 +1331,8 @@ HOSTS = {"github": GITHUB}
 
 def cmd_config(args):
     host_name, method, auto = host_config()
-    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config(), "review_areas": review_areas_config()}
+    data = {"host": host_name, "merge_method": method, "auto_merge": auto, "models": models_config(), "review_areas": review_areas_config(),
+            "push_dropped": push_dropped_config()}
     if args.json:
         print(json.dumps(data))
         return
@@ -1325,6 +1341,8 @@ def cmd_config(args):
         print(f"model {slot}: {model}")
     if data["review_areas"]:
         print(f"review areas: {' '.join(data['review_areas'])}")
+    if data["push_dropped"]:
+        print(f"push dropped: {data['push_dropped']}")
 
 
 def cmd_host(args):
@@ -1558,8 +1576,11 @@ def format_section(path, host_lines=()):
 
 
 def hosting_lines(content, args=None):
-    """The `sdd-host:`, `sdd-merge:`, `sdd-models:` and `sdd-review-areas:` lines of the section: what `sdd init`'s flags say, else what it has now."""
-    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge", "review_area")}
+    """The `sdd-host:`, `sdd-merge:`, `sdd-models:`, `sdd-review-areas:` and `sdd-push-dropped:` lines of the section: what
+    `sdd init`'s flags say, else what it has now."""
+    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge", "review_area", "push_dropped")}
+    current = PUSH_DROPPED_RE.search(content)
+    push_dropped = given["push_dropped"] or (parse_push_dropped(current.group(1)) if current else None)
     current = REVIEW_AREAS_RE.search(content)
     review_areas = parse_review_areas(current.group(1)) if current else []
     if given["review_area"]:
@@ -1584,6 +1605,8 @@ def hosting_lines(content, args=None):
         lines.append("sdd-models: " + " ".join(f"{s}={models[s]}" for s in MODEL_SLOTS if s in models))
     if review_areas:
         lines.append("sdd-review-areas: " + " ".join(review_areas))
+    if push_dropped:
+        lines.append(f"sdd-push-dropped: {push_dropped}")
     return lines
 
 
@@ -1606,7 +1629,8 @@ def update_agent_file(path, data_path, args):
 
 
 def cmd_init(args):
-    hosting = args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS) or args.review_area
+    hosting = (args.host or args.merge_method or args.auto_merge or any(getattr(args, f"model_{s}") for s in MODEL_SLOTS) or args.review_area
+               or args.push_dropped)
     if args.review_area and args.review_area != ["none"]:
         if "none" in args.review_area:
             raise Error("--review-area takes areas, or `none` alone to drop the line")
@@ -1620,7 +1644,7 @@ def cmd_init(args):
         root = os.path.abspath(os.path.expanduser(args.dir))
     elif args.local:
         if args.agent_file or hosting:
-            raise Error("--agent-file, --host, --merge-method, --auto-merge, --model-* and --review-area only apply to shared mode")
+            raise Error("--agent-file, --host, --merge-method, --auto-merge, --model-*, --review-area and --push-dropped only apply to shared mode")
         repo = toplevel()
         current = local_root(repo)
         args.path = args.path or current
@@ -3306,9 +3330,14 @@ def own_claim(proj, branch, slugs, stamp):
 def start_branch(repo, slug, proj=None, attempts=3):
     """Creates and switches to the task's branch from the remote main branch, or the local one when there is
     no remote. A failed fetch is an error, not a reason to branch from a local main that may be behind.
-    With `proj` (the data lives in this repo), the base must already carry the claim."""
+    With `proj` (the data lives in this repo), the base must already carry the claim. A checkout already on the task's
+    branch, an earlier attempt's (working.md, step 4), stays on it with its commits."""
     base = default_branch(repo)
+    on_it = git("symbolic-ref", "-q", "--short", "HEAD", cwd=repo, check=False).stdout.strip() == slug
     if git("remote", "get-url", REMOTE, cwd=repo, check=False).returncode != 0:
+        if on_it:
+            print(f"on branch {slug} already, with its commits")
+            return
         git("switch", "-q", "-c", slug, base, cwd=repo)
         print(f"on branch {slug} from {base}")
         return
@@ -3326,6 +3355,9 @@ def start_branch(repo, slug, proj=None, attempts=3):
         if r.returncode != 0:
             raise Error(f"could not fetch {start}, not branching from a possibly stale {base}:\n{r.stderr.strip()}")
         raise Error(f"{start} doesn't have the claim ({claim}); is the claim PR merged?")
+    if on_it:
+        print(f"on branch {slug} already, with its commits: merge {start} into it")
+        return
     git("switch", "-q", "-c", slug, start, cwd=repo)
     print(f"on branch {slug} from {start}")
 
@@ -3567,10 +3599,13 @@ def main():
         s.add_argument(f"--model-{slot}", metavar="MODEL", help=f"the model orchestrated runs use for {what} (orchestrating.md, \"Models\"); `none` drops it; kept when not given")
     s.add_argument("--review-area", nargs="+", action="extend", metavar="AREA", help="the areas whose PRs orchestrated runs approve and leave to the user, each with what's under it "
                    "(orchestrating.md, \"Merge\"); replaces the ones set; `none` drops them; kept when not given")
+    s.add_argument("--push-dropped", choices=PUSH_DROPPED, help="what orchestrated runs push of a dropped task's work (orchestrating.md, \"Dropped tasks\"): "
+                   "its commits (the default), all of it with the WIP commit of its uncommitted changes, or nothing; kept when not given")
     s.set_defaults(fn=cmd_init)
 
-    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge, models and review areas")
-    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models, review_areas}")
+    s = sub.add_parser("config", help="the settings the repo's agent-file section records: host, merge method, auto-merge, models, review areas "
+                       "and what runs push of a dropped task's work")
+    s.add_argument("--json", action="store_true", help="print {host, merge_method, auto_merge, models, review_areas, push_dropped}")
     s.set_defaults(fn=cmd_config)
 
     s = sub.add_parser("root", help="print the data root and mode; fails if the project isn't initialized")
