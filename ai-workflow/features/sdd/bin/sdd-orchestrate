@@ -47,6 +47,7 @@ REFRESH_SECONDS = 120
 POLL_SECONDS = 5
 STALL_SECONDS = 30 * 60
 BUSY_STALL_SECONDS = 2 * 60 * 60  # the same while a command the agent started runs: a check suite can queue behind others and print nothing for long
+BLOCKED_ALERT_SECONDS = 30 * 60  # a blocked run alerts again after this long with nothing moving
 ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
 MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
 REPLAN_LIMIT = 3
@@ -70,7 +71,7 @@ ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview":
 DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
 UI_PORT = 8765
 ALLOW_OUTSIDE_HELP = ("take tasks that wait on prerequisites the run won't do itself (not in it, skipped for their `needs`, "
-                      "in progress elsewhere); without it, such tasks are refused")
+                      "in progress elsewhere), and wait for those to be done; without it, such tasks are refused")
 
 
 class Error(Exception):
@@ -311,6 +312,7 @@ class Driver:
         self.closures = {}
         self.holders = {}  # who holds a task's lock, as `take_owner` last found it
         self.slot_waits = set()  # PRs the last `adopt` would have taken on but for a free slot
+        self.skips_said = {}  # why a task was last skipped, so a skip found again on each refresh is told once
 
     # --- setup -------------------------------------------------------------------------------
 
@@ -354,6 +356,8 @@ class Driver:
                 # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
                 # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
                 self.run["left"], self.run["take_on"] = left, list(left)
+                if self.run["allowed"] is not None:  # so one released meanwhile is the run's to start
+                    self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
             # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
             self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
             if not outside_ok:
@@ -362,6 +366,7 @@ class Driver:
             if created:  # a start that fails leaves nothing behind: the run it would have replaced stays as it was
                 git(self.repo, "worktree", "remove", "--force", self.orch, check=False)
             raise
+        self.store.write("control.json", {})  # the ended run's `stop` would keep this one from taking a PR on
         self.adopt()
         self.save()
 
@@ -578,6 +583,8 @@ class Driver:
                         user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
         task.update(self.unapplied(slug, pr, old))
         self.run.get("cant_take", {}).pop(slug, None)
+        if self.run["allowed"] is not None and slug not in self.run["allowed"]:
+            self.run["allowed"].append(slug)  # in progress at the start, so not in the list: released later, it is the run's to start
         return task
 
     def unapplied(self, slug, pr, old=None):
@@ -760,7 +767,8 @@ class Driver:
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
                 "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
                 "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
-                "held_since": None, "user_seconds": 0, "changed_on_main": {}}
+                "held_since": None, "user_seconds": 0, "changed_on_main": {},
+                "after": sorted(self.list[slug]["after"]) if slug in self.list else None}
         self.run["tasks"][slug] = task
         return task
 
@@ -886,6 +894,7 @@ class Driver:
             if why:
                 refused.append(f"{slug} {why}")
                 continue
+            listed = slug in (self.run["allowed"] or []) and not self.skips_for_needs(slug)  # taking its PR on lists it too
             if self.list[slug]["state"] == "in-progress":
                 # Its open PR is taken on through the task's lock: now, or once what holds it is gone.
                 kind, text = self.adopt_one(slug, say=False)
@@ -895,11 +904,13 @@ class Driver:
                 if kind != "taken":
                     self.run.setdefault("take_on", []).append(slug)
                     waiting.append(f"{slug} {text or 'for the remote to say who holds its lock'}")
+            elif slug in self.run["tasks"]:
+                self.run["tasks"][slug]["retake"] = "added by you"
             if self.run["targets"]:
                 if slug not in self.run["targets"]:
                     self.run["targets"][slug] = {"baseline": self.closure(slug), "seen": None, "paused": False, "reached": False}
                     self.settings["targets"].append(slug)
-            elif slug not in (self.run["allowed"] or []) or self.skips_for_needs(slug):
+            elif not listed:
                 self.run["allowed"] = list(dict.fromkeys((self.run["allowed"] or []) + [slug]))
                 self.run.setdefault("added", []).append(slug)  # as if named at start: its `needs` don't skip it
             added.append(slug)
@@ -909,8 +920,9 @@ class Driver:
             lines.append(f"waiting: {'; '.join(waiting)}")
         if refused:
             lines.append(f"not added: {'; '.join(refused)}")
-        if added and self.over_budget():
-            lines.append("the run's budget is spent: the added tasks won't start")
+        new = [s for s in added if s not in self.run["tasks"]]  # the budget already counted the others
+        if new and self.over_budget():
+            lines.append(f"the run's budget is spent: {'the added tasks' if new == added else ', '.join(new)} won't start")
         self.notice(". ".join(lines[:1] + [line[0].upper() + line[1:] for line in lines[1:]]))
 
     def not_addable(self, slug):
@@ -926,6 +938,8 @@ class Driver:
                 return "is in the run already"
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             return self.held_outside(slug, task)["text"] if found and found[3] else None
+        if t and t["final"] and t["final"]["state"] != "merged":
+            return None  # let go, and nobody has it: the add has the run take it again
         # Not `covers`: a task an ended run here left is the run's to take on, yet only an add puts it in the run's scope.
         # One the run skips for its `needs` is in scope without being taken: an add names it.
         if t or slug in self.run["targets"] or (self.in_scope(slug) and not self.skips_for_needs(slug)):
@@ -962,8 +976,8 @@ class Driver:
 
     def refuse_outside_prereqs(self, given, verb):
         """Fails when a given task waits on a prerequisite the run won't work on: out of its scope, skipped for its
-        `needs`, or in progress and not the run's to take on (`left_to_others`). The run would start it anyway and say so
-        only at its end; taking scope it can't finish is the user's call, made with --allow-outside-prereqs
+        `needs`, or in progress and not the run's to take on (`left_to_others`). The run would wait on it, blocked until
+        someone else does it; taking scope it can't finish on its own is the user's call, made with --allow-outside-prereqs
         (rule: 2026-10-31-the-user-owns-the-decisions). `verb`: the command, start or add."""
         name = "name it too" if verb == "start" else "add it too"
         blocks = []
@@ -989,7 +1003,7 @@ class Driver:
             if rows:
                 blocks.append(f"{slug} waits on prerequisites outside the run:\n" + "\n".join(f"  {r}" for r in rows))
         if blocks:
-            raise Error("\n".join(blocks) + f"\nor pass --allow-outside-prereqs to {verb} anyway")
+            raise Error("\n".join(blocks) + f"\nor pass --allow-outside-prereqs to {verb} anyway: the run waits for them")
 
     def guard(self, slug, fn, *args):
         """Runs one step of a task; a command failing in it goes to triage instead of stopping the run."""
@@ -1046,14 +1060,21 @@ class Driver:
         self.check_locks()
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel, new)
-        for t in self.run["tasks"].values():
+        for slug, t in self.run["tasks"].items():
             if t["final"] or t["held"]:
                 self.release_owner(t)
+            if t.get("dropped_on") and self.list.get(slug, {}).get("state") == "in-progress":
+                t["dropped_on"].update(claimed=True, unseen=False)  # also a claim that landed after the run let it go: ready again means released
+            if (t["final"] or {}).get("state") == "taken" and not self.lost_again(t):
+                # That claim may never land, so once the task is ready the pick looks for it, as for any task. Not twice in a
+                # row: a worker that keeps reporting a claim nobody has would start again on every refresh.
+                t["retake"] = "the claim it was lost to is gone"
         if not self.stopping():
             self.resume_answered_holds(advance=False)  # ahead of reworks and adoptions: the pass's `advance` starts them
         self.take_reworks()
         self.adopt()
         self.check_targets()
+        self.run.pop("skipped", None)  # last: a refresh the remote cuts off leaves them skipped, as nothing is picked after it
 
     def check_task_on_main(self, slug, t, changed, rel, main):
         info = self.list.get(slug)
@@ -1157,28 +1178,22 @@ class Driver:
                 info["paused"] = f"grew by {len(added)} tasks since the start: paused until `sdd orchestrate continue --run {self.name} {target}`"
                 self.notice(f"target {target} {info['paused']}", blocking=True)
 
-    def announce_needs(self, ending=False):
+    def announce_needs(self):
         """Tells the user of each target held up by tasks skipped for their `needs`, as `check_targets` found them, once per
-        set of them, with the command that names them. Called once the pass knows whether the run ends, since `refresh` comes
-        before the end check: `add` while the run goes on, the restart at its end. Returns whether it told of any."""
+        set of them, with the `add` that names them. Called once the pass knows the run goes on, since `refresh` comes
+        before the end check. Returns whether it told of any."""
         held = {}
         for target, info in self.run["targets"].items():
             if not info.get("needs"):
                 info["needs_named"] = None
-            elif not (info["paused"] or info["reached"] or info.get("outside")) and (ending or info["needs"] != info.get("needs_named")):
+            elif not (info["paused"] or info["reached"] or info.get("outside")) and info["needs"] != info.get("needs_named"):
                 held[target] = info["needs_named"] = info["needs"]
-        every = sorted({s for needs in held.values() for s, _ in needs})
         for target, needs in held.items():
             slugs = [s for s, _ in needs]
             what = "; ".join(f"{s} needs {', '.join(n)}" for s, n in needs)
             them = "them" if len(slugs) > 1 else "it"
-            if ending:
-                # The flags given replace the stored ones, so the restart gives the targets again.
-                how = (f"the run ended, as nothing else could move: `sdd orchestrate start --detach --run {self.name} "
-                       f"--target {' '.join(self.settings['targets'])} {' '.join(every)}` starts it again with {them} named")
-            else:
-                how = f"`sdd orchestrate add {' '.join(slugs)} --run {self.name}` names {them}, so the run takes {them}"
-            self.notice(f"target {target} is held up by tasks skipped for their needs ({what}): {how}", blocking=True, ping=not ending)
+            how = f"`sdd orchestrate add {' '.join(slugs)} --run {self.name}` names {them}, so the run takes {them}"
+            self.notice(f"target {target} is held up by tasks skipped for their needs ({what}): {how}", blocking=True)
         return bool(held)
 
     def held_outside(self, slug, task, ending=False, cant=None):
@@ -1798,12 +1813,9 @@ class Driver:
     def drop(self, slug, reason):
         self.finalize(slug, "dropped", reason, keep_worktree=True)
         t = self.run["tasks"][slug]
-        t["dropped_on"] = None
-        try:
-            t["dropped_on"] = self.main_snapshot(slug)
-        except Error:
-            pass  # a drop runs from guard's failure handler too, where a failure here would stop the driver; without a snapshot the task stays dropped
-        claimed = (t["dropped_on"] or {}).get("claimed")
+        snap = t["dropped_on"] or {}
+        claimed = snap.get("claimed")
+        again = self.retake_line(slug, t) if claimed is False and snap["after"] is not None else None  # None: not a task on main
         pr = t["pr"] or (self.open_pr(slug) if claimed else None)
         self.keep_work(slug, t, reason, pr)
         kept = t.get("kept")
@@ -1814,10 +1826,10 @@ class Driver:
         elif kept:
             hint = f"; {self.kept_line(slug, kept)}; " + (
                 f"`sdd release {slug}` re-plans it, and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's"
-                if claimed else "a run that takes it again resumes from the branch")
+                if claimed else f"{again}, resuming from the branch" if again else "a run that takes it again resumes from the branch")
         else:
             hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
-                    if claimed else "")
+                    if claimed else f"; {again}" if again else "")
         self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
 
     def open_pr(self, slug):
@@ -1920,16 +1932,30 @@ class Driver:
         return f"work kept on branch {slug} ({n} commit{'' if n == 1 else 's'}{', WIP' if kept['wip'] else ''}; {where})"
 
     def main_snapshot(self, slug):
-        """The task as main has it when the run drops it: the run takes it again only once someone changed it there
-        (released it, or changed its prerequisites), so a drop nobody acted on stays final."""
+        """The task as main has it when the run lets it go (dropped, left to the user, or another's): the run takes it again
+        only once someone changed it there (released it, or changed its prerequisites since the pick) or added it, so a drop
+        nobody acted on stays final."""
         rel = self.data_rel()
         info = self.list.get(slug)
+        unseen = False
         if rel:
             claimed, sha = self.claimed_on_main(slug, rel)
         else:
-            claimed, sha = (info or {}).get("state") == "in-progress", None
-        # None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
-        return {"main": sha, "claimed": claimed, "after": sorted(info["after"]) if info else None}
+            try:
+                tasks = sdd_json(self.orch, "--main", "list")
+            except Failure:
+                tasks = sdd_json(self.orch, "list")  # local mode: its data has no main
+            claimed, sha = any(x["slug"] == slug and x["state"] == "in-progress" for x in tasks), None
+            unseen = claimed and (info or {}).get("state") != "in-progress"
+        # `after` is None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
+        return {"main": sha, "claimed": claimed, "unseen": unseen, "after": sorted(info["after"]) if info else None}
+
+    def predates(self, snap):
+        """Whether the run's view of main is older than `snap` (`main_snapshot`): a claim made since the last refresh isn't
+        in it yet."""
+        if snap["main"]:
+            return git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0
+        return bool(snap.get("unseen"))
 
     def resume_point(self, slug, act=True):
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
@@ -2005,12 +2031,14 @@ class Driver:
         retake does, starting over included, the earlier work stays. When the branch is pushed, so is the archive, up to what
         `pushable` lets leave the machine: a WIP commit nobody reviewed yet stays here as the drop left it."""
         pattern = f"{ATTEMPT_REFS}{slug}/"
-        names = git(self.repo, "for-each-ref", "--format=%(refname)", pattern).stdout.split()
+        refs = [line.split() for line in git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", pattern).stdout.splitlines()]
+        kept = [name for name, sha in refs if sha == head]  # a retake that failed is tried again on each refresh: one archive does
+        names = [name for name, _ in refs]
         pushed = git(self.repo, "ls-remote", REMOTE, f"refs/heads/{slug}", check=False).stdout.split()[:1]
         if pushed:
             names += [line.split()[1] for line in git(self.repo, "ls-remote", REMOTE, f"{pattern}*", check=False).stdout.splitlines()]
         n = max((int(x[len(pattern):]) for x in names if x[len(pattern):].isdigit()), default=0) + 1
-        ref = f"{pattern}{n}"
+        ref = kept[-1] if kept else f"{pattern}{n}"
         git(self.repo, "update-ref", ref, head)
         shared = self.pushable(self.ahead_of_main(head), pushed[0]) if pushed else None
         if shared:
@@ -2089,15 +2117,31 @@ class Driver:
             return None
         return f"{', '.join(changed)} (`git diff {since[:12]} {REMOTE}/{self.default_branch()} -- {rel}/tasks {rel}/specs` shows how)"
 
+    @staticmethod
+    def lost_again(t):
+        """Whether the run had already lost the task to someone's claim when it last took it."""
+        return (t.get("earlier") or [{}])[-1].get("state") == "taken"
+
+    def retake_line(self, slug, t, once="it is ready"):
+        """How a task the run let go, and main has unclaimed, goes on in this run."""
+        with contextlib.suppress(Failure):
+            if self.retakeable(slug, t) and self.in_scope(slug) and not self.skips_for_needs(slug):
+                return f"this run takes it again once {once}, if it is still going"
+        return f"`sdd orchestrate add {slug} --run {self.name}` has this run take it again"
+
     def retakeable(self, slug, t):
+        if t.get("retake"):
+            return True
         snap = t.get("dropped_on")
         if not snap:
             return False
-        # Until a refresh has seen the main of the drop, the run's view of the task predates it (a worker's claim, say).
-        if snap["main"] and git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0:
+        if self.predates(snap):
             return False
+        # Those at the pick: a release that re-plans it while in flight is on main by the drop. A record from before they were
+        # kept has only the drop's.
+        before = t.get("after", snap["after"])
         # Ready now, so a task claimed at the drop has been released since.
-        return snap["claimed"] or (snap["after"] is not None and snap["after"] != sorted(self.list.get(slug, {}).get("after", [])))
+        return snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", [])))
 
     def finalize(self, slug, state, reason, keep_worktree=False):
         t = self.run["tasks"][slug]
@@ -2106,7 +2150,12 @@ class Driver:
             self.hand_back(t, t["agent"])
             self.agent_ended(slug, t)
         t["final"] ={"state": state, "reason": reason, "at": self.clock()}
-        t["queued"] = False
+        t["queued"], t["dropped_on"] = False, None
+        if state != "merged":
+            try:
+                t["dropped_on"] = self.main_snapshot(slug)
+            except Error:
+                pass  # a drop runs from guard's failure handler too, where a failure here would stop the driver; without a snapshot the task isn't taken again
         self.release_owner(t)
         if os.path.isdir(t["worktree"]) and not keep_worktree:
             r = git(self.repo, "worktree", "remove", t["worktree"], check=False)
@@ -2124,8 +2173,7 @@ class Driver:
             if not slug:
                 return
             if self.claimed_elsewhere(slug):
-                self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
-                self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
+                self.skip(slug, "claimed by another run or session")
                 continue
             # The pick is saved before this run looks at the runs here, and each of them does the same: of two runs picking
             # the task at once, the later look sees the other's pick, so they never both touch its worktree. Both may give
@@ -2166,25 +2214,23 @@ class Driver:
             self.unreachable(e)
             return False
         except Failure as e:
-            self.run.setdefault("skipped", {})[slug] = f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}"
-            self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug, blocking=True)
+            self.skip(slug, f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}", blocking=True)
             return True
         if not point:
             os.makedirs(self.wt_root, exist_ok=True)
             r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
             if r.returncode != 0:
-                self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
-                self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
+                self.skip(slug, f"its worktree {wt} couldn't be created: {r.stderr.strip()}")
                 return True
         task = self.new_task(slug, wt)
         if point:
             task["resume"] = resume
         resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
         if old:
-            # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
+            # Let go and taken again: the time in between was on the user, and a retake isn't a new pick.
             task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
                         user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
-            self.notice(f"{slug}: re-planned on main and ready again: the run takes it again{resuming}", slug=slug)
+            self.notice(f"{slug}: {old.get('retake') or 're-planned on main and ready again'}: the run takes it again{resuming}", slug=slug)
         else:
             self.run["picked"] += 1
             if point:
@@ -2234,6 +2280,13 @@ class Driver:
         # Not skipped for good: each refresh looks again, and the run takes the task once the user cleared it.
         self.run.setdefault("obstructed", {})[slug] = why
         self.notice(f"{slug}: waits for you: {why}; this run takes it then, if it is still going", slug=slug, blocking=True)
+
+    def skip(self, slug, why, blocking=False):
+        """Leaves the task out until the next refresh, when `fill_slots` tries it again."""
+        self.run.setdefault("skipped", {})[slug] = why
+        if self.skips_said.get(slug) != why:
+            self.skips_said[slug] = why
+            self.notice(f"{slug}: skipped, {why}", slug=slug, blocking=blocking)
 
     def over_budget(self):
         budget = self.settings.get("budget")
@@ -2401,7 +2454,7 @@ class Driver:
         return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
                 "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
                 "conflicts": conflicts, "new_on_main": new_on_main, "add_new_on_main": add_new, "blocking_questions": blockers["blockers"], "raised_questions": [q for q in raised if q["state"] == "open"],
-                "never_started": self.run.get("never_started") or {}, "notices": self.run["notices"][-50:]}
+                "never_started": self.run.get("never_started") or {}, "blocked": self.run.get("blocked"), "notices": self.run["notices"][-50:]}
 
     def timing(self, t):
         """Seconds since the run picked the task up: its agents' by role, those it waited on the user (held, or left to them
@@ -2436,8 +2489,10 @@ class Driver:
         self.store.write("status.json", self.status())
 
     def finish_if_done(self):
+        """Ends the run once every task in it is done or the user stops it; one that nothing of its own can move before that
+        stays, whatever holds its tasks, and alerts (`alert_blocked`)."""
         if any(t["agent"] for _, t in self.tasks()):
-            return False
+            return self.moving()
         movable = [s for s, t in self.tasks() if not t["held"]]
         if self.stopping():
             for slug in movable:
@@ -2455,38 +2510,38 @@ class Driver:
         answered = [s for s, t in self.tasks() if t["held"] and self.questions.get(t["held"], {}).get("state") == "answered"]
         if answered:
             self.last_refresh = None  # `take_on_waiting` couldn't take them on: it tries again after a refresh
-            return False
+            return self.moving()
         if movable or self.pick():
-            return False
+            return self.moving()
         if self.slot_waits:
             # The slots are free now, and a slot freed without a merge (a hold, a drop) doesn't refresh by itself.
             self.last_refresh = None
+            return self.moving()
+        holds = self.blocked_on()
+        if holds:
+            self.alert_blocked(holds)
             return False
-        self.report_never_started()
-        self.announce_needs(ending=True)
         return self.end("done")
 
-    def report_never_started(self):
-        """Says which tasks of the list the run never started and what holds each: the run ends rather than wait on work it
-        doesn't own (adr: 2026-11-28-a-deterministic-driver-runs-orchestration). The report lists them all and the end's ping
-        counts them; blocking notices go only to what the user can act on, one per set of reasons. A spent budget or an ended
-        run was the user's call, and a task behind another that never started moves with that one.
-        A run with targets has no list: its targets' notices say what holds them."""
-        # The PRs it waited to take on are in it too: an added target's notices say what holds it.
-        allowed = list(dict.fromkeys((self.run["allowed"] or []) + [s for s in self.run.get("take_on", []) if s not in self.run["targets"]]))
+    def unstarted(self, scope, ending=False, released=()):
+        """What holds each task of `scope` the run hasn't started (or gave up as another's) and that isn't done: {slug:
+        reasons}. `ending`: for the report of this run's end, which lists the tasks skipped for their `needs` in a section of
+        its own, and a prerequisite of `scope` someone else has in progress on its own line; before the end, that prerequisite
+        holds the task as one outside the run does. `released`: tasks the run let go that main has unclaimed, added to the
+        result with what holds them now, if anything."""
         waits = {slug: why for slug, _, why in self.candidates()}
-        unstarted = [s for s in allowed if s not in self.run["tasks"] and self.list.get(s, {}).get("state") != "done"]
-        never, idle = {}, {"the run's budget was spent before it started", "the run ended before it started"}
-        named = self.named()
-        for s in unstarted:
-            if (waits.get(s) or "").startswith("needs "):
-                continue  # the report's own section
+        mine = {s for s, t in self.run["tasks"].items() if ending or (t["final"] or {}).get("state") != "taken"}
+        unstarted = [s for s in dict.fromkeys(scope) if s not in mine and self.list.get(s, {}).get("state") != "done"]
+        never, named = {}, self.named()
+        for s in [*unstarted, *released]:
+            if ending and (waits.get(s) or "").startswith("needs "):
+                continue
             info = self.list.get(s)
             if not info:
                 never[s] = ["it isn't a task on main any more"]
                 continue
             if info["state"] == "in-progress":
-                never[s] = [f"it {self.held_outside(s, info, ending=True)['text']}"]
+                never[s] = [f"it {self.held_outside(s, info, ending=ending)['text']}"]
                 continue
             reasons = []
             with contextlib.suppress(Failure):
@@ -2497,19 +2552,18 @@ class Driver:
                 pre, t = self.list.get(p), self.run["tasks"].get(p)
                 if not pre or pre["state"] == "done":
                     continue  # an unknown one is in `stuck`
-                if p in unstarted:
+                if p in unstarted and (ending or pre["state"] != "in-progress"):
                     if (waits.get(p) or "").startswith("needs "):
                         reasons.append(f"prerequisite {p} is skipped: it {waits[p]}")
                     else:
-                        reasons.append(f"waits on {p}, which never started either")
-                        idle.add(reasons[-1])
+                        reasons.append(f"waits on {p}, which never started" + ("" if s in released else " either"))
                 elif t and t["held"]:
                     reasons.append(f"prerequisite {p} is held on question {t['held']}")
                 elif t and t["final"] and t["final"]["state"] != "taken":
                     words = {"user": "is left to you", "dropped": "was dropped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
                     reasons.append(f"prerequisite {p} {words} in this run")
                 elif pre["state"] == "in-progress":
-                    reasons.append(f"prerequisite {p} {self.held_outside(p, pre, ending=True)['text']}")
+                    reasons.append(f"prerequisite {p} {self.held_outside(p, pre, ending=ending)['text']}")
                 else:
                     reasons.append(f"prerequisite {p} isn't in this run")
             if s in self.run.get("obstructed", {}):
@@ -2518,19 +2572,79 @@ class Driver:
                 reasons.append(f"skipped: {self.run['skipped'][s]}")
             if s in self.run.get("elsewhere", {}):
                 reasons.append(self.run["elsewhere"][s])
-            if not reasons:
+            if not reasons and s in self.run["tasks"] and s not in released:
+                t = self.run["tasks"][s]  # taken, by a claim main doesn't have yet
+                reasons.append(t["final"]["reason"] + (f"; {self.retake_line(s, t)}" if self.lost_again(t) else ""))
+            if not reasons and s not in released:
                 reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
             never[s] = reasons
-        self.run["never_started"] = never
-        groups = {}
-        for s, reasons in never.items():
-            if not set(reasons) <= idle:
-                groups.setdefault(tuple(reasons), []).append(s)
-        for reasons, slugs in groups.items():
-            self.notice(f"{', '.join(slugs)} never started: {'; '.join(reasons)}", slug=slugs[0] if len(slugs) == 1 else None,
-                        blocking=True, ping=False)
+        return never
+
+    def blocked_on(self):
+        """What holds each task of the run that isn't done, once nothing of its own can move: {slug: reasons}. Empty once
+        they all are, and the run ends. A listed task removed on main is none of them: there is nothing left to do."""
+        holds, released, scope = {}, [], list(self.run["allowed"] or [])
+        for slug, t in self.run["tasks"].items():
+            state = (t["final"] or {}).get("state")
+            if self.list.get(slug, {}).get("state") in (None, "done") or state in ("merged", "taken"):
+                continue
+            pr = f"its PR #{t['pr']}" if t["pr"] else "it"
+            holds[slug] = [f"{pr} is held on question {t['held']}" if not state else
+                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"]
+            snap = t.get("dropped_on")
+            if state and self.list[slug]["state"] != "in-progress" and not (snap and snap["claimed"] and self.predates(snap)):
+                released.append(slug)
+        for target, info in self.run["targets"].items():
+            if info["reached"]:
+                continue
+            if info["paused"]:
+                holds.setdefault(target, []).append(f"the target {info['paused']}")
+            else:
+                scope += sorted(self.plan(target))
+        # With the PRs it waits to take on, which its list may not have: an ended run's, say.
+        scope += [s for s, info in self.list.items() if info["state"] == "in-progress" and self.covers(s)]
+        why = self.unstarted(scope, released=released)
+        for slug in released:
+            waiting_on = [target for target, info in self.run["targets"].items()
+                          if not info["reached"] and target in self.list and slug in self.plan(target)]
+            if waiting_on and all(self.run["targets"][target]["paused"] for target in waiting_on):
+                # Nothing of a paused target's plan is picked, whatever else holds it. A target's own pause is in `holds`.
+                holds[slug] += [f"target {target}, which waits on it, is paused" for target in waiting_on if target != slug]
+            else:
+                holds[slug] += why[slug]
+            holds[slug].append(self.retake_line(slug, self.run["tasks"][slug], "that clears" if len(holds[slug]) > 1 else "it is ready"))
+        return holds | {s: r for s, r in why.items() if s in self.list and s not in holds}
+
+    def alert_blocked(self, holds):
+        """A run that nothing of its own can move stays, as its tasks may start once what holds them moves, and tells the
+        session watching it through a blocking notice: once it is blocked, and again after every BLOCKED_ALERT_SECONDS
+        with nothing moving, so a task that will never start doesn't keep it going unseen."""
+        now, blocked = self.clock(), self.run.get("blocked")
+        if blocked and now - blocked["alerted"] < BLOCKED_ALERT_SECONDS:
+            blocked["holds"] = holds
+            return
+        since = blocked["since"] if blocked else now
+        head = (f"still blocked, nothing moved for {round((now - since) / 60)} min" if blocked else
+                "blocked: none of its tasks can start or move; the run waits for what holds them and says so again "
+                f"after {BLOCKED_ALERT_SECONDS // 60} min with nothing moving")
+        self.notice(head + ":\n" + "\n".join(f"  {s}: {'; '.join(r)}" for s, r in holds.items()), blocking=True)
+        self.run["blocked"] = {"since": since, "alerted": now, "holds": holds}
+        self.write_status()  # the pass wrote it before it knew
+
+    def moving(self):
+        if self.run.get("blocked"):
+            self.run["blocked"] = None
+            self.write_status()  # the pass wrote it before it knew
+        return False
 
     def end(self, how):
+        self.run["blocked"] = None
+        if self.list:  # empty when a resumed run stops before it could read main
+            # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The
+            # PRs it waited to take on are in it too.
+            with contextlib.suppress(Failure):
+                self.run["never_started"] = self.unstarted((self.run["allowed"] or []) + [s for s in self.run.get("take_on", [])
+                                                                                        if s not in self.run["targets"]], ending=True)
         self.run["finished"] = {"at": self.clock(), "how": how}
         escalations = sdd(self.orch, "escalations", check=False).stdout.strip().splitlines()
         status = self.status()
@@ -2966,7 +3080,6 @@ def cmd_start(args):
             if created:  # a leftover directory would take the run's name from the next start (`free_name`)
                 shutil.rmtree(store.dir, ignore_errors=True)
             raise
-        store.write("control.json", {})
         with contextlib.suppress(FileNotFoundError):
             os.remove(store.file("status.json"))
         if previous:
@@ -3025,6 +3138,11 @@ def print_status(store, as_json):
               f"\t{'#' + str(f['pr']) if f['pr'] else ''}{'  (paused)' if f['paused'] else ''}")
     for h in status["held"]:
         print(f"  {h['slug']}\theld on {h['question']}{later(h)}\t#{h['pr']}")
+    blocked = status.get("blocked")
+    if blocked and not status["finished"]:
+        print(f"  blocked for {round((status['at'] - blocked['since']) / 60)} min, waiting on:")
+        for slug, reasons in blocked["holds"].items():
+            print(f"    {slug}: {'; '.join(reasons)}")
     for q in status["queue"][:10]:
         print(f"  next: {q['slug']}\t{q['waits']}")
     for d in status["done"]:
@@ -3382,9 +3500,14 @@ STARTING_SECONDS = 60  # a detached start leaves the run without a pid until its
 
 def watch(store, since, sleep=time.sleep, clock=time.time, is_alive=alive):
     """Waits until the run needs someone: a blocking notice after `since`, the run's end, or its driver gone
-    without ending it. Returns (exit code, lines to print), the lines ending with what to run next."""
+    without ending it. Without `since`, from now, but for the last alert of a run blocked now: one blocked from its start
+    alerts seconds after it, before a session that reports the start gets to `wait`. Returns (exit code, lines to print),
+    the lines ending with what to run next."""
     name = os.path.basename(store.dir.rstrip(os.sep))
     without_pid = None
+    if since is None:
+        blocked = (store.read("run.json") or {}).get("blocked")
+        since = blocked["alerted"] - 0.001 if blocked else clock()
     while True:
         run = store.read("run.json") or {}
         notices = [n for n in run.get("notices", []) if n.get("blocking") and n["at"] > since]
@@ -3419,7 +3542,7 @@ def describe_notice(run, n):
 
 def cmd_wait(args):
     _, base = repo_and_runs()
-    code, lines = watch(pick_run(base, args.run), time.time() if args.since is None else args.since)
+    code, lines = watch(pick_run(base, args.run), args.since)
     print("\n".join(lines))
     return code
 
@@ -3472,7 +3595,8 @@ def main():
     s.add_argument("--approve", choices=["yes", "no"], help="approve PRs once their reviews pass (default yes)")
     s.add_argument("--review-area", nargs="+", action="extend", metavar="AREA", help="approve but never merge a PR in these areas or under them, in place of the "
                    "repo's `sdd-review-areas:` (default: that line, else none); `none`: no area waits for the user")
-    s.add_argument("--budget", help="stop picking after this many tasks, or after a duration (90m, 3h)")
+    s.add_argument("--budget", help="stop picking after this many tasks, or after a duration (90m, 3h); the run then stays until you stop it, "
+                                         "unless its tasks are all done")
     s.add_argument("--replan-limit", type=int, help=f"tasks a target may gain during the run before it pauses (default {REPLAN_LIMIT})")
     s.add_argument("--model-light", help=f"model for workers of tasks marked light (default: the repo's `sdd-models:`, else {DEFAULT_MODELS['light']})")
     s.add_argument("--model-default", help="model for the rest (default: the repo's `sdd-models:`, else the agent tool's own default)")
@@ -3548,7 +3672,7 @@ def main():
     s = sub.add_parser("wait", help=f"block until the run needs someone, print what and the command to run next; exits {WAIT_NEEDS_YOU} when "
                        f"something needs you, {WAIT_DRIVER_GONE} when the driver stopped without ending the run, {WAIT_ENDED} when the run ended")
     s.add_argument("--run", metavar="NAME", help=run_help)
-    s.add_argument("--since", type=float, metavar="TIME", help="report what happened after this time (default: now); "
+    s.add_argument("--since", type=float, metavar="TIME", help="report what happened after this time (default: now, and what blocks the run if it is blocked); "
                    "each wait prints the value for the next one")
     s.set_defaults(fn=cmd_wait)
 
