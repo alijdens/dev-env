@@ -2485,6 +2485,18 @@ def test_what_was_pending_on_a_pr_comes_from_the_newest_record_of_it_here(world)
     assert d.unapplied("a", 1)["holding"] == "q2"
 
 
+def test_a_fix_agent_cut_short_isnt_taken_for_the_one_that_did_its_step_before_it_in_the_round(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/1/0"), fix=[world.fix(), lambda call: "RUNNING"])
+    d = world.driver()
+    for line in ("task changed on main", None, "question q answered"):  # the fix before the first review is of round 1 too
+        d.tick()
+        d.run["tasks"]["a"]["inbox"] += [line] if line else []
+    d.tick()
+    assert world.runner.roles() == ["worker", "fix", "review", "fix"] and "round: 1," in world.runner.calls[-1].prompt
+    assert d.unapplied("a", 1, d.run["tasks"]["a"])["inbox"] == ["question q answered"]
+
+
 def test_a_dropped_attempts_commits_that_were_never_pushed_hold_the_rework_until_the_user_settles_them(world):
     d = dropped_with_a_pr(world, commit=True)
     late = git("rev-parse", "a", cwd=world.repo)

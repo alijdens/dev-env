@@ -1174,7 +1174,9 @@ class Driver:
         session = resume or str(uuid.uuid4())
         key = f"{role}:{rnd}" if rnd is not None else role
         nth = t["attempts"].get(key, 0) + t["attempts"].get(f"unreachable:{key}", 0) + 1
-        log = os.path.join(self.store.dir, "agents", f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")
+        # Its own: an agent cut short would be taken for one that did its step by a report already there.
+        while os.path.exists(log := os.path.join(self.store.dir, "agents", f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")):
+            nth += 1
         # Decided at every start, a step run again included, so the line isn't part of the prompt a redo repeats.
         probe_base = self.probe_base(slug, t) if role == "review" else None
         pid = self.runner.start(prompt + ("\nprobes=in-place" if probe_base else ""), cwd, log, model=model,
