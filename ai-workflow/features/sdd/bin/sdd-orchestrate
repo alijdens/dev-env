@@ -1926,8 +1926,8 @@ class Driver:
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
         head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
         the task waits for the user: a worktree at its path on another branch, or one that can't be removed, a directory
-        there that isn't a worktree, the branch checked out elsewhere, work left uncommitted there that doesn't go on a newer
-        pushed head, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume.
+        there that isn't a worktree, the branch checked out elsewhere, work left uncommitted there behind a newer pushed
+        head, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume.
         Only with `act` (a pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another
         run's worker may be at work there."""
         wt, ref, main = self.worktree(slug), f"refs/heads/{slug}", f"{REMOTE}/{self.default_branch()}"
@@ -1945,14 +1945,14 @@ class Driver:
                 on = checked_out.removeprefix("refs/heads/") if checked_out else "a detached HEAD"
                 return None, (f"the worktree of an earlier attempt at {wt} is on {on}, not on {slug}: save what you need from it, "
                               f"then `git worktree remove --force {wt}`")
-            if act and git(wt, "status", "--porcelain").stdout.strip():
-                # Committed behind the pushed head, the work would read as diverged from it: it goes on that head first.
-                if remote and self.is_ancestor(ref, remote):
-                    r = git(wt, "merge", "-q", "--ff-only", remote, check=False)
-                    if r.returncode != 0:
-                        return None, (f"the work left uncommitted in {wt} doesn't go on {remote[:12]}, the newer head of {slug} on "
-                                      f"{REMOTE}: stash it, `git merge --ff-only {REMOTE}/{slug}` and pop it there, or set it aside")
-                self.commit_wip(wt, "left uncommitted in its worktree, found at the retake")
+            if git(wt, "status", "--porcelain").stdout.strip():
+                # Committed behind a newer pushed head, the work would read as diverged from it; how it goes on that head
+                # is the user's call, and the refresh's look, which changes nothing, has to see the same wait.
+                if remote and git(self.repo, "rev-parse", ref).stdout.strip() != remote and self.is_ancestor(ref, remote):
+                    return None, (f"the work left uncommitted in {wt} is behind {remote[:12]}, the newer head of {slug} on "
+                                  f"{REMOTE}: stash it, `git merge --ff-only {REMOTE}/{slug}` and pop it there, or set it aside")
+                if act:
+                    self.commit_wip(wt, "left uncommitted in its worktree, found at the retake")
             reuse = True
         if not reuse and os.path.lexists(wt):
             return None, f"{wt} is in the way, and isn't a worktree of the repo: save what you need from it, then remove it"
