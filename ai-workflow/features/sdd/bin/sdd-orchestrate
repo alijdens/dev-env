@@ -579,6 +579,8 @@ class Driver:
                         user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
         task.update(self.unapplied(slug, pr, old))
         self.run.get("cant_take", {}).pop(slug, None)
+        if self.run["allowed"] is not None and slug not in self.run["allowed"]:
+            self.run["allowed"].append(slug)  # in progress at the start, so not in the list: released later, it is the run's to start
         return task
 
     def unapplied(self, slug, pr, old=None):
@@ -756,7 +758,8 @@ class Driver:
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
                 "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
                 "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
-                "held_since": None, "user_seconds": 0, "changed_on_main": {}}
+                "held_since": None, "user_seconds": 0, "changed_on_main": {},
+                "after": sorted(self.list[slug]["after"]) if slug in self.list else None}
         self.run["tasks"][slug] = task
         return task
 
@@ -882,6 +885,7 @@ class Driver:
             if why:
                 refused.append(f"{slug} {why}")
                 continue
+            listed = slug in (self.run["allowed"] or []) and not self.skips_for_needs(slug)  # taking its PR on lists it too
             if self.list[slug]["state"] == "in-progress":
                 # Its open PR is taken on through the task's lock: now, or once what holds it is gone.
                 kind, text = self.adopt_one(slug, say=False)
@@ -891,11 +895,13 @@ class Driver:
                 if kind != "taken":
                     self.run.setdefault("take_on", []).append(slug)
                     waiting.append(f"{slug} {text or 'for the remote to say who holds its lock'}")
+            elif slug in self.run["tasks"]:
+                self.run["tasks"][slug]["retake"] = "added by you"
             if self.run["targets"]:
                 if slug not in self.run["targets"]:
                     self.run["targets"][slug] = {"baseline": self.closure(slug), "seen": None, "paused": False, "reached": False}
                     self.settings["targets"].append(slug)
-            elif slug not in (self.run["allowed"] or []) or self.skips_for_needs(slug):
+            elif not listed:
                 self.run["allowed"] = list(dict.fromkeys((self.run["allowed"] or []) + [slug]))
                 self.run.setdefault("added", []).append(slug)  # as if named at start: its `needs` don't skip it
             added.append(slug)
@@ -905,8 +911,9 @@ class Driver:
             lines.append(f"waiting: {'; '.join(waiting)}")
         if refused:
             lines.append(f"not added: {'; '.join(refused)}")
-        if added and self.over_budget():
-            lines.append("the run's budget is spent: the added tasks won't start")
+        new = [s for s in added if s not in self.run["tasks"]]  # the budget already counted the others
+        if new and self.over_budget():
+            lines.append(f"the run's budget is spent: {'the added tasks' if new == added else ', '.join(new)} won't start")
         self.notice(". ".join(lines[:1] + [line[0].upper() + line[1:] for line in lines[1:]]))
 
     def not_addable(self, slug):
@@ -922,6 +929,8 @@ class Driver:
                 return "is in the run already"
             found = run_having(os.path.dirname(self.store.dir), slug, self.name)
             return self.held_outside(slug, task)["text"] if found and found[3] else None
+        if t and t["final"] and t["final"]["state"] != "merged":
+            return None  # let go, and nobody has it: the add has the run take it again
         # Not `covers`: a task an ended run here left is the run's to take on, yet only an add puts it in the run's scope.
         # One the run skips for its `needs` is in scope without being taken: an add names it.
         if t or slug in self.run["targets"] or (self.in_scope(slug) and not self.skips_for_needs(slug)):
@@ -1047,12 +1056,16 @@ class Driver:
                 self.release_owner(t)
             if t.get("dropped_on") and self.list.get(slug, {}).get("state") == "in-progress":
                 t["dropped_on"]["claimed"] = True  # a claim that landed after the run let it go: ready again means released
+            if (t["final"] or {}).get("state") == "taken" and not self.lost_again(t):
+                # That claim may never land, so once the task is ready the pick looks for it, as for any task. Not twice in a
+                # row: a worker that keeps reporting a claim nobody has would start again on every refresh.
+                t["retake"] = "the claim it was lost to is gone"
         if not self.stopping():
             self.resume_answered_holds(advance=False)  # ahead of reworks and adoptions: the pass's `advance` starts them
         self.take_reworks()
         self.adopt()
         self.check_targets()
-        self.run.pop("skipped", None)  # last:a refresh the remote cuts off leaves them skipped, as nothing is picked after it
+        self.run.pop("skipped", None)  # last: a refresh the remote cuts off leaves them skipped, as nothing is picked after it
 
     def check_task_on_main(self, slug, t, changed, rel, main):
         info = self.list.get(slug)
@@ -1791,7 +1804,9 @@ class Driver:
     def drop(self, slug, reason):
         self.finalize(slug, "dropped", reason, keep_worktree=True)
         t = self.run["tasks"][slug]
-        claimed = (t["dropped_on"] or {}).get("claimed")
+        snap = t["dropped_on"] or {}
+        claimed = snap.get("claimed")
+        again = self.retake_line(slug, t) if claimed is False and snap["after"] is not None else None  # None: not a task on main
         pr = t["pr"] or (self.open_pr(slug) if claimed else None)
         self.keep_work(slug, t, reason, pr)
         kept = t.get("kept")
@@ -1802,10 +1817,10 @@ class Driver:
         elif kept:
             hint = f"; {self.kept_line(slug, kept)}; " + (
                 f"`sdd release {slug}` re-plans it, and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's"
-                if claimed else "a run that takes it again resumes from the branch")
+                if claimed else f"{again}, resuming from the branch" if again else "a run that takes it again resumes from the branch")
         else:
             hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
-                    if claimed else "")
+                    if claimed else f"; {again}" if again else "")
         self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
 
     def open_pr(self, slug):
@@ -1909,7 +1924,8 @@ class Driver:
 
     def main_snapshot(self, slug):
         """The task as main has it when the run lets it go (dropped, left to the user, or another's): the run takes it again
-        only once someone changed it there (released it, or changed its prerequisites), so a drop nobody acted on stays final."""
+        only once someone changed it there (released it, or changed its prerequisites since the pick) or added it, so a drop
+        nobody acted on stays final."""
         rel = self.data_rel()
         info = self.list.get(slug)
         if rel:
@@ -2079,15 +2095,32 @@ class Driver:
             return None
         return f"{', '.join(changed)} (`git diff {since[:12]} {REMOTE}/{self.default_branch()} -- {rel}/tasks {rel}/specs` shows how)"
 
+    @staticmethod
+    def lost_again(t):
+        """Whether the run had already lost the task to someone's claim when it last took it."""
+        return (t.get("earlier") or [{}])[-1].get("state") == "taken"
+
+    def retake_line(self, slug, t):
+        """How a task the run let go, and main has unclaimed, goes on in this run."""
+        with contextlib.suppress(Failure):
+            if self.retakeable(slug, t) and self.in_scope(slug):
+                return "this run takes it again once it is ready, if it is still going"
+        return f"`sdd orchestrate add {slug} --run {self.name}` has this run take it again"
+
     def retakeable(self, slug, t):
+        if t.get("retake"):
+            return True
         snap = t.get("dropped_on")
         if not snap:
             return False
         # Until a refresh has seen the main of the drop, the run's view of the task predates it (a worker's claim, say).
         if snap["main"] and git(self.orch, "merge-base", "--is-ancestor", snap["main"], self.run["main_seen"], check=False).returncode != 0:
             return False
+        # Those at the pick: a release that re-plans it while in flight is on main by the drop. A record from before they were
+        # kept has only the drop's.
+        before = t.get("after", snap["after"])
         # Ready now, so a task claimed at the drop has been released since.
-        return snap["claimed"] or (snap["after"] is not None and snap["after"] != sorted(self.list.get(slug, {}).get("after", [])))
+        return snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", [])))
 
     def finalize(self, slug, state, reason, keep_worktree=False):
         t = self.run["tasks"][slug]
@@ -2173,10 +2206,10 @@ class Driver:
             task["resume"] = resume
         resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
         if old:
-            # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
+            # Let go and taken again: the time in between was on the user, and a retake isn't a new pick.
             task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
                         user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
-            self.notice(f"{slug}: re-planned on main and ready again: the run takes it again{resuming}", slug=slug)
+            self.notice(f"{slug}: {old.get('retake') or 're-planned on main and ready again'}: the run takes it again{resuming}", slug=slug)
         else:
             self.run["picked"] += 1
             if point:
@@ -2518,7 +2551,8 @@ class Driver:
             if s in self.run.get("elsewhere", {}):
                 reasons.append(self.run["elsewhere"][s])
             if not reasons and s in self.run["tasks"]:
-                reasons.append(self.run["tasks"][s]["final"]["reason"])  # taken, by a claim main doesn't have yet
+                t = self.run["tasks"][s]  # taken, by a claim main doesn't have yet
+                reasons.append(t["final"]["reason"] + (f"; {self.retake_line(s, t)}" if self.lost_again(t) else ""))
             if not reasons:
                 reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
             never[s] = reasons
@@ -2534,7 +2568,8 @@ class Driver:
                 continue
             pr = f"its PR #{t['pr']}" if t["pr"] else "it"
             holds[slug] = [f"{pr} is held on question {t['held']}" if not state else
-                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"]
+                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"
+                           + ("" if self.list[slug]["state"] == "in-progress" else f"; {self.retake_line(slug, t)}")]
         for target, info in self.run["targets"].items():
             if info["reached"]:
                 continue

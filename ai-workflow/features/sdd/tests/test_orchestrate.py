@@ -1101,6 +1101,81 @@ def test_a_task_released_on_main_while_in_flight_stays_dropped_until_its_prerequ
     assert [c.role for c in world.runner.calls if "Task c," in c.prompt] == ["worker", "worker", "review"]
 
 
+def test_a_task_released_and_re_planned_in_one_push_while_in_flight_is_taken_again_once_its_new_prerequisite_is_done(world):
+    world.plan(("c",), ("p",))
+    claim_on_main(world, "p")  # someone else's
+    world.runner.behaviours["worker"] = [world.runs_on, world.open_pr]
+    d = world.driver(slugs=["c"])
+    for _ in range(2):  # the second refresh sees c claimed
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    world.on_main(lambda p: (os.rename(p / "docs/tasks/in-progress/c.md", p / "docs/tasks/todo/c.md"), sdd("dep", "add", "c", "p", cwd=p)), "re-plan c")
+    world.until_blocked(d)
+    again = "this run takes it again once it is ready, if it is still going"
+    assert world.pings.sent[0].endswith(f"; {again}") and f"  c: it was dropped: {d.run['tasks']['c']['final']['reason']}; {again}" in blocked_alerts(d)[0]
+
+    world.finish_on_main("p")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"c": "merged"}
+
+
+def test_a_task_dropped_before_its_claim_is_taken_again_once_added_which_its_notice_and_the_alert_name(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: "Done!", lambda call: "Done!", world.open_pr]
+    d = world.until_blocked(world.driver(budget={"tasks": 1}))
+    how = "`sdd orchestrate add a --run state` has this run take it again"
+    dropped = "dropped: the worker agent ended without a usable report, twice"
+    assert world.pings.sent[0] == f"a: {dropped}; {how}" and blocked_alerts(d) == [BLOCKED + f"  a: it was {dropped}; {how}"]
+    world.tick_until(d, world.clock.t + 3 * so.REFRESH_SECONDS)
+    assert world.runner.roles() == ["worker", "worker"]
+
+    add(d, "a")
+    world.drive(d)
+    assert added_notices(d) == ["added a"]  # a retake isn't a new pick: the spent budget doesn't keep it from starting
+    assert "a: added by you: the run takes it again" in texts(d) and world.final(d) == {"a": "merged"}
+
+
+def test_a_released_task_no_target_waits_on_any_more_blocks_the_run_naming_the_add_that_takes_it_again(world):
+    world.plan(("t",), ("u",))
+    claim_on_main(world, "u")  # someone else's
+    world.runner.behaviours["worker"] = [stops_for_re_planning(world, "t"), world.open_pr]
+    d = world.until_blocked(world.driver(targets=["t"]))
+    move_on_main(world, "t", "in-progress", "todo")
+    d.store.update_control(lambda c: c.update(targets=["u"]))
+    assert not d.tick()
+    assert d.run["blocked"]["holds"]["t"] == ["it was dropped: worker stopped: needs re-planning: it overlaps a; "
+                                              "`sdd orchestrate add t --run state` has this run take it again"]
+    add(d, "t")
+    world.clock.t += 1
+    world.drive(d)
+    assert world.final(d) == {"t": "merged"}
+
+
+def test_a_task_lost_to_a_claim_that_never_lands_is_taken_again_once_that_claim_is_gone_but_only_once_in_a_row(world):
+    world.plan(("a",))
+
+    def loses_to_a_claim(call):
+        git("push", "-q", "origin", "origin/main:refs/heads/claim/a", cwd=world.repo)
+        return "taken=another session is claiming it"
+
+    world.runner.behaviours["worker"] = [loses_to_a_claim, lambda call: "taken=no claim to be seen", world.open_pr]
+    d = world.until_blocked(world.driver())
+    world.tick_until(d, world.clock.t + 3 * so.REFRESH_SECONDS)
+    assert world.runner.roles() == ["worker"]  # the claim is still there
+
+    git("push", "-q", "origin", "--delete", "claim/a", cwd=world.repo)
+    world.drive(d)
+    assert "a: the claim it was lost to is gone: the run takes it again" in texts(d)
+    assert blocked_alerts(d)[-1] == (BLOCKED + "  a: claimed by another run or session: no claim to be seen; "
+                                     "`sdd orchestrate add a --run state` has this run take it again")
+    world.tick_until(d, world.clock.t + 3 * so.REFRESH_SECONDS)
+    assert world.runner.roles() == ["worker", "worker"]
+    add(d, "a")
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+
+
 def resumes(world, seen):
     """A worker resuming an earlier attempt: notes where it starts, claims on main, merges main into the branch, builds."""
     def worker(call):
@@ -2347,7 +2422,7 @@ def test_a_task_added_while_its_pr_is_held_is_taken_on_once_its_question_is_answ
         d.tick()
     else:
         assert added_notices(d) == ["added a"]
-    assert d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
+    assert d.run["added"] == ["a"] and d.run["tasks"]["a"]["pr"] == 1 and world.runner.roles()[-1] == "fix"
 
 
 def test_a_task_added_whose_lock_another_run_holds_is_not_added_and_the_notice_says_who_holds_it(world):
@@ -3080,7 +3155,8 @@ def holds_on_q(world):
     ("a", lambda world: {"review": world.review(risk="high")}, {"merge": "medium"},
      "its PR #1 is left to you: approved; risk high is above merge=medium", "prerequisite a is left to you in this run"),
     ("a", lambda world: {"worker": lambda call: "Done! The PR is up."}, {},
-     "it was dropped: the worker agent ended without a usable report, twice", "prerequisite a was dropped in this run"),
+     "it was dropped: the worker agent ended without a usable report, twice; `sdd orchestrate add a --run state` has this run take it again",
+     "prerequisite a was dropped in this run"),
     (("a", "--needs", "secret"), lambda world: {}, {}, "needs secret", "prerequisite a is skipped: it needs secret"),
 ], ids=["held", "left to the user", "dropped", "needs"])
 def test_a_task_the_run_held_left_to_the_user_dropped_or_skipped_blocks_it_with_an_alert_saying_so_for_it_and_the_one_behind(
@@ -3110,6 +3186,18 @@ def test_a_run_whose_only_pr_is_left_to_the_user_stays_until_they_merge_it_or_ta
         world.clock.t += so.REFRESH_SECONDS + 1
         assert d.tick() and d.run["finished"]["how"] == "done" and world.final(d) == {"a": "user"}
         return
+    move_on_main(world, "a", "in-progress", "todo")
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    world.clock.t += so.REFRESH_SECONDS + 1
+    assert not d.tick()
+    assert d.run["blocked"] is None and d.run["tasks"]["a"]["agent"]["role"] == "worker"
+
+
+def test_a_task_whose_pr_the_run_took_on_from_an_ended_run_and_left_to_the_user_is_taken_again_once_released(world):
+    held_by_an_ended_run(world)
+    world.on_main(answer_q, "answer q")
+    d = world.until_blocked(world.driver("every", merge="none"))
+    assert world.final(d) == {"a": "user"}
     move_on_main(world, "a", "in-progress", "todo")
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
     world.clock.t += so.REFRESH_SECONDS + 1
