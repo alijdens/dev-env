@@ -3034,7 +3034,7 @@ def test_round_names_the_installed_dispatch_rules(repo, gh, tmp_path):
     (installed / "docs/sdd").mkdir(parents=True)
     shutil.copy(TASKS, installed / "bin/sdd")
     shutil.copytree(LIB / "sdd", installed / "lib/sdd")
-    r =subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
+    r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
     assert parsed(r.stdout)["rules"] == "dispatch.md", r.stderr
     (installed / "docs/sdd/dispatch.md").write_text("Rules.\n")
     r = subprocess.run([str(installed / "bin/sdd"), "round", "a"], cwd=repo, capture_output=True, text=True)
