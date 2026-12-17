@@ -2220,6 +2220,17 @@ def test_a_run_whose_only_task_waits_on_one_outside_it_stays_and_alerts_once_the
     assert not d.run["finished"]
 
 
+def test_a_run_whose_target_is_paused_on_a_re_plan_stays_blocked_until_the_user_continues_it(world):
+    world.plan(("t",))
+    d = world.driver(targets=["t"], replan_limit=0)
+    world.on_main(lambda p: (sdd("new", "n", "--title", "N", cwd=p), sdd("dep", "add", "t", "n", cwd=p)))
+    world.until_blocked(d)
+    assert blocked_alerts(d) == [BLOCKED + "  t: the target grew by 1 tasks since the start: paused until `sdd orchestrate continue --run state t`"]
+    d.store.update_control(lambda c: c.update({"continue": ["t"]}))
+    world.drive(d)
+    assert world.final(d) == {"n": "merged", "t": "merged"}
+
+
 def test_a_blocked_run_takes_a_task_once_its_prerequisite_is_done_on_main_counts_30_minutes_afresh_and_ends_once_all_are_done(world):
     world.plan(("p",), ("q",), ("b", "--after", "p"), ("c", "--after", "q"))
     d = world.driver(slugs=["b", "c"], outside_ok=True)
