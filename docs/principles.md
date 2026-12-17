@@ -2,7 +2,7 @@
 
 ## Stack and boundaries
 
-- Scripts are single files in Python 3 (standard library only) or bash: a machine needs only `python3`, `git` and `gh`. A new dependency needs an ADR.
+- Tools run with no extra packages or special setup (Python 3 standard library or bash only: a machine needs only `python3`, `git` and `gh`; a new runtime dependency needs an ADR) and allow separate installations, so working-tree or worktree edits never affect the installed copy.
 - Shared instructions, docs and skills are tool-agnostic; anything specific to one tool lives under that feature's `plugins/<tool>/`.
 - Everything is project-agnostic: no practices of a particular project, and no features built for one repo. Those belong in that project's own docs.
 
