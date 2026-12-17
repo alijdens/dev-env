@@ -1458,6 +1458,41 @@ def test_a_worktree_left_at_the_tasks_path_on_its_branch_is_reused_with_its_unco
     assert world.final(d) == {"c": "merged"}
 
 
+def worktree_behind_its_pushed_head(world, d, edited):
+    """The task's worktree on c at its pushed head, which then moves on with a commit that changes `c-part one.txt`;
+    `edited` is left uncommitted in the worktree. Returns the worktree, its head and the newer pushed head."""
+    part = pushed_branch(world, "c", "part one")
+    wt = d.worktree("c")
+    git("fetch", "-q", "origin", cwd=world.repo)
+    git("worktree", "add", "-q", "-b", "c", wt, "origin/c", cwd=world.repo)
+    git("checkout", "-q", "c", cwd=world.planner)
+    (world.planner / "c-part one.txt").write_text("part two\n")
+    git("commit", "-q", "-am", "part two", cwd=world.planner)
+    git("push", "-q", "origin", "c", cwd=world.planner)
+    (Path(wt) / edited).write_text("half done\n")
+    return wt, part, git("rev-parse", "HEAD", cwd=world.planner)
+
+
+def test_uncommitted_work_in_a_reused_worktree_behind_its_pushed_head_is_committed_on_that_head(world):
+    world.plan(("c",))
+    d = world.driver()
+    _, _, newer = worktree_behind_its_pushed_head(world, d, "draft.txt")
+    point, why = d.resume_point("c")
+    head = git("rev-parse", "c", cwd=world.repo)
+    assert why is None and point == {"head": head, "reuse": True} and git("rev-parse", f"{head}~1", cwd=world.repo) == newer
+    assert git("log", "-1", "--format=%s", head, cwd=world.repo) == (
+        f"{so.WIP_SUBJECT} (left uncommitted in its worktree, found at the retake)")
+
+
+def test_uncommitted_work_in_a_reused_worktree_that_doesnt_go_on_its_newer_pushed_head_waits_for_the_user(world):
+    world.plan(("c",))
+    d = world.driver()
+    wt, part, newer = worktree_behind_its_pushed_head(world, d, "c-part one.txt")
+    point, why = d.resume_point("c")
+    assert point is None and why.startswith(f"the work left uncommitted in {wt} doesn't go on {newer[:12]}")
+    assert git("rev-parse", "c", cwd=world.repo) == part and git("status", "--porcelain", cwd=wt) == 'M "c-part one.txt"'
+
+
 @pytest.mark.parametrize("pr_state, line", [
     ("closed", "Its PR #1 was closed without merging: open a new one; the old one keeps the reviews it had."),
     ("open", "Its PR #1 is still open on the branch: push to it and report it as pr=, without opening another."),
