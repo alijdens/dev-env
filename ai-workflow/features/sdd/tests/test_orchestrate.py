@@ -1192,6 +1192,11 @@ def test_an_agent_is_busy_while_a_command_in_a_process_group_of_its_own_runs_not
         runner.procs[pid].wait(timeout=30)
 
 
+def test_without_ps_an_agent_counts_as_running_no_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert so.ClaudeRunner().busy(os.getpid()) is False
+
+
 def test_a_steps_second_agent_is_told_why_the_first_ended_and_what_it_left_in_the_worktree(world):
     world.plan(("a",))
 
