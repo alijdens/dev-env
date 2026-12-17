@@ -3230,7 +3230,8 @@ def test_local_mode_is_read_from_any_worktree_of_the_clone(repo, tmp_path):
 def test_a_command_runs_in_the_given_directory_wherever_the_process_is(planned, tmp_path, monkeypatch):
     code = planned / "src"
     code.mkdir()
-    (code / "limits.py").write_text("# Kept (adr: 2020-01-01-gone)\n")
+    gone = "2020-01-01-gone"  # kept out of a literal citation, which this repo's `sdd validate` would warn about
+    (code / "limits.py").write_text(f"# Kept (adr: {gone})\n")
     unrelated = tmp_path / "unrelated"
     unrelated.mkdir()
     commands = [["root"], ["validate"], ["config"], ["--dir", "../docs", "list"], ["context", "--path", "limits.py"], ["context", "--path", "gone.py"],
@@ -3241,8 +3242,8 @@ def test_a_command_runs_in_the_given_directory_wherever_the_process_is(planned, 
     argv = list(sys.argv)
     assert [sdd.cli.invoke(c, cwd=code) for c in commands] == there
     assert (os.getcwd(), sys.argv) == (str(unrelated), argv)
-    assert "warning: limits.py:1: cites adr: 2020-01-01-gone" in there[1].stdout
-    assert "2020-01-01-gone" in there[4].stdout and there[5].returncode == there[9].returncode == 1
+    assert f"warning: limits.py:1: cites adr: {gone}" in there[1].stdout
+    assert gone in there[4].stdout and there[5].returncode == there[9].returncode == 1
 
     run("init", "--local", "../data", cwd=code)
     run("--dir", "../more", "init", cwd=code)
