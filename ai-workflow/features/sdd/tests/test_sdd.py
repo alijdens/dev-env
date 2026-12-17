@@ -2311,6 +2311,25 @@ def test_a_host_call_the_network_cut_off_is_tried_again_and_exits_75_once_retrie
     assert r.returncode == 1 and len(gh.calls()) == 1
 
 
+@pytest.mark.parametrize("times, code", [(2, 0), (3, 1)])
+def test_a_fetch_that_cant_lock_its_ref_is_tried_again_and_fails_as_itself_once_retries_run_out(shared, tmp_path, times, code):
+    left, script = tmp_path / "fetches-to-fail", tmp_path / "ghbin" / "git"
+    left.write_text("x\n" * times)
+    script.write_text(f"""#!/bin/sh
+if [ "$1" = fetch ] && [ -s "{left}" ]; then
+  sed -i 1d "{left}"
+  echo "error: cannot lock ref 'refs/remotes/origin/main': is at 0a1be5e but expected 7ed339c" >&2
+  exit 1
+fi
+exec "{shutil.which('git')}" "$@"
+""")
+    script.chmod(0o755)
+    run("new", "c", "--title", "C", cwd=shared)
+    r = run("ship", "--title", "Plan", "--no-pr", cwd=shared, check=False)
+    assert r.returncode == code and left.read_text() == ""
+    assert ("cannot lock ref" in r.stderr) == bool(code)
+
+
 def test_start_run_again_picks_up_the_claim_it_pushed_and_another_checkout_doesnt(shared, tmp_path, gh):
     gh.online()
     gh.down("pr merge", -1)

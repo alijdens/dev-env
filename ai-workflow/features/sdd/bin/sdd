@@ -291,6 +291,8 @@ class Unreachable(Error):
 NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error connecting to|connection (refused|reset|timed out|closed)|"
                         r"network is unreachable|no route to host|temporary failure in name resolution|operation timed out|i/o timeout|"
                         r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")
+# A fetch that lost a ref to another one running in the repo (worktrees share their refs); the next try finds it free.
+REF_LOCK_RE = re.compile(r"(?i)cannot lock ref|unable to create '[^']*\.lock'|incorrect old value provided")
 EXIT_UNREACHABLE = 75  # EX_TEMPFAIL: the orchestrator and the role files tell it from a failed request by this code
 
 
@@ -300,14 +302,18 @@ def retry_seconds():
     return tuple(float(s) for s in env.split(",") if s) if env is not None else (5, 15, 30, 60, 60)
 
 
-def on_network(what, attempt):
-    """Runs `attempt()`, a command's CompletedProcess, again while it fails on the network; Unreachable once retries run out."""
+def on_network(what, attempt, passing=None):
+    """Runs `attempt()`, a command's CompletedProcess, again while it fails on the network; Unreachable once retries run out.
+    A failure whose output matches `passing` is tried again too, and returned as it is once they do."""
     for delay in (*retry_seconds(), None):
         r = attempt()
         out = (r.stdout or "") + (r.stderr or "")
-        if r.returncode == 0 or not NETWORK_RE.search(out):
+        network = NETWORK_RE.search(out)
+        if r.returncode == 0 or not (network or (passing and passing.search(out))):
             return r
         if delay is None:
+            if not network:
+                return r
             raise Unreachable(f"{what}: out of reach after retrying for {round(sum(retry_seconds()))}s:\n{out.strip()}")
         time.sleep(delay)
 
@@ -321,7 +327,8 @@ def git(*args, cwd=None, check=True):
 
 def net_git(*args, cwd=None, check=True):
     """`git` for a command that reaches the remote."""
-    r = on_network(f"git {args[0]}", lambda: git(*args, cwd=cwd, check=False))
+    # Only a fetch: a push the remote turns back over a ref lost a race for it (a claim), and trying again can't win it.
+    r = on_network(f"git {args[0]}", lambda: git(*args, cwd=cwd, check=False), REF_LOCK_RE if args[0] == "fetch" else None)
     if check and r.returncode != 0:
         raise Error(f"git {' '.join(args)} failed:\n{r.stderr.strip()}")
     return r
