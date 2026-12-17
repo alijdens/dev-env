@@ -1925,9 +1925,13 @@ class Driver:
                 continue
             wt = self.worktree(slug)
             old = self.run["tasks"].get(slug)
+            # Saved before the worktree is touched: another run here picking the task sees it then (`held_elsewhere`).
+            task = self.new_task(slug, wt)
+            self.save()
             try:
                 point, why = self.resume_point(slug)
                 if why:
+                    self.unpick(slug, old)
                     self.obstruct(slug, why)
                     continue
                 if point:
@@ -1936,9 +1940,11 @@ class Driver:
                     earlier = old or (newest_record(os.path.dirname(self.store.dir), slug, self.name) or (None, None, None))[2]
                     resume = self.resume_lines(slug, point["head"], archived, earlier)
             except Unreachable as e:
+                self.unpick(slug, old)
                 self.unreachable(e)
                 return
             except Failure as e:
+                self.unpick(slug, old)
                 self.run.setdefault("skipped", {})[slug] = f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}"
                 self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug, blocking=True)
                 continue
@@ -1946,10 +1952,10 @@ class Driver:
                 os.makedirs(self.wt_root, exist_ok=True)
                 r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
                 if r.returncode != 0:
+                    self.unpick(slug, old)
                     self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
                     self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
                     continue
-            task = self.new_task(slug, wt)
             if point:
                 task["resume"] = resume
             resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
@@ -1963,6 +1969,13 @@ class Driver:
                 if point:
                     self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
             self.guard(slug, self.advance, slug, task)
+
+    def unpick(self, slug, old):
+        """Undoes the record `fill_slots` made of a pick that didn't happen."""
+        if old:
+            self.run["tasks"][slug] = old
+        else:
+            del self.run["tasks"][slug]
 
     def free_slot(self):
         return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")

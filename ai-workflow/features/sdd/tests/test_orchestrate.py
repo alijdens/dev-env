@@ -1232,6 +1232,16 @@ def test_a_run_waiting_on_the_user_for_a_task_leaves_it_alone_once_another_run_h
     assert os.path.isdir(wt) and [c.cwd for c in world.runner.calls if "Task c," in c.prompt] == [wt]
 
 
+def test_a_pick_shows_to_other_runs_here_before_its_worktree_is_touched(world, monkeypatch):
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver()
+    seen, look = [], d.resume_point
+    monkeypatch.setattr(d, "resume_point", lambda slug: (seen.append((so.run_having(str(world.tmp), slug) or [None] * 4)[3]), look(slug))[1])
+    d.tick()
+    assert seen == [True]
+
+
 def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_the_user_is_the_runs_wait_not_the_users(world, monkeypatch):
     world.plan(("a",), ("c",))
     other = world.tmp / "other"
