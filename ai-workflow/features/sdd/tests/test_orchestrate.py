@@ -2898,7 +2898,7 @@ def test_a_noop_from_a_round_it_doesnt_fit_is_a_failed_attempt_and_the_next_fix_
     world.drive(holder["d"])
     assert world.runner.roles() == ["worker", "review", "fix", "fix", "rereview"]
     first, again = world.runner.calls[2:4]
-    assert again.prompt == first.prompt and FAILED_CHECK in again.prompt.splitlines()
+    assert again.prompt.startswith(first.prompt + "\nThis is the 2nd attempt") and FAILED_CHECK in again.prompt.splitlines()
     [notice] = noop_notices(holder["d"])
     assert notice.startswith("a: the fix agent reported noop=the check passes on the branch's head, but " + why)
     assert "noop=the check passes on the branch's head" not in holder["d"].run["tasks"]["a"]["report"]
@@ -2914,7 +2914,7 @@ def test_a_noop_from_a_round_that_carried_a_judges_fix_decision_is_a_failed_atte
     d = world.driver()
     world.drive(d)
     assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "fix", "rereview"]
-    assert world.runner.calls[6].prompt == world.runner.calls[5].prompt
+    assert world.runner.calls[6].prompt.startswith(world.runner.calls[5].prompt + "\nThis is the 2nd attempt")
     [notice] = noop_notices(d)
     assert "but the round carried a hold or a judge's fix decision" in notice
 
