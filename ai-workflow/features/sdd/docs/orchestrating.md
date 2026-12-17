@@ -91,8 +91,8 @@ A planning PR a worker reports (`planning=`: another task's criteria it had to c
 Agents can stall or loop, so each runs under a bound, and reaching one is a reportable outcome, not a reason to try harder:
 
 - One PR, one review or one fix round per agent, and a report when stuck on a step (the role files).
-- An agent whose worktree and output haven't changed for 30 minutes is taken as stalled, typically on a command waiting for input, and stopped; it counts as a failed attempt.
-- An agent that ends without a usable report (without the first key of its role file's report) or was stopped as stalled is tried once more; on a second failure the task is dropped and reported.
+- An agent is taken as stalled, stopped and counted as a failed attempt once its worktree and output haven't changed for 30 minutes with no command it started running, or for 2 hours with one running: a check suite can queue behind others and print nothing for long, and a command waiting for input never ends.
+- An agent that ends without a usable report (without the first key of its role file's report) or was stopped as stalled is tried once more, in the same worktree, with a prompt line saying it is the 2nd attempt and why the first ended, and for a worker or a fix also the commits since main and the number of uncommitted files it continues from; on a second failure the task is dropped and reported.
 - A review probes in the task's worktree, where the dependencies and build caches already are, so the driver, not the reviewer, is what guarantees the worktree is as the worker left it afterwards: a reviewer stopped mid-probe can't restore its mutant, and the next fix worker would commit it.
 - At most 5 rounds with findings above `low` still open per PR, and past them a final fix that can't land unreviewed (`sdd round` then prints `stop`; lows alone always get their final fix), and 2 merges the host turned back (a conflict, a branch behind main, a failed check); past that, the PR goes to the user as is.
 - A step that fails unexpectedly gets one triage agent, which says retry, drop, or what the user must do; a second failure of the same step drops the task.

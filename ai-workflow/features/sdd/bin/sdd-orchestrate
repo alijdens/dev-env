@@ -42,6 +42,7 @@ OWNER_REFS = "refs/sdd/owner/"
 REFRESH_SECONDS = 120
 POLL_SECONDS = 5
 STALL_SECONDS = 30 * 60
+BUSY_STALL_SECONDS = 2 * 60 * 60  # the same while a command the agent started runs: a check suite can queue behind others and print nothing for long
 ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
 MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
 REPLAN_LIMIT = 3
@@ -234,6 +235,24 @@ class ClaudeRunner:
             return True
         except OSError:
             return False
+
+    def busy(self, pid):
+        """Whether a command the agent started still runs. Only its descendants outside its own process group count: the
+        CLI gives each command a group of its own, and keeps in the agent's the MCP servers, which run as long as it does."""
+        try:
+            out = run(["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="], None, check=False).stdout
+        except OSError:  # no `ps` here
+            return False
+        children = {}
+        for child, parent, group, stat in (line.split()[:4] for line in out.splitlines()):
+            children.setdefault(int(parent), []).append((int(child), int(group), stat))
+        todo = [pid]
+        while todo:
+            for child, group, stat in children.get(todo.pop(), []):
+                if group != pid and not stat.startswith("Z"):
+                    return True
+                todo.append(child)
+        return False
 
     def stop(self, pid):
         with contextlib.suppress(OSError):
@@ -1199,15 +1218,27 @@ class Driver:
         # Its own: an agent cut short would be taken for one that did its step by a report already there.
         while os.path.exists(log := os.path.join(self.store.dir, "agents", f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")):
             nth += 1
-        # Decided at every start, a step run again included, so the line isn't part of the prompt a redo repeats.
+        # Decided at every start, a step run again included, so these lines aren't part of the prompt a redo repeats.
         probe_base = self.probe_base(slug, t) if role == "review" else None
-        pid = self.runner.start(prompt + ("\nprobes=in-place" if probe_base else ""), cwd, log, model=model,
-                                session=None if resume else session, resume=resume)
+        failed = t.get("failed", {}).get(key)
+        lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
+        pid = self.runner.start(prompt + lines, cwd, log, model=model, session=None if resume else session, resume=resume)
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
                       "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
+
+    def second_attempt(self, t, role, failed):
+        """The line that tells a step's second agent why the first one ended and, where the step writes there, what it left in the worktree."""
+        line = f"\nThis is the 2nd attempt at this step: the first one {failed}."
+        if role not in ("worker", "fix", "final-fix"):
+            return line
+        base = f"{REMOTE}/{self.default_branch()}"
+        commits = git(t["worktree"], "log", "--format=%h %s", f"{base}..HEAD", check=False).stdout.splitlines()
+        files = git(t["worktree"], "status", "--porcelain", "--untracked-files=all", check=False).stdout.splitlines()
+        return (f"{line} The worktree holds its work, to continue from: uncommitted files: {len(files)}, "
+                f"commits since {base}: {'; '.join(commits) or 'none'}.")
 
     def probe_base(self, slug, t):
         """The commit a review may probe in place on: the task's worktree holds exactly the PR's head, so the probes
@@ -1246,6 +1277,19 @@ class Driver:
             parts.append(git(t["worktree"], "status", "--porcelain", check=False).stdout)
         return hashlib.sha1("\0".join(parts).encode()).hexdigest()
 
+    def stalled(self, t, agent):
+        """Why a live agent is taken as stalled, or None while it isn't."""
+        now, sig = self.clock(), self.signature(t, agent["log"])
+        if sig != agent["signature"]:
+            agent["signature"], agent["last_change"] = sig, now
+        elif self.runner.busy(agent["pid"]):
+            agent["last_busy"] = now
+            if now - agent["last_change"] > BUSY_STALL_SECONDS:
+                return f"no change in its worktree or output for {BUSY_STALL_SECONDS // 3600} hours, with a command it started still running"
+        elif now - max(agent["last_change"], agent.get("last_busy", 0)) > STALL_SECONDS:
+            return f"no change in its worktree or output, and no command running, for {STALL_SECONDS // 60} minutes"
+        return None
+
     def reap(self, slug, t):
         agent = t["agent"]
         if not agent:
@@ -1256,13 +1300,11 @@ class Driver:
             t["report"].append(f"stopped={agent['role']} stopped with the run")
             return
         if self.runner.alive(agent["pid"]):
-            sig = self.signature(t, agent["log"])
-            if sig != agent["signature"]:
-                agent["signature"], agent["last_change"] = sig, self.clock()
-            elif self.clock() - agent["last_change"] > STALL_SECONDS:
+            why = self.stalled(t, agent)
+            if why:
                 self.runner.stop(agent["pid"])
                 self.agent_ended(slug, t)
-                self.failed_attempt(slug, t, agent, "stalled: no change in its worktree or output for 30 minutes")
+                self.failed_attempt(slug, t, agent, f"stalled: {why}")
             return
         self.agent_ended(slug, t)
         report = parse_report(ClaudeRunner.result(agent["log"]))
@@ -1276,6 +1318,7 @@ class Driver:
             if why:
                 self.agent_unreachable(slug, t, agent, why)
                 return
+        t.get("failed", {}).pop(agent["key"], None)  # a later step with the same key (a judge's, next round) is no second attempt
         getattr(self, "handle_" + agent["role"].replace("-", "_"))(slug, t, agent, report)
 
     def agent_unreachable(self, slug, t, agent, why):
@@ -1307,6 +1350,8 @@ class Driver:
                 self.drop(slug, f"triage {why}")
         elif t["attempts"][key] >= ATTEMPTS:
             self.drop(slug, f"the {agent['role']} agent {why}, twice")
+        else:
+            t.setdefault("failed", {})[key] = why
 
     def keep_for_report(self, t, report):
         t["report"] += [f"{k}={v}" for k, v in report if k in ("rejected", "proposed", "failed", "note", "escalated")]

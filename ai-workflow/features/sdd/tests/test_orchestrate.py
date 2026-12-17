@@ -10,7 +10,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -189,6 +191,7 @@ class Runner:
         self.behaviours = {}
         self.calls = []
         self.running = set()
+        self.with_command = set()
         self.stopped = []
 
     def start(self, prompt, cwd, log, model=None, session=None, resume=None):
@@ -207,6 +210,9 @@ class Runner:
 
     def alive(self, pid):
         return pid in self.running
+
+    def busy(self, pid):
+        return pid in self.with_command
 
     def stop(self, pid):
         self.stopped.append(pid)
@@ -1116,6 +1122,132 @@ def test_a_silent_agent_is_stopped_after_thirty_minutes_and_counts_as_a_failed_a
     assert d.run["tasks"]["a"]["attempts"] == {"worker": 1}
     world.drive(d)
     assert world.final(d) == {"a": "merged"}
+
+
+def test_an_agent_waiting_on_a_command_it_started_is_stopped_only_at_the_longer_cap(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    world.runner.with_command = {1001}
+    d = world.driver()
+    d.tick()
+    for at in (31 * 60, so.BUSY_STALL_SECONDS):
+        world.clock.t = d.run["tasks"]["a"]["agent"]["last_change"] + at
+        d.tick()
+        assert world.runner.stopped == []
+    world.clock.t += 1
+    d.tick()
+    assert world.runner.stopped == [1001]
+    assert d.run["tasks"]["a"]["attempts"] == {"worker": 1}
+
+
+def test_an_agent_whose_command_ended_has_thirty_minutes_from_then(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    world.runner.with_command = {1001}
+    d = world.driver()
+    d.tick()
+    world.clock.t += 40 * 60
+    d.tick()
+    world.runner.with_command = set()
+    world.clock.t += 29 * 60
+    d.tick()
+    assert world.runner.stopped == []
+    world.clock.t += 2 * 60
+    d.tick()
+    assert world.runner.stopped == [1001]
+
+
+FAKE_AGENT = """\
+import os, signal, subprocess, sys
+ready, kind = sys.argv[1:3]
+if kind == "wrapped":
+    sys.exit(subprocess.call([sys.executable, __file__, ready, "command"]))
+child = subprocess.Popen(["sleep", "0" if kind == "ended" else "60"], start_new_session=kind != "helper")
+if kind == "ended":
+    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+with open(ready, "w") as f:
+    f.write(str(child.pid))
+signal.pause()
+"""
+
+
+@pytest.mark.parametrize("kind, busy", [("command", True), ("wrapped", True), ("helper", False), ("ended", False)])
+def test_an_agent_is_busy_while_a_command_in_a_process_group_of_its_own_runs_not_for_its_helpers(tmp_path, kind, busy):
+    (tmp_path / "agent.py").write_text(FAKE_AGENT)
+    ready = tmp_path / "ready"
+    os.mkfifo(ready)
+    fd = os.open(ready, os.O_RDWR)
+    runner = so.ClaudeRunner(f"{sys.executable} {tmp_path / 'agent.py'} {ready} {kind}")
+    pid = runner.start("prompt", str(tmp_path), str(tmp_path / "log"), session="s")
+    child = None
+    try:
+        assert select.select([fd], [], [], 30)[0], (tmp_path / "log").read_text()
+        child = int(os.read(fd, 100))
+        assert runner.busy(pid) == busy
+    finally:
+        os.close(fd)
+        runner.stop(pid)
+        if child and busy:
+            os.kill(child, signal.SIGTERM)
+        runner.procs[pid].wait(timeout=30)
+
+
+def test_without_ps_an_agent_counts_as_running_no_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert so.ClaudeRunner().busy(os.getpid()) is False
+
+
+def test_a_steps_second_agent_is_told_why_the_first_ended_and_what_it_left_in_the_worktree(world):
+    world.plan(("a",))
+
+    def stalls(call):
+        world.claim_and_branch(call)
+        (Path(call.cwd) / "half.txt").write_text("half\n")
+        git("add", "-A", cwd=call.cwd)
+        git("commit", "-q", "-m", "half of a", cwd=call.cwd)
+        (Path(call.cwd) / "new").mkdir()
+        for name in ("half.txt", "new/one.txt", "new/two.txt"):
+            (Path(call.cwd) / name).write_text("not committed\n")
+        return "RUNNING"
+
+    commits = []
+
+    def offline(call):
+        commits.append(git("log", "-1", "--format=%h %s", cwd=call.cwd))
+        return "unreachable=git push: could not resolve host"
+
+    world.runner.behaviours.update(worker=[stalls, offline, world.push_pr], review=[lambda call: "Looks good.", world.review("0/0/1/0")],
+                                   fix=[lambda call: "stopped=the checks fail", world.fix()])
+    d = world.driver()
+    d.tick()
+    world.clock.t += 31 * 60
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+    assert world.runner.roles() == ["worker"] * 3 + ["review"] * 2 + ["fix"] * 2 + ["rereview"]
+    first, second, again, _, review, _, fix, rereview = world.runner.calls
+    assert second.cwd == first.cwd and commits[0].endswith(" half of a")
+    assert second.prompt.splitlines()[1:] == [
+        "This is the 2nd attempt at this step: the first one stalled: no change in its worktree or output, and no command running, for 30 minutes. "
+        f"The worktree holds its work, to continue from: uncommitted files: 3, commits since origin/main: {commits[0]}."]
+    assert again.prompt == second.prompt  # run again once the remote is back, it is still the second attempt
+    assert review.prompt.splitlines()[1:] == ["This is the 2nd attempt at this step: the first one ended without a usable report.", "probes=in-place"]
+    assert "the first one stopped: the checks fail. The worktree holds its work, to continue from: uncommitted files: 0, commits since origin/main: " in fix.prompt
+    assert "2nd attempt" not in rereview.prompt
+
+
+def test_a_step_whose_second_agent_did_it_starts_its_next_one_as_a_first_attempt(world):
+    world.plan(("a",))
+    d = world.driver()
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d.tick()
+    t = d.run["tasks"]["a"]
+    t["agent"] = None
+    prompts = []
+    world.runner.behaviours["judge"] = lambda call: prompts.append(call.prompt) or [None, "decision=M1: drop: no", "decision=M1: drop: no"][len(prompts) - 1]
+    for _ in range(3):
+        d.dispatch("a", "judge", "You decide the disputed findings", t["worktree"])
+        d.reap("a", t)
+    assert ["2nd attempt" in p for p in prompts] == [False, True, False]
 
 
 @pytest.mark.parametrize("leave, in_place", [
@@ -2771,7 +2903,7 @@ def test_a_noop_from_a_round_it_doesnt_fit_is_a_failed_attempt_and_the_next_fix_
     world.drive(holder["d"])
     assert world.runner.roles() == ["worker", "review", "fix", "fix", "rereview"]
     first, again = world.runner.calls[2:4]
-    assert again.prompt == first.prompt and FAILED_CHECK in again.prompt.splitlines()
+    assert again.prompt.startswith(first.prompt + "\nThis is the 2nd attempt") and FAILED_CHECK in again.prompt.splitlines()
     [notice] = noop_notices(holder["d"])
     assert notice.startswith("a: the fix agent reported noop=the check passes on the branch's head, but " + why)
     assert "noop=the check passes on the branch's head" not in holder["d"].run["tasks"]["a"]["report"]
@@ -2787,7 +2919,7 @@ def test_a_noop_from_a_round_that_carried_a_judges_fix_decision_is_a_failed_atte
     d = world.driver()
     world.drive(d)
     assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "fix", "rereview"]
-    assert world.runner.calls[6].prompt == world.runner.calls[5].prompt
+    assert world.runner.calls[6].prompt.startswith(world.runner.calls[5].prompt + "\nThis is the 2nd attempt")
     [notice] = noop_notices(d)
     assert "but the round carried a hold or a judge's fix decision" in notice
 
