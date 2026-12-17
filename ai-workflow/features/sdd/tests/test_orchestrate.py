@@ -1314,7 +1314,7 @@ def test_a_pick_whose_look_at_an_earlier_attempt_fails_looks_again_at_the_next_r
     assert d.run["tasks"]["c"]["agent"] and git("rev-parse", "HEAD", cwd=d.worktree("c")) == head
 
 
-def test_a_restarted_driver_undoes_the_pick_it_died_in(world, monkeypatch):
+def test_a_driver_that_dies_looking_at_a_retake_takes_it_again_after_a_restart(world, monkeypatch):
     world.plan(("a",), ("c",))
     seen = {}
     world.runner.behaviours["worker"] = [world.runs_on, stops_for_re_planning(world, "c", leave="half done\n"), resumes(world, seen)]
@@ -1337,7 +1337,34 @@ def test_a_restarted_driver_undoes_the_pick_it_died_in(world, monkeypatch):
     assert again.run["tasks"]["c"] == dropped and "picking" not in again.run
     again.tick()
     assert seen["head"] == dropped["kept"]["head"] and again.run["tasks"]["c"]["agent"]
-    assert "picking" not in again.run  # a pick made isn't undone by the next restart
+
+
+@pytest.mark.parametrize("dies", ["starting its worker", "after starting its worker"])
+def test_a_driver_that_dies_once_its_pick_has_a_worktree_finds_the_task_after_a_restart(world, monkeypatch, dies):
+    world.plan(("c",))
+    started = []
+
+    def worker(call):
+        if dies == "starting its worker" and not started:
+            started.append(None)
+            raise KeyboardInterrupt
+        started.append(call.cwd)
+        return "RUNNING"
+
+    def after(*args):
+        raise KeyboardInterrupt
+
+    world.runner.behaviours["worker"] = worker
+    d = world.driver()
+    if dies == "after starting its worker":
+        monkeypatch.setattr(d, "write_status", after)
+    with pytest.raises(KeyboardInterrupt):
+        d.tick()
+    again = world.make_driver()
+    again.resume()
+    again.tick()
+    assert [cwd for cwd in started if cwd] == [d.worktree("c")] and again.run["tasks"]["c"]["agent"]
+    assert not any("waits for you" in p for p in world.pings.sent)
 
 
 def test_a_pick_left_by_a_dead_driver_doesnt_hide_the_run_working_on_the_task(world, monkeypatch):
@@ -1354,8 +1381,9 @@ def test_a_pick_left_by_a_dead_driver_doesnt_hide_the_run_working_on_the_task(wo
     monkeypatch.setattr(dead, "run_elsewhere", dies)
     with pytest.raises(KeyboardInterrupt):
         dead.tick()
-    dead.run["pid"] = None
-    dead.save()
+    state = dead.store.read("run.json")  # as the driver saved it before it died: picking c
+    assert state["picking"] == "c"
+    dead.store.write("run.json", {**state, "pid": None})
     first = world.driver(run="first", concurrency=2)  # a keeps it going
     first.tick()
     assert first.run["elsewhere"] == {"c": "worked on by run second"} and "c" not in first.run["tasks"]
@@ -1365,6 +1393,20 @@ def test_a_pick_left_by_a_dead_driver_doesnt_hide_the_run_working_on_the_task(wo
     world.clock.t += so.REFRESH_SECONDS + 1
     first.tick()  # the dead driver's pick holds nothing
     assert first.run["tasks"]["c"]["agent"]
+
+
+def test_a_going_runs_record_of_a_task_that_a_newer_run_ended_doesnt_hold_it(world):
+    world.plan(("c",))
+    old = world.driver(run="old", slugs=["c"])
+    old.new_task("c", old.worktree("c"))
+    old.save()
+    first = world.driver(run="first")
+    assert first.run_elsewhere("c") == "worked on by run old"
+    world.clock.t += 1
+    newer = world.driver(run="newer", slugs=["c"])
+    newer.new_task("c", newer.worktree("c"))["final"] = {"state": "dropped", "reason": "the agent stalled", "at": world.clock()}
+    newer.save()
+    assert first.run_elsewhere("c") is None
 
 
 def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_the_user_is_the_runs_wait_not_the_users(world, monkeypatch):

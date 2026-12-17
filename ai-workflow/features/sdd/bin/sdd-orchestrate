@@ -340,10 +340,7 @@ class Driver:
 
     def resume(self):
         self.run["pid"] = os.getpid()
-        picking = self.run.get("picking")
-        if picking:
-            # The driver died during a pick, which a pass makes from the start: its task may have no worktree yet.
-            self.unpick(picking["slug"], picking["old"])
+        self.run.pop("picking", None)  # a pick the driver died in, before the task had a record: the pass picks again
         try:
             self.ensure_orchestrator_worktree()
         except Unreachable as e:
@@ -1937,76 +1934,75 @@ class Driver:
                 self.run.setdefault("skipped", {})[slug] = "claimed by another run or session"
                 self.notice(f"{slug}: skipped, claimed by another run or session since the last refresh", slug=slug)
                 continue
-            wt = self.worktree(slug)
-            old = self.run["tasks"].get(slug)
             # The pick is saved before this run looks at the runs here, and each of them does the same: of two runs picking
             # the task at once, the later look sees the other's pick, so they never both touch its worktree. Both may give
             # it up; the refresh looks again (adr: 2026-11-25-runs-share-a-repo-through-git).
-            task = self.new_task(slug, wt)
-            self.run["picking"] = {"slug": slug, "old": old}  # undone by a restart that finds it (`resume`)
+            self.run["picking"] = slug
             self.save()
-            held = self.run_elsewhere(slug)
-            if held:
-                self.unpick(slug, old)
-                self.run.setdefault("elsewhere", {})[slug] = held
-                self.notice(f"{slug}: not taken, {held}", slug=slug)
-                continue
             try:
-                try:
-                    point, why = self.resume_point(slug)
-                except Unreachable:
-                    raise
-                except Failure as e:
-                    # As the refresh's look, which tries again at each refresh: a ref locked by another fetch passes.
-                    point, why = None, f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
-                if why:
-                    self.unpick(slug, old)
-                    self.obstruct(slug, why)
-                    continue
-                if point:
-                    archived = self.resume_on(slug, point)
-                    # An earlier attempt of another run here, when this run has none.
-                    earlier = old or (newest_record(os.path.dirname(self.store.dir), slug, self.name) or (None, None, None))[2]
-                    resume = self.resume_lines(slug, point["head"], archived, earlier)
-            except Unreachable as e:
-                self.unpick(slug, old)
-                self.unreachable(e)
-                return
-            except Failure as e:
-                self.unpick(slug, old)
-                self.run.setdefault("skipped", {})[slug] = f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}"
-                self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug, blocking=True)
-                continue
-            if not point:
-                os.makedirs(self.wt_root, exist_ok=True)
-                r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
-                if r.returncode != 0:
-                    self.unpick(slug, old)
-                    self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
-                    self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
-                    continue
-            if point:
-                task["resume"] = resume
-            del self.run["picking"]
-            resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
-            if old:
-                # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
-                task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
-                            user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
-                self.notice(f"{slug}: re-planned on main and ready again: the run takes it again{resuming}", slug=slug)
-            else:
-                self.run["picked"] += 1
-                if point:
-                    self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
-            self.guard(slug, self.advance, slug, task)
+                if not self.take(slug):
+                    return
+            finally:
+                self.run.pop("picking", None)
 
-    def unpick(self, slug, old):
-        """Undoes the record `fill_slots` made of a pick that didn't happen."""
-        self.run.pop("picking", None)
+    def take(self, slug):
+        """The pick `fill_slots` saved: the task's worktree, its record and its worker. False when the remote is out of reach."""
+        held = self.run_elsewhere(slug)
+        if held:
+            self.run.setdefault("elsewhere", {})[slug] = held
+            self.notice(f"{slug}: not taken, {held}", slug=slug)
+            return True
+        wt, old = self.worktree(slug), self.run["tasks"].get(slug)
+        try:
+            try:
+                point, why = self.resume_point(slug)
+            except Unreachable:
+                raise
+            except Failure as e:
+                # As the refresh's look, which tries again at each refresh: a ref locked by another fetch passes.
+                point, why = None, f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
+            if why:
+                self.obstruct(slug, why)
+                return True
+            if point:
+                archived = self.resume_on(slug, point)
+                # An earlier attempt of another run here, when this run has none.
+                earlier = old or (newest_record(os.path.dirname(self.store.dir), slug, self.name) or (None, None, None))[2]
+                resume = self.resume_lines(slug, point["head"], archived, earlier)
+        except Unreachable as e:
+            self.unreachable(e)
+            return False
+        except Failure as e:
+            self.run.setdefault("skipped", {})[slug] = f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}"
+            self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug, blocking=True)
+            return True
+        if not point:
+            os.makedirs(self.wt_root, exist_ok=True)
+            r = git(self.repo, "worktree", "add", "--detach", "-q", wt, f"{REMOTE}/{self.default_branch()}", check=False)
+            if r.returncode != 0:
+                self.run.setdefault("skipped", {})[slug] = f"its worktree {wt} couldn't be created: {r.stderr.strip()}"
+                self.notice(f"{slug}: skipped, {self.run['skipped'][slug]}", slug=slug)
+                return True
+        task = self.new_task(slug, wt)
+        if point:
+            task["resume"] = resume
+        resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
         if old:
-            self.run["tasks"][slug] = old
+            # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
+            task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
+                        user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
+            self.notice(f"{slug}: re-planned on main and ready again: the run takes it again{resuming}", slug=slug)
         else:
-            self.run["tasks"].pop(slug, None)
+            self.run["picked"] += 1
+            if point:
+                self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
+        # Saved as soon as the worktree is there and again once the worker is: a driver dying between them finds the task
+        # on restart and starts its worker, rather than a worktree in the way of a new pick, or a second worker.
+        self.run.pop("picking")
+        self.save()
+        self.guard(slug, self.advance, slug, task)
+        self.save()
+        return True
 
     def free_slot(self):
         return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
@@ -2060,15 +2056,15 @@ class Driver:
         return self.run_elsewhere(slug) or ("claimed by another run or session" if self.claimed_elsewhere(slug) else None)
 
     def run_elsewhere(self, slug):
-        """Which other run going here works on the task, or None. Before its worker claims, only that run's state says so.
-        Any going run's record counts, not only the newest: a newer one may be the pick of a driver that died in it."""
-        for name, state in run_states(os.path.dirname(self.store.dir)):
-            if name == self.name and name is not None:
-                continue
-            t = (state.get("tasks") or {}).get(slug)
-            if t and not t.get("final") and is_going(state):
-                return f"worked on by run {name}"
-        return None
+        """Which other run going here works on the task, or None: the one with its newest record (`run_having`), or one
+        picking it, whose record comes only once the task's worktree is ready. Before its worker claims, only that run's
+        state says so."""
+        base = os.path.dirname(self.store.dir)
+        found = run_having(base, slug, self.name)
+        if found and found[3]:
+            return f"worked on by run {found[0]}"
+        picking = [name for name, state in run_states(base) if name != self.name and state.get("picking") == slug and is_going(state)]
+        return f"worked on by run {picking[0]}" if picking else None
 
     def claimed_elsewhere(self, slug):
         """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
