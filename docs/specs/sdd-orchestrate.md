@@ -53,6 +53,6 @@ Why: on 2026-12-12 (run `all-11`), a hold merged and the fetch after it lost a r
 
 ## Limits
 
-At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task. A fix round that finds the findings in its prompt need no change ends the round, and isn't a failed attempt.
+At most five rounds with findings open per PR and two merges the host turned back, then the PR goes to the user. A network failure is retried with backoff, and past that the run starts nothing until the remote is back, without counting it against the task. A fix round that finds the findings in its prompt need no change ends the round, and isn't a failed attempt. A stall is an agent doing nothing, not one waiting on a command it started, which only a much longer limit stops; the second try of a step goes on from the first's work and is told why it ended.
 
-Why: on 2026-12-07 (run `all-4`), two fix agents each found that a "task changed on main" round for a change the branch already had needed nothing, and two such stops dropped the task, blocking five dependents.
+Why: on 2026-12-07 (run `all-4`), two fix agents each found that a "task changed on main" round for a change the branch already had needed nothing, and two such stops dropped the task, blocking five dependents. On 2026-12-16 (run `all-3`), three tasks with their work done were dropped as stalled while their workers waited on a check suite queued behind other runs' suites.

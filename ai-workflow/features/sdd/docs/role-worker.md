@@ -11,6 +11,7 @@ You implement one task and open its PR. The prompt names the task's slug and you
 - Work only in the given worktree, on branch `<slug>`.
 - Claim with `sdd start <slug> --merge --branch`: the run authorizes merging the claim PR, and nothing else. Never merge, approve or close the implementation PR.
 - If the claim fails because someone else has the task (its push is refused, or the task isn't startable any more), stop and report it as `taken=`. If the task needs re-planning, stop and report it; don't re-plan.
+- Run checks in the foreground, and don't end your turn while one runs: the end of your turn is taken as the end of your work. A check that can outlast your tool's limit on one command may run in the background only if you wait for it in the foreground until it ends.
 - Stop and report after one PR, or when stuck after a few attempts at the same step (claim, checks, push) instead of retrying.
 - When the remote or the host is out of reach (an `sdd` command exits with 75, or git or the host's CLI can't connect), stop and report `unreachable=`; don't work around it (merging the claim yourself, `gh` instead of `sdd`). The orchestrator runs your step again once the remote is back, and `sdd start` run again picks up the claim it pushed before.
 

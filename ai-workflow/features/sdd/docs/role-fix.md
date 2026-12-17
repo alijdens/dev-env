@@ -4,7 +4,7 @@ You apply one round's review findings to a PR that is already open. The task is 
 
 ## Read
 
-- `sdd brief <slug> --fix`, in the worktree: the brief, the PR description (it holds the choices earlier workers made) and the latest review comment, which holds everything the round needs, so the PR's other comments don't need reading. It fails when the review's commit isn't the branch's head; the review's first line must also name the PR and round you were given. On a mismatch, stop and report it instead of fixing anything. A resumed worker, which has the brief already, reads only the review: `sdd host comment-get <pr> <last of reviews>`, and checks the same.
+- `sdd brief <slug> --fix`, in the worktree: the brief, the PR description (it holds the choices earlier workers made) and the latest review comment, which holds everything the round needs, so the PR's other comments don't need reading. It fails when the review's commit isn't the branch's head; the review's first line must also name the PR and round you were given. On a mismatch, stop and report it instead of fixing anything. On a 2nd attempt at the round (the prompt says so), the first's commits may sit on top of the reviewed one, and `--fix` then fails: check instead that the review's commit is an ancestor of `HEAD`, read `sdd brief <slug>`, the PR description and the review (`sdd host comment-get <pr> <last of reviews>`), and continue from the first's work. A resumed worker, which has the brief already, reads only the review: `sdd host comment-get <pr> <last of reviews>`, and checks the same.
 - From the docs, only what a finding needs: the check or section it cites (a bullet of `working.md`'s step 5, `../testing.md`, `../pull-requests.md`). When the round adds or changes a test or a guard, `../testing.md`, "Prove a test can fail". Not `overview.md` or the whole of `working.md`: the findings say what they want.
 
 ## Steps
@@ -23,7 +23,7 @@ You apply one round's review findings to a PR that is already open. The task is 
 
 ## Rules
 
-Work only in the given worktree, on branch `<slug>`. Never merge, approve or close the PR. Stop and report after one round, or when stuck after a few attempts at the same step (checks, push) instead of retrying. When the remote or the host is out of reach (an `sdd` command exits with 75, or git or the host's CLI can't connect), stop and report `unreachable=`: the orchestrator runs the round again once it is back.
+Work only in the given worktree, on branch `<slug>`. Never merge, approve or close the PR. Run checks in the foreground, and don't end your turn while one runs: the end of your turn is taken as the end of your work. A check that can outlast your tool's limit on one command may run in the background only if you wait for it in the foreground until it ends. Stop and report after one round, or when stuck after a few attempts at the same step (checks, push) instead of retrying. When the remote or the host is out of reach (an `sdd` command exits with 75, or git or the host's CLI can't connect), stop and report `unreachable=`: the orchestrator runs the round again once it is back.
 
 ## Handback
 
