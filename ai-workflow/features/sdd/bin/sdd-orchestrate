@@ -2813,12 +2813,13 @@ def run_covers(repo, base, name, state, slug):
 def left_unfinished(state, named=()):
     """The tasks an ended run left unfinished, by slug, with its record of each: held or in flight at its end, or
     waiting to be taken on (`take_on`), with the record of the earlier start that left it. With them, those it left to
-    the user that the new start names (`named`), as records still in flight: the PR is the run's again
-    (`Driver.start` checks its claim and lock)."""
+    the user that the new start names (`named`), its earlier starts' included, as records still in flight: the PR is the
+    run's again (`Driver.start` checks its claim and lock)."""
     tasks, earlier = state.get("tasks") or {}, state.get("left") or {}
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
     left.update({s: t for s, t in tasks.items() if not t.get("final")})
-    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in tasks.items() if s in named and (t.get("final") or {}).get("state") == "user"})
+    gone = {**(state.get("earlier") or {}), **tasks}
+    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") == "user"})
     return left
 
 

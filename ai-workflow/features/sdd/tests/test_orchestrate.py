@@ -925,6 +925,21 @@ def test_an_ended_run_started_again_naming_neither_pr_its_stop_left_leaves_both_
     assert so.claim_verdict(base, "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None, True)
 
 
+def test_a_pr_the_stop_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
+    stopped_with_two_prs(world, monkeypatch)
+    world.plan(("c", "--after", "a"))
+    start_detached(world, monkeypatch, "c", "--run", "r", "--allow-outside-prereqs")
+    between = world.make_driver(RUN_R)
+    between.resume()
+    assert world.drive(between).run["finished"] and between.run["tasks"] == {}
+    start_detached(world, monkeypatch, "a", "--run", "r")
+    again = world.make_driver(RUN_R)
+    assert set(again.run["left"]) == {"a"} and set(again.run["earlier"]) == {"b"}
+    again.resume()
+    world.drive(again)
+    assert world.runner.roles()[2:] == ["review"] and world.final(again) == {"a": "merged"}
+
+
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
     world.plan(("a",))
     world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
@@ -1789,6 +1804,14 @@ def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_re
     found = so.run_having(str(tmp_path), "a")
     assert (found[0], found[2]["held"], found[3]) == ("started-again", "q3", True)
     assert so.run_having(str(tmp_path), "a", but="started-again")[0] == "took-it-over"
+
+
+def test_a_pr_a_run_took_over_and_left_to_the_user_before_it_was_started_again_isnt_left_by_the_run_it_took_it_from(tmp_path):
+    for name, state in {"held-it": {"tasks": {"a": {"final": None, "held": "q", "started": 10}}},
+                        "took-it-over": {"tasks": {}, "earlier": {"a": {"final": {"state": "user"}, "started": 15, "taken_at": 20}}}}.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "run.json").write_text(json.dumps({"pid": None, "finished": 1, **state}))
+    assert so.left_by_ended_run(str(tmp_path), "a", "every") is None
 
 
 @pytest.mark.parametrize("meanwhile", ["none", "left it to the user", "holds it on a later question", "was started again and waits to take it on"])
