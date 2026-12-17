@@ -5,6 +5,7 @@ arch: [2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
 blocks: [sdd-lib-and-ports]
 asked: 2026-12-17
+answered: 2026-12-17
 ---
 
 ## Question
@@ -23,3 +24,5 @@ asked: 2026-12-17
 - Meanwhile the task is marked done in PR #103 and this question holds the PR. Dropping or moving a criterion is the user's call (`orchestrating.md`, "What the orchestrator doesn't decide", per the round 1 review).
 
 ## Answer
+
+**Move it.** Drop the timing criterion from `sdd-lib-and-ports` and merge PR #103 as it is: it already cuts `test_sdd.py` from 6–12 minutes to ~60s, and `sdd-swappable-test-suite`'s acceptance criterion (the default `pytest ai-workflow/tests ai-workflow/features` under 15 seconds, sequential or `-n 8`) covers and supersedes it once `FakeVcs`/`FakeHost` replace real `git`. PR #103 adds a dated line to the task's Notes saying the criterion moved to `sdd-swappable-test-suite`.
