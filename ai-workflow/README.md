@@ -17,11 +17,12 @@ A feature's parts are found by name, and all are optional:
 | `docs/` | `docs/` for core, `docs/<feature>/` otherwise | `~/.<tool>/docs` |
 | `skills/<skill>/` | `skills/<skill>/` | `~/.<tool>/skills/<skill>` |
 | `bin/` | `bin/` | on `PATH` through `env.sh` |
+| `lib/` | `lib/`, without `__pycache__` | not linked: Python packages (standard library only) that `bin/` commands import from `../lib` |
 | `shell/*.sh` | `shell/` | sourced by `env.sh` |
 | `plugins/claude-code/<plugin>/` | `plugins/claude-code/<plugin>/` | `~/.claude/skills/<plugin>` |
 | `tests/` | — | run by `pytest ai-workflow/tests ai-workflow/features` |
 
-Two features shipping the same skill, command, snippet or plugin name fail the install instead of one replacing the other.
+Two features shipping the same skill, command, library, snippet or plugin name fail the install instead of one replacing the other.
 
 The rest:
 
@@ -59,6 +60,15 @@ Re-running is safe: existing correct symlinks are left alone, and any pre-existi
 After editing anything under `features/`, re-run `install.sh` to refresh the rendered copies. Pulls and checkouts do this automatically through the `post-merge`, `post-checkout` and `post-rewrite` hooks, which run `install.sh --refresh` for the tools and features already installed, but only while the default branch is checked out: a feature branch of this repo may lack a skill or a command, and an agent run started an hour ago must keep the commands, docs, skills and plugins it started with. On a feature branch, run `install.sh` by hand when you want to try its version. Existing hooks that aren't ours are left alone. The render builds the whole tree and swaps it in, so a session starting mid-render sees the old copy or the new one, never half of either.
 
 Cursor is intentionally not included — it has no global instructions file, only per-project `AGENTS.md`/`.cursor/rules` or UI-managed User Rules.
+
+## Running the tests
+
+```sh
+pytest ai-workflow/tests ai-workflow/features        # from the repo root
+pytest -n 8 ai-workflow/tests ai-workflow/features   # in parallel, with the optional pytest-xdist
+```
+
+Only the tests need these packages (`pip install pytest pytest-xdist`); `install.sh` and the installed tools don't.
 
 ## Content policy
 
