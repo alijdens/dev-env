@@ -340,6 +340,10 @@ class Driver:
 
     def resume(self):
         self.run["pid"] = os.getpid()
+        picking = self.run.get("picking")
+        if picking:
+            # The driver died during a pick, which a pass makes from the start: its task may have no worktree yet.
+            self.unpick(picking["slug"], picking["old"])
         try:
             self.ensure_orchestrator_worktree()
         except Unreachable as e:
@@ -1939,6 +1943,7 @@ class Driver:
             # the task at once, the later look sees the other's pick, so they never both touch its worktree. Both may give
             # it up; the refresh looks again (adr: 2026-11-25-runs-share-a-repo-through-git).
             task = self.new_task(slug, wt)
+            self.run["picking"] = {"slug": slug, "old": old}  # undone by a restart that finds it (`resume`)
             self.save()
             held = self.run_elsewhere(slug)
             if held:
@@ -1947,7 +1952,13 @@ class Driver:
                 self.notice(f"{slug}: not taken, {held}", slug=slug)
                 continue
             try:
-                point, why = self.resume_point(slug)
+                try:
+                    point, why = self.resume_point(slug)
+                except Unreachable:
+                    raise
+                except Failure as e:
+                    # As the refresh's look, which tries again at each refresh: a ref locked by another fetch passes.
+                    point, why = None, f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
                 if why:
                     self.unpick(slug, old)
                     self.obstruct(slug, why)
@@ -1976,6 +1987,7 @@ class Driver:
                     continue
             if point:
                 task["resume"] = resume
+            del self.run["picking"]
             resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
             if old:
                 # Dropped and re-planned on main: the time since the drop was on the user, and a retake isn't a new pick.
@@ -1990,10 +2002,11 @@ class Driver:
 
     def unpick(self, slug, old):
         """Undoes the record `fill_slots` made of a pick that didn't happen."""
+        self.run.pop("picking", None)
         if old:
             self.run["tasks"][slug] = old
         else:
-            del self.run["tasks"][slug]
+            self.run["tasks"].pop(slug, None)
 
     def free_slot(self):
         return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
@@ -2047,9 +2060,15 @@ class Driver:
         return self.run_elsewhere(slug) or ("claimed by another run or session" if self.claimed_elsewhere(slug) else None)
 
     def run_elsewhere(self, slug):
-        """Which other run going here works on the task, or None. Before its worker claims, only that run's state says so."""
-        found = run_having(os.path.dirname(self.store.dir), slug, self.name)
-        return f"worked on by run {found[0]}" if found and found[3] else None
+        """Which other run going here works on the task, or None. Before its worker claims, only that run's state says so.
+        Any going run's record counts, not only the newest: a newer one may be the pick of a driver that died in it."""
+        for name, state in run_states(os.path.dirname(self.store.dir)):
+            if name == self.name and name is not None:
+                continue
+            t = (state.get("tasks") or {}).get(slug)
+            if t and not t.get("final") and is_going(state):
+                return f"worked on by run {name}"
+        return None
 
     def claimed_elsewhere(self, slug):
         """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.

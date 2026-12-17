@@ -1270,6 +1270,7 @@ def test_two_runs_here_picking_a_task_at_once_never_both_work_on_it(world, monke
     runs = dict(zip(("first", "second"), picking_at_once(world, monkeypatch, at)))
     assert runs[taker].run["tasks"]["c"]["agent"] and "c" not in runs[taker].run.get("elsewhere", {})
     assert "c" not in runs[other].run["tasks"] and runs[other].run["elsewhere"] == {"c": f"worked on by run {taker}"}
+    assert "picking" not in runs[other].run
     assert [c.cwd for c in world.runner.calls if "Task c," in c.prompt] == [runs[taker].worktree("c")]
 
 
@@ -1290,6 +1291,80 @@ def test_a_pushed_attempt_that_cant_be_fetched_isnt_taken_for_no_attempt(world):
     git("update-ref", "refs/remotes/origin/c/x", "HEAD", cwd=world.repo)  # refs/remotes/origin/c can't be written now
     with pytest.raises(so.Failure, match="cannot lock ref"):
         d.resume_point("c", act=False)
+
+
+def test_a_pick_whose_look_at_an_earlier_attempt_fails_looks_again_at_the_next_refresh(world, monkeypatch):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    d = world.driver(concurrency=2)
+    head = pushed_branch(world, "c", "remote work")
+    look, failed = d.remote_head, []
+
+    def locked_once(slug):
+        if slug == "c" and not failed:
+            failed.append(slug)
+            raise so.Failure(["git", "fetch"], "error: cannot lock ref 'refs/remotes/origin/c'")
+        return look(slug)
+
+    monkeypatch.setattr(d, "remote_head", locked_once)
+    d.tick()
+    assert d.run["obstructed"] == {"c": "its earlier attempt couldn't be looked at: `git fetch` failed:"} and "c" not in d.run.get("skipped", {})
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["tasks"]["c"]["agent"] and git("rev-parse", "HEAD", cwd=d.worktree("c")) == head
+
+
+def test_a_restarted_driver_undoes_the_pick_it_died_in(world, monkeypatch):
+    world.plan(("a",), ("c",))
+    seen = {}
+    world.runner.behaviours["worker"] = [world.runs_on, stops_for_re_planning(world, "c", leave="half done\n"), resumes(world, seen)]
+    d = world.driver(concurrency=2)
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    dropped = d.run["tasks"]["c"]
+    move_on_main(world, "c", "in-progress", "todo")
+    world.clock.t += so.REFRESH_SECONDS + 1
+
+    def dies(slug, act=True):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(d, "resume_point", dies)
+    with pytest.raises(KeyboardInterrupt):
+        d.tick()
+    again = world.make_driver()
+    again.resume()
+    assert again.run["tasks"]["c"] == dropped and "picking" not in again.run
+    again.tick()
+    assert seen["head"] == dropped["kept"]["head"] and again.run["tasks"]["c"]["agent"]
+    assert "picking" not in again.run  # a pick made isn't undone by the next restart
+
+
+def test_a_pick_left_by_a_dead_driver_doesnt_hide_the_run_working_on_the_task(world, monkeypatch):
+    world.plan(("a",), ("c",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    second = world.driver(run="second", slugs=["c"])
+    second.tick()
+    world.clock.t += 1
+    dead = world.driver(run="dead", slugs=["c"])
+
+    def dies(slug):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dead, "run_elsewhere", dies)
+    with pytest.raises(KeyboardInterrupt):
+        dead.tick()
+    dead.run["pid"] = None
+    dead.save()
+    first = world.driver(run="first", concurrency=2)  # a keeps it going
+    first.tick()
+    assert first.run["elsewhere"] == {"c": "worked on by run second"} and "c" not in first.run["tasks"]
+
+    second.drop("c", "the agent stalled")
+    second.save()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    first.tick()  # the dead driver's pick holds nothing
+    assert first.run["tasks"]["c"]["agent"]
 
 
 def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_the_user_is_the_runs_wait_not_the_users(world, monkeypatch):
