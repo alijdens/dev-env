@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Renders the selected features under features/ into .rendered/ and symlinks the results into each
 # selected tool's config dir. A feature is a directory whose optional parts are found by name:
-# docs/, skills/<skill>/, bin/, shell/*.sh and plugins/claude-code/<plugin>/; `core` (AGENTS.md
-# included) is always installed, so features' docs may reference its docs. Core docs render to
-# docs/, a feature's to docs/<feature>/, with the {{AI_WORKFLOW_DOCS_DIR}} placeholder resolved to
-# the rendered docs/. The selection is kept in .rendered/features, so later runs and the git hooks
-# install the same set until `--features` changes it; parts of deselected features are unlinked.
+# docs/, skills/<skill>/, bin/, lib/, shell/*.sh and plugins/claude-code/<plugin>/; `core`
+# (AGENTS.md included) is always installed, so features' docs may reference its docs. Core docs
+# render to docs/, a feature's to docs/<feature>/, with the {{AI_WORKFLOW_DOCS_DIR}} placeholder
+# resolved to the rendered docs/. The selection is kept in .rendered/features, so later runs and the
+# git hooks install the same set until `--features` changes it; parts of deselected features are
+# unlinked.
 #
 # Tools only ever see the rendered copy, so what this checkout has checked out doesn't matter until
 # the installer runs again: an agent run that started on one branch keeps its commands, docs,
@@ -170,14 +171,16 @@ for tool in ${selected[@]+"${selected[@]}"}; do
   fi
 done
 
-# Copies each entry of $1 into $2. Features share the rendered skills/, bin/, shell/ and plugins/,
-# so two of them shipping the same name is an error rather than one silently replacing the other.
+# Copies each entry of $1 into $2. Features share the rendered skills/, bin/, lib/, shell/ and
+# plugins/, so two of them shipping the same name is an error rather than one silently replacing the
+# other. Python leaves a __pycache__ in any dir it imports from, which would clash between features.
 copy_entries() {
   local src="$1" dest="$2" entry
   [[ -d "$src" ]] || return 0
   mkdir -p "$dest"
   for entry in "$src"/*; do
     [[ -e "$entry" ]] || continue
+    if [[ -d "$entry" && "$(basename "$entry")" == __pycache__ ]]; then continue; fi
     if [[ -e "$dest/$(basename "$entry")" ]]; then
       echo "Can't render $entry: another feature already provides ${dest#"$RENDER_NEW/"}/$(basename "$entry")" >&2
       return 1
@@ -215,9 +218,14 @@ render() {
     fi
     copy_entries "$src/skills" "$new/skills"
     copy_entries "$src/bin" "$new/bin"
+    # Beside bin/, whose entrypoints import from ../lib (adr: 2026-12-17-features-ship-stdlib-libraries-beside-bin)
+    copy_entries "$src/lib" "$new/lib"
     copy_entries "$src/shell" "$new/shell"
     copy_entries "$src/plugins/claude-code" "$new/plugins/claude-code"
   done
+  if [[ -d "$new/lib" ]]; then
+    find "$new/lib" -type d -name __pycache__ -prune -exec rm -rf {} +
+  fi
   # Claude Code finds skills and plugins in the same dir, so a plugin can't share a skill's name.
   for src in "$new/plugins/claude-code"/*/; do
     [[ -d "$src" ]] || continue

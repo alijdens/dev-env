@@ -14,6 +14,7 @@ DEMO = {
     "docs/guide.md": "# Guide\n",
     "skills/demo-skill/SKILL.md": "Read {{AI_WORKFLOW_DOCS_DIR}}/demo/guide.md\n",
     "bin/demo": "#!/bin/sh\n",
+    "lib/demo_pkg/__init__.py": "VERSION = 1\n",
     "plugins/claude-code/demo-plugin/.claude-plugin/plugin.json": '{ "name": "demo-plugin" }\n',
 }
 
@@ -45,6 +46,8 @@ def setup(tmp_path):
     git("commit", "-q", "-m", "init", cwd=repo)
     home = tmp_path / "home"
     env = {**os.environ, "AI_WORKFLOW_HOME": str(home), "SHELL": "/bin/bash"}
+    # One set outside would have every test, and parallel workers, render into the same directory.
+    env.pop("AI_WORKFLOW_RENDERED_DIR", None)
     return wf, home, env
 
 
@@ -65,6 +68,7 @@ def test_tools_see_only_the_rendered_copy(setup):
     skill = (rendered / "skills/demo-skill/SKILL.md").read_text()
     assert f"{rendered}/docs/demo/guide.md" in skill and "{{AI_WORKFLOW_DOCS_DIR}}" not in skill
     assert (rendered / "docs/demo/guide.md").is_file() and (rendered / "docs/pull-requests.md").is_file()
+    assert (rendered / "lib/demo_pkg/__init__.py").read_text() == DEMO["lib/demo_pkg/__init__.py"]
     assert not (home / ".codex").exists()
     # The rc wiring: bin/ on PATH and the core shell snippets loaded.
     shell = sh("bash", "--norc", "-c", f'. "{home}/.bashrc" && command -v demo && type git', cwd=home)
@@ -76,20 +80,27 @@ def test_refresh_only_follows_the_default_branch(setup):
     install(wf, env, "claude")
     demo = wf / ".rendered/bin/demo"
     before = demo.read_text()
+    lib = wf / ".rendered/lib/demo_pkg/__init__.py"
+    lib_before = lib.read_text()
 
     git("switch", "-q", "-c", "feature", cwd=wf)
     (wf / "features/demo/bin/demo").write_text(before + "# feature\n")
+    (wf / "features/demo/lib/demo_pkg/__init__.py").write_text("VERSION = 2\n")
+    assert lib.read_text() == lib_before  # a copy, not a link to the working tree
     shutil.rmtree(wf / "features/demo/skills/demo-skill")
     git("commit", "-q", "-am", "feature work", cwd=wf)
     install(wf, env, "--refresh")
     assert demo.read_text() == before and (home / ".claude/skills/demo-skill").exists()
+    assert lib.read_text() == lib_before
 
     install(wf, env, "claude")  # explicit: renders what is checked out
     assert demo.read_text().endswith("# feature\n") and not (home / ".claude/skills/demo-skill").exists()
+    assert lib.read_text() == "VERSION = 2\n"
 
     git("switch", "-q", "main", cwd=wf)
     install(wf, env, "--refresh")
     assert demo.read_text() == before and (home / ".claude/skills/demo-skill").exists()
+    assert lib.read_text() == lib_before
 
 
 def test_features_install_and_uninstall_as_a_unit(setup):
@@ -98,7 +109,7 @@ def test_features_install_and_uninstall_as_a_unit(setup):
     rendered = wf / ".rendered"
 
     install(wf, env, "--features", "none", "claude")
-    for part in ["skills/demo-skill", "plugins/claude-code/demo-plugin", "bin/demo", "docs/demo"]:
+    for part in ["skills/demo-skill", "plugins/claude-code/demo-plugin", "bin/demo", "lib/demo_pkg", "docs/demo"]:
         assert not (rendered / part).exists()
     assert sorted(p.name for p in (home / ".claude/skills").iterdir()) == ["pending-items", "redact-secrets"]
     assert (rendered / "bin/pull-pr-description").is_file()
@@ -130,6 +141,7 @@ def test_a_feature_missing_from_the_checkout_stays_selected(setup):
 
 @pytest.mark.parametrize("files, error", [
     (["features/extra/bin/demo"], "another feature already provides bin/demo"),
+    (["features/extra/lib/demo_pkg/other.py"], "another feature already provides lib/demo_pkg"),
     (["features/extra/plugins/claude-code/demo-skill/README.md"], "a skill has the same name"),
     (["features/core/docs/extra/a.md", "features/extra/docs/b.md"], "core already provides docs/extra"),
 ])
@@ -147,6 +159,19 @@ def test_a_name_clash_between_features_keeps_the_installed_copy(setup, files, er
     assert (wf / ".rendered/bin/demo").read_text() == demo
     assert (wf / ".rendered/features").read_text() == "demo\n"
     assert not (wf / ".rendered.new").exists()
+
+
+def test_bytecode_caches_are_not_rendered_and_do_not_clash(setup):
+    wf, home, env = setup
+    for cache in ["core/bin", "core/lib", "demo/bin", "demo/lib", "demo/lib/demo_pkg", "demo/lib/demo_pkg/sub"]:
+        (wf / "features" / cache / "__pycache__").mkdir(parents=True)
+        (wf / "features" / cache / "__pycache__/mod.cpython-312.pyc").write_text("x\n")
+
+    install(wf, env, "claude")
+    install(wf, env, "--refresh")
+    rendered = wf / ".rendered"
+    assert (rendered / "bin/demo").is_file() and (rendered / "lib/demo_pkg/__init__.py").is_file()
+    assert not [*rendered.glob("bin/**/__pycache__"), *rendered.glob("lib/**/__pycache__")]
 
 
 # MIGRATION(feature-dirs): remove with the migration code in install.sh.
