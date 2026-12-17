@@ -5,6 +5,7 @@ arch: []
 rules: []
 blocks: [blocked-run-waits-and-alerts]
 asked: 2026-12-17
+answered: 2026-12-17
 ---
 
 ## Question
@@ -40,3 +41,5 @@ What staying or ending means in each case:
 Assumed meanwhile: the PR keeps B, pinned by `test_a_named_task_in_progress_outside_the_run_ends_it_and_the_run_says_who_has_it` and `test_a_run_over_every_task_whose_only_one_left_is_skipped_for_its_needs_ends_reporting_it_as_skipped`. Another answer changes `finish_if_done` or `blocked_on`, those tests, the spec and `docs/orchestrating.md`. If B or C is chosen, the criterion in the task file needs the same rewording.
 
 ## Answer
+
+A. All five stay: a blocked run keeps alerting until the user unblocks it or explicitly stops it. A run ends only when every task in it is done or the user stops it, as the criterion says, so the task file keeps its wording. PR #90 changes `finish_if_done` and `blocked_on`, the two tests above, the spec and `docs/orchestrating.md` to match. In case 5, `--budget` stops new picks but no longer ends the run.
