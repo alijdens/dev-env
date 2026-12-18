@@ -5,6 +5,7 @@ arch: [2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
 blocks: [orchestrate-in-process-sdd]
 asked: 2026-12-18
+answered: 2026-12-18
 ---
 
 ## Question
@@ -22,3 +23,5 @@ asked: 2026-12-18
 - Meanwhile: the PR is held as a draft, with the rest of its round-1 findings fixed. With A, the only cost is a slower suite until `sdd-swappable-test-suite` lands. With B, this PR grows a change to the driver's remote traffic, which the review would have to judge as behavior, not a move.
 
 ## Answer
+
+**A: accept 2m48s here.** Drop the time criterion from `orchestrate-in-process-sdd` and keep PR #111 a move through the ports, with no change to the driver's remote traffic. The time target moves to `sdd-swappable-test-suite`, whose acceptance criteria (the default suite under 15 seconds on the fake ports) cover it. PR #111 adds a dated line to the task's Notes saying the criterion moved there.
