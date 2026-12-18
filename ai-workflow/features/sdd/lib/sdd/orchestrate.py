@@ -51,6 +51,9 @@ POLL_SECONDS = 5
 STALL_SECONDS = 30 * 60
 BUSY_STALL_SECONDS = 2 * 60 * 60  # the same while a command the agent started runs: a check suite can queue behind others and print nothing for long
 BLOCKED_ALERT_SECONDS = 30 * 60  # a blocked run alerts again after this long with nothing moving
+# Headless `claude -p` stops background subagents 10m after the parent's last turn without waking the parent;
+# 40m covers long migration/test subagents (observed up to ~26m) while keeping a backstop cap.
+BG_WAIT_CEILING_MS = 40 * 60 * 1000
 ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
 MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
 REPLAN_LIMIT = 3
@@ -180,7 +183,10 @@ class ClaudeRunner:
     def __init__(self, command="claude", run=None):
         self.command = shlex.split(command)
         self.procs = {}
-        self.env = {**os.environ, "SDD_RUN": run_id(run)} if run else None
+        env = {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": str(BG_WAIT_CEILING_MS), **os.environ}
+        if run:
+            env["SDD_RUN"] = run_id(run)
+        self.env = env
 
     def start(self, prompt, cwd, log, model=None, session=None, resume=None):
         cmd = [*self.command, "-p", prompt, "--output-format", "stream-json", "--verbose"]
