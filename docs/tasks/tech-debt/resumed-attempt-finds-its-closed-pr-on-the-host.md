@@ -9,7 +9,7 @@ spec: [sdd-orchestrate]
 
 ## Goal
 
-`dropped-task-work-kept-and-resumed` asks that a worker resuming a branch whose PR was closed unmerged be told that PR's number. The driver (`resume_lines` in `ai-workflow/features/sdd/bin/sdd-orchestrate`) takes the number only from this machine's run records (the `kept` record, else the task's `pr`), because the host interface has no verb that lists closed PRs: `pr-find` (`docs/hosting.md`) prints only open ones. A branch pushed from another machine, or by a run whose state is gone, resumes with no PR line, so the worker opens a new PR without knowing the old one and its reviews. Found in the round-1 review of PR #86 (finding 5).
+`dropped-task-work-kept-and-resumed` asks that a worker resuming a branch whose PR was closed unmerged be told that PR's number. The driver (`resume_lines` in `ai-workflow/features/sdd/lib/sdd/orchestrate.py`) takes the number only from this machine's run records (the `kept` record, else the task's `pr`), because the host interface has no verb that lists closed PRs: `pr-find` (`docs/hosting.md`) prints only open ones. A branch pushed from another machine, or by a run whose state is gone, resumes with no PR line, so the worker opens a new PR without knowing the old one and its reviews. Found in the round-1 review of PR #86 (finding 5).
 
 ## Acceptance criteria
 

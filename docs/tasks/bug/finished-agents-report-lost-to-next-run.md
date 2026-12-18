@@ -21,4 +21,4 @@ Found on 2026-12-17 with a probe while fixing PR #93's review: the first run's f
 
 ## Notes
 
-- `Driver.unapplied` (`ai-workflow/features/sdd/bin/sdd-orchestrate`) already parses that report, only to tell whether the agent did its step. `reap` and the `handle_*` methods are what a resumed run applies it with.
+- `Driver.unapplied` (`ai-workflow/features/sdd/lib/sdd/orchestrate.py`) already parses that report, only to tell whether the agent did its step. `reap` and the `handle_*` methods are what a resumed run applies it with.

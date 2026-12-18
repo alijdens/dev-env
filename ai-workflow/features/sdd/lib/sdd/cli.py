@@ -46,6 +46,7 @@ from .errors import EXIT_UNREACHABLE, Error, Unreachable
 from .ops.common import HERE, latest_main, on_main
 from .ops.hosting import HOST_VERBS, verb_usage
 from .ops.planning import LINKS, SET_KINDS
+from .ops.queries import format_escalations
 from .ops.review import ROUND_KEYS
 from .ops.settings import MERGE_METHODS, MODEL_SLOTS, PUSH_DROPPED, host_config
 from .ports import HOSTS, GitVcs
@@ -296,9 +297,7 @@ def round_text(step, out, err):
 
 
 def escalations_text(e, out, err):
-    n, escalated = e["light"], e["escalated"]
-    write_lines(out, [f"light: {n} done, {len(escalated)} escalated ({int(100 * len(escalated) / n + 0.5) if n else 0}%)",
-                      *("\t".join([x["slug"], x["round"], x["title"]]) for x in escalated)])
+    write_lines(out, format_escalations(e))
 
 
 def cost_text(c, out, err):

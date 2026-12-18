@@ -53,9 +53,9 @@ Follow-ups and shortcuts found along the way become tech-debt tasks. Ideas worth
 
 - `skills/sdd-*` — the skills above. They hold only triggers and skill-specific instructions and point to `docs/` (rendered as `docs/sdd/`) for the shared ones.
 - `docs/` — the agent-facing workflow docs. They reference core's docs (`../planning.md`, `../pull-requests.md`, ...), which are always installed. In an orchestrated run, `dispatch.md` is the contract between the driver and its agents and `role-*.md` what each agent reads first.
-- `bin/sdd` — the CLI the skills and docs drive: an entrypoint for the `sdd` package in `lib/sdd/` (`ops/` what the commands do, `cli.py` their command line, `project.py` the task data, `ports.py` all git and `gh` calls).
-- `bin/sdd-orchestrate` — the driver of orchestrated runs (`sdd orchestrate`), with its progress page.
+- `bin/sdd` — the CLI the skills and docs drive: an entrypoint for the `sdd` package in `lib/sdd/` (`ops/` what the commands do, `cli.py` their command line, `project.py` the task data, `ports.py` all git and `gh` calls and a run's own state).
+- `bin/sdd-orchestrate` — the driver of orchestrated runs (`sdd orchestrate`), with its progress page: an entrypoint for `lib/sdd/orchestrate.py` (the driver, which calls `sdd.ops` in process) and `orchestrate_cli.py` (its command line).
 - `plugins/claude-code/sdd-decisions` — a Claude Code band with the open questions and the decision holding up the most work ([README](plugins/claude-code/sdd-decisions/README.md)).
-- `tests/` — pytest suites for `sdd` (run in process through `sdd.cli.invoke`, with a few tests of the executable) and `bin/sdd-orchestrate`, against throwaway git repos and bare remotes.
+- `tests/` — pytest suites for `sdd` (run in process through `sdd.cli.invoke`, with a few tests of the executable) and the orchestrator (in process too, but for a few tests of `bin/sdd-orchestrate`), against throwaway git repos and bare remotes.
 
 Why the workflow is the way it is lives in this repo's own task data, at `docs/` in the repo root: the ADRs on how it is built, the business rules it follows, and a spec per part (`sdd-records`, `sdd-planning`, `sdd-review`, `sdd-orchestrate`) with the cases that shaped it. They are for developing the workflow, not for its users: nothing installed (`docs/`, `skills/`, `bin/` and its comments) cites or links them, and an installed doc states what it needs from one in its own words.

@@ -1,9 +1,11 @@
-"""The boundaries sdd reaches version control, the data's files and the hosting service through, and their real adapters.
+"""The boundaries sdd reaches version control, the data's files, the hosting service and an orchestrated run's state
+through, and their real adapters.
 
-Everything else in the package goes through a `Vcs` and a `Host`, so in-memory ones can stand in for git and GitHub
-(adr: 2026-12-17-ports-and-dst-for-sdd-testing). Only this module runs `git` or `gh`.
+Everything else in the package goes through a `Vcs`, a `Host` and a `Store`, so in-memory ones can stand in for git,
+GitHub and the run's files (adr: 2026-12-17-ports-and-dst-for-sdd-testing). Only this module runs `git` or `gh`.
 """
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -17,11 +19,12 @@ from .errors import REF_LOCK_RE, Error, Unreachable, on_network, retry_seconds
 
 
 class VcsError(Error):
-    """A version control command that failed; `detail` is what it printed, without the command."""
+    """A version control command that failed; `detail` is what it printed, without the command, and `cmd` the command."""
 
-    def __init__(self, message, detail=""):
+    def __init__(self, message, detail="", cmd=None):
         super().__init__(message)
         self.detail = detail
+        self.cmd = cmd or ["git"]
 
 
 @runtime_checkable
@@ -61,6 +64,8 @@ class Vcs(Protocol):
 
     def toplevel(self) -> str:
         """Raises `Error` outside a repo."""
+    def git_common_dir(self) -> str:
+        """The git directory the repo's worktrees share; raises `Error` outside a repo."""
     def git_path(self, name) -> str:
         """Where `name` lives in this worktree's own git directory."""
     def local_config(self, key) -> "str | None":
@@ -83,39 +88,74 @@ class Vcs(Protocol):
     def rev_list(self, revs, first_parent=False) -> list[str]: ...
     def rev_list_count(self, revs, path) -> int: ...
     def parents(self, commit) -> list[str]: ...
+    def log(self, rev, fmt="%H", exclude=(), not_on_remote=None, limit=None, path=None) -> list[str]:
+        """A line per commit of `rev`, newest first, in git's `--format` `fmt`: without the commits of `exclude`, nor, with
+        `not_on_remote`, those any of that remote's branches has; at most `limit`; only those changing `path` when given."""
     def merge_tree(self, ours, theirs) -> "tuple[str | None, list[str]]":
         """The tree git merges the two to on its own, and the paths in conflict; no tree when git can't tell."""
     def hash_object(self, path) -> str: ...
     def diff_numstat(self, old, new) -> list[tuple[str, str, str]]:
         """(added, deleted, path) per file, a rename as a delete plus an add; "-" for a binary file's counts."""
-    def diff_names(self, old, new, *pathspecs, added=False, renames=False, quoted=False) -> list[str]:
-        """`added`: only the files that are new. `renames`: a renamed file isn't. `quoted`: unusual names as git prints them."""
+    def diff_names(self, old, new, *pathspecs, added=False, modified=False, renames=False, quoted=False) -> list[str]:
+        """`added`, `modified`: only the files that are new, or changed in place. `renames`: a renamed file isn't.
+        `quoted`: unusual names as git prints them."""
+    def diff_quiet(self, old, new, *pathspecs) -> bool:
+        """Whether the two commits have the same files under `pathspecs`."""
     def check_attr(self, attr, paths, source) -> "dict[str, str] | None":
         """The attribute of each path as the commit `source` has it; None when git can't read a commit's."""
     def grep(self, pattern, *pathspecs) -> list[tuple[str, int, str]]:
         """(path, line number, line) of the text files matching an extended regex, untracked ones included, ignored ones not."""
-    def status_porcelain(self, path=None) -> str: ...
+    def status_porcelain(self, path=None, untracked=None) -> str:
+        """`untracked`: "all" names each untracked file, "no" none; otherwise as git does by default."""
     def changed_files(self, path) -> list[tuple[str, str]]:
         """Uncommitted changes under `path` as (status, path), one per file, a rename as a delete plus an add."""
+    def for_each_ref(self, prefix) -> list[tuple[str, str]]:
+        """(ref, commit) of the local refs under `prefix`."""
+    def worktree_list(self) -> "list[tuple[str, str | None]]":
+        """(path, the ref it has checked out, None for a detached HEAD) of each worktree of the repo, its main one first."""
+
+    # The remote.
+
+    def ls_remote(self, remote, *patterns, retry=True) -> list[tuple[str, str]]:
+        """(commit, ref) of the remote's refs matching `patterns`. Without `retry`, one attempt, whose failure is a plain
+        `VcsError` whatever its cause."""
 
     # Changes to the repo.
 
-    def fetch(self, remote, *refs, retry=True) -> None:
-        """Without `retry`, one attempt, whose failure is a plain `VcsError` whatever its cause."""
-    def push(self, remote, refspec) -> None: ...
+    def fetch(self, remote, *refs, retry=True, fetch_head=True) -> None:
+        """Without `retry`, one attempt, whose failure is a plain `VcsError` whatever its cause. Without `fetch_head`,
+        FETCH_HEAD stays as it was: another fetch in the repo may be reading it."""
+    def push(self, remote, refspec, lease=None, retry=True) -> None:
+        """`lease`: (ref, commit), and the push lands only while the remote's ref is at that commit. Without `retry`, as
+        for `fetch`."""
     def delete_remote_branch(self, remote, branch) -> None:
         """Best effort: one that is gone already, or a remote out of reach, is no failure."""
-    def worktree_add(self, path, rev) -> None:
-        """Detached."""
-    def worktree_remove(self, path) -> None:
-        """Best effort, whatever the worktree holds."""
-    def commit_all(self, message, path) -> None:
-        """Commits every change under `path`."""
+    def worktree_add(self, path, rev=None, branch=None) -> None:
+        """Detached at `rev`; with `branch`, on it: made to point at `rev` when given, else as it is."""
+    def worktree_remove(self, path, force=True) -> None:
+        """With `force`, best effort, whatever the worktree holds; without, refused for one with changes."""
+    def worktree_prune(self) -> None:
+        """Forgets the worktrees whose directory is gone."""
+    def commit_all(self, message, path, verify=True) -> None:
+        """Commits every change under `path`; without `verify`, the repo's commit hooks don't run."""
     def checkout_paths(self, rev, *paths) -> None: ...
     def rm_cached(self, path) -> None:
         """Best effort."""
     def merge_ff_only(self, rev) -> None: ...
-    def switch_create(self, branch, start) -> None: ...
+    def switch_create(self, branch, start=None, force=False) -> None:
+        """A new branch at `start` (HEAD when not given) checked out; with `force`, one that exists is moved there."""
+    def branch_force(self, branch, rev) -> None:
+        """The branch made to point at `rev`, created if need be."""
+    def branch_delete(self, branch) -> None:
+        """Best effort, whatever the branch holds."""
+    def reset_hard(self, rev="HEAD") -> None: ...
+    def clean(self, path) -> None:
+        """Deletes the untracked files under `path`."""
+    def mktree(self) -> str:
+        """The empty tree."""
+    def commit_tree(self, tree, message) -> str:
+        """A new commit of `tree` without parents, on no branch."""
+    def update_ref(self, ref, commit) -> None: ...
 
 
 class GitVcs:
@@ -134,12 +174,14 @@ class GitVcs:
     def _at(self, path):
         return os.path.join(self.path, path)
 
-    def _run(self, *args):
-        return subprocess.run(["git", *args], cwd=self.path, capture_output=True, text=True)
+    def _run(self, *args, input=None):
+        # No stdin of the caller's: a command that reads it (mktree) would wait on a terminal.
+        return subprocess.run(["git", *args], cwd=self.path, capture_output=True, text=True, input=input,
+                              stdin=None if input is not None else subprocess.DEVNULL)
 
     def _checked(self, args, r):
         if r.returncode != 0:
-            raise VcsError(f"git {' '.join(args)} failed:\n{r.stderr.strip()}", r.stderr.strip())
+            raise VcsError(f"git {' '.join(args)} failed:\n{r.stderr.strip()}", r.stderr.strip(), ["git", *args])
         return r.stdout
 
     def _git(self, *args):
@@ -235,6 +277,10 @@ class GitVcs:
             self._toplevel, self._common_dir = r.stdout.splitlines()
         return self._toplevel
 
+    def git_common_dir(self):
+        self.toplevel()
+        return self._common_dir
+
     def git_path(self, name):
         return self._git("rev-parse", "--path-format=absolute", "--git-path", name).strip()
 
@@ -282,6 +328,12 @@ class GitVcs:
     def parents(self, commit):
         return self._git("rev-list", "--parents", "-n", "1", commit).split()[1:]
 
+    def log(self, rev, fmt="%H", exclude=(), not_on_remote=None, limit=None, path=None):
+        args = ["log", f"--format={fmt}", *([f"-{limit}"] if limit else []), rev]
+        if exclude or not_on_remote:
+            args += ["--not", *exclude, *([f"--remotes={not_on_remote}"] if not_on_remote else [])]
+        return self._git(*args, *(["--", path] if path else [])).splitlines()
+
     def merge_tree(self, ours, theirs):
         r = self._run("merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", ours, theirs)  # git 2.38 on
         if r.returncode not in (0, 1):
@@ -296,10 +348,18 @@ class GitVcs:
         entries = self._git("diff", "--no-renames", "--numstat", "-z", old, new).split("\0")
         return [tuple(e.split("\t", 2)) for e in entries if e]
 
-    def diff_names(self, old, new, *pathspecs, added=False, renames=False, quoted=False):
-        out = self._git("diff", "--name-only", *([] if renames else ["--no-renames"]), *(["--diff-filter=A"] if added else []),
+    def diff_names(self, old, new, *pathspecs, added=False, modified=False, renames=False, quoted=False):
+        kinds = ("A" if added else "") + ("M" if modified else "")
+        out = self._git("diff", "--name-only", *([] if renames else ["--no-renames"]), *([f"--diff-filter={kinds}"] if kinds else []),
                         *([] if quoted else ["-z"]), old, new, *(["--", *pathspecs] if pathspecs else []))
         return [p for p in (out.splitlines() if quoted else out.split("\0")) if p]
+
+    def diff_quiet(self, old, new, *pathspecs):
+        args = ("diff", "--quiet", old, new, *(["--", *pathspecs] if pathspecs else []))
+        r = self._run(*args)
+        if r.returncode > 1:
+            self._checked(args, r)
+        return r.returncode == 0
 
     def check_attr(self, attr, paths, source):
         r = self._run("check-attr", "-z", f"--source={source}", attr, "--", *paths)
@@ -315,37 +375,69 @@ class GitVcs:
         matches = (re.match(r"^(.*?):(\d+):(.*)$", line) for line in r.stdout.splitlines())
         return [(m.group(1), int(m.group(2)), m.group(3)) for m in matches if m]
 
-    def status_porcelain(self, path=None):
-        return self._git("status", "--porcelain", *(["--", path] if path is not None else []))
+    def status_porcelain(self, path=None, untracked=None):
+        return self._git("status", "--porcelain", *([f"--untracked-files={untracked}"] if untracked else []),
+                         *(["--", path] if path is not None else []))
 
     def changed_files(self, path):
         out = self._git("status", "--porcelain=v1", "-uall", "--no-renames", "-z", "--", path)
         return [(e[:2], e[3:]) for e in out.split("\0") if e]
 
-    def fetch(self, remote, *refs, retry=True):
-        args = ("fetch", "-q", remote, *refs)
+    def for_each_ref(self, prefix):
+        return [tuple(line.split(" ", 1)) for line in self._git("for-each-ref", "--format=%(refname) %(objectname)", prefix).splitlines()]
+
+    def worktree_list(self):
+        found = []
+        for block in self._git("worktree", "list", "--porcelain").split("\n\n"):
+            fields = dict(line.partition(" ")[::2] for line in block.splitlines())
+            if "worktree" in fields:
+                found.append((fields["worktree"], fields.get("branch")))
+        return found
+
+    def ls_remote(self, remote, *patterns, retry=True):
+        args = ("ls-remote", remote, *patterns)
+        out = self._net(*args) if retry else self._git(*args)
+        return [tuple(line.split("\t", 1)) for line in out.splitlines() if "\t" in line]
+
+    def fetch(self, remote, *refs, retry=True, fetch_head=True):
+        args = ("fetch", "-q", *([] if fetch_head else ["--no-write-fetch-head"]), remote, *refs)
         if retry:
             self._net(*args, passing=REF_LOCK_RE)
         else:
             self._git(*args)
 
-    def push(self, remote, refspec):
+    def push(self, remote, refspec, lease=None, retry=True):
+        args = ("push", *([f"--force-with-lease={lease[0]}:{lease[1]}"] if lease else []), remote, refspec)
         # Only the network is tried again: a push the remote turns back over a ref lost a race for it (a claim), and
         # trying again can't win it.
-        self._net("push", remote, refspec)
+        if retry:
+            self._net(*args)
+        else:
+            self._git(*args)
 
     def delete_remote_branch(self, remote, branch):
         self._run("push", "-q", remote, "--delete", branch)
 
-    def worktree_add(self, path, rev):
-        self._git("worktree", "add", "--detach", "-q", path, rev)
+    def worktree_add(self, path, rev=None, branch=None):
+        if branch is None:
+            self._git("worktree", "add", "--detach", "-q", path, rev)
+        elif rev is None:
+            self._git("worktree", "add", "-q", path, branch)
+        else:
+            self._git("worktree", "add", "-q", "-B", branch, path, rev)
 
-    def worktree_remove(self, path):
-        self._run("worktree", "remove", "--force", path)
+    def worktree_remove(self, path, force=True):
+        if force:
+            self._run("worktree", "remove", "--force", path)
+        else:
+            self._git("worktree", "remove", path)
 
-    def commit_all(self, message, path):
+    def worktree_prune(self):
+        self._run("worktree", "prune")
+
+    def commit_all(self, message, path, verify=True):
         self._git("add", "-A", "--", path)
-        self._git("commit", "-m", message)
+        self._git("commit", "-q", *([] if verify else ["--no-verify"]), "-m", message)
 
     def checkout_paths(self, rev, *paths):
         self._git("checkout", rev, "--", *paths)
@@ -356,8 +448,29 @@ class GitVcs:
     def merge_ff_only(self, rev):
         self._git("merge", "--ff-only", "-q", rev)
 
-    def switch_create(self, branch, start):
-        self._git("switch", "-q", "-c", branch, start)
+    def switch_create(self, branch, start=None, force=False):
+        self._git("switch", "-q", "-C" if force else "-c", branch, *([start] if start else []))
+
+    def branch_force(self, branch, rev):
+        self._git("branch", "-f", branch, rev)
+
+    def branch_delete(self, branch):
+        self._run("branch", "-D", branch)
+
+    def reset_hard(self, rev="HEAD"):
+        self._git("reset", "-q", "--hard", rev)
+
+    def clean(self, path):
+        self._git("clean", "-fdq", "--", path)
+
+    def mktree(self):
+        return self._checked(("mktree",), self._run("mktree", input="")).strip()
+
+    def commit_tree(self, tree, message):
+        return self._git("commit-tree", tree, "-m", message).strip()
+
+    def update_ref(self, ref, commit):
+        self._git("update-ref", ref, commit)
 
 
 # --- the hosting service -------------------------------------------------------------------
@@ -489,3 +602,130 @@ class GitHubHost:
 
 # The hosting services the workflow works with: `sdd-host: <name>` picks one. A new host is a class like GitHubHost.
 HOSTS = {"github": GitHubHost}
+
+
+# --- an orchestrated run's state -----------------------------------------------------------
+
+
+@runtime_checkable
+class Store(Protocol):
+    """What an orchestrated run keeps of its own (adr: 2026-12-17-ports-and-dst-for-sdd-testing): JSON files (`run.json`,
+    the driver's; `control.json`, what the commands ask of it; `status.json`), text files (`report.md`) and its agents'
+    logs, under its name, next to the other runs of the repo."""
+
+    dir: str
+    name: str
+
+    def locked(self) -> contextlib.AbstractContextManager:
+        """Held by one process at a time: what reads and writes `control.json` from several."""
+    def read(self, name, default=None):
+        """A JSON file's data, `default` when there is none."""
+    def write(self, name, data) -> None:
+        """At once: a reader never sees half of it."""
+    def read_text(self, name) -> "str | None": ...
+    def write_text(self, name, text) -> None: ...
+    def mtime(self, name) -> "float | None":
+        """When the file last changed, None when there is none."""
+    def control(self) -> dict: ...
+    def update_control(self, fn) -> None:
+        """Calls `fn` on `control.json`'s data, under the lock, and saves it."""
+    def agent_log_path(self, name) -> str:
+        """Where the agent log `name` goes: what an agent writes to, and what the run records of it."""
+    def agent_log_size(self, path) -> "int | None":
+        """The size of an agent log `agent_log_path` gave, None when there is none."""
+    def sibling_runs(self) -> "list[tuple[str | None, dict]]":
+        """(name, `run.json` data) of each run of the repo, this one included, the one started or resumed last at the end.
+        A run from before runs had names has None for one."""
+
+
+class FileStore:
+    """A run's state in a directory of its own, under the one with all the repo's runs (the git common dir's
+    `sdd-orchestrate`), files written whole through a rename and `control.json` changed under an `flock`."""
+
+    def __init__(self, path):
+        self.dir = path
+        self.name = os.path.basename(path.rstrip(os.sep))
+        os.makedirs(os.path.join(path, "agents"), exist_ok=True)
+
+    def file(self, name):
+        return os.path.join(self.dir, name)
+
+    @contextlib.contextmanager
+    def locked(self):
+        with open(self.file("lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def read(self, name, default=None):
+        try:
+            with open(self.file(name)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+
+    def write(self, name, data):
+        tmp = self.file(name + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, self.file(name))
+
+    def read_text(self, name):
+        try:
+            with open(self.file(name), errors="replace") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def write_text(self, name, text):
+        with open(self.file(name), "w") as f:
+            f.write(text)
+
+    def mtime(self, name):
+        try:
+            return os.path.getmtime(self.file(name))
+        except FileNotFoundError:
+            return None
+
+    def control(self):
+        with self.locked():
+            return self.read("control.json", {}) or {}
+
+    def update_control(self, fn):
+        with self.locked():
+            data = self.read("control.json", {}) or {}
+            fn(data)
+            self.write("control.json", data)
+
+    def agent_log_path(self, name):
+        return os.path.join(self.dir, "agents", name)
+
+    def agent_log_size(self, path):
+        try:
+            return os.path.getsize(path)
+        except FileNotFoundError:
+            return None
+
+    def sibling_runs(self):
+        return run_states(os.path.dirname(self.dir.rstrip(os.sep)))
+
+
+def run_names(base):
+    """The names of the runs with state in `base`, the one started or resumed last at the end."""
+    found = []
+    with contextlib.suppress(FileNotFoundError):
+        for name in os.listdir(base):
+            path = os.path.join(base, name, "run.json")
+            if os.path.isfile(path):
+                found.append((os.path.getmtime(path), name))
+    return [name for _, name in sorted(found)]
+
+
+def run_states(base):
+    """(name, `run.json` data) of each run with state in `base`, as `Store.sibling_runs` gives them. A run started before
+    runs had names keeps its state directly in `base`, so no command reaches it."""
+    found = []
+    for name in [None, *run_names(base)]:
+        with contextlib.suppress(FileNotFoundError, ValueError):
+            with open(os.path.join(base, name or "", "run.json")) as f:
+                found.append((name, json.load(f) or {}))
+    return found

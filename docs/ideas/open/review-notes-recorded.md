@@ -21,7 +21,7 @@ Open points: who records them (reviewers are read-only, so the fix worker, the o
 
 - Raised in `sdd-orchestrate-merges-with-known-low-findings.md` (turnos, runs `account-lists-as-rows-2`/`-3`, 2026-12-02), section "Related": PRs merged with known low findings left only as report notes; the fix for those (every low fixed or recorded as a task before merge) left these two kinds as they were.
 - Where notes come from: `ai-workflow/features/sdd/docs/reviewing.md`, "Report", the **Notes** paragraph (observations and planning findings that aren't findings); `role-review.md`, Handback, `note=` lines.
-- Where they end: `bin/sdd-orchestrate`, `handle_review` appends `note=` lines to the task's report, and `keep_for_report` keeps `note` from other agents; `report.md` is the only place they surface (`orchestrating.md`, the report paragraph).
+- Where they end: `lib/sdd/orchestrate.py`, `handle_review` appends `note=` lines to the task's report, and `keep_for_report` keeps `note` from other agents; `report.md` is the only place they surface (`orchestrating.md`, the report paragraph).
 - The rule this would extend: `role-fix.md`, step 1, an out-of-scope finding that names a real problem needs a task the decision names, which `role-rereview.md` and the judge check.
 
 ## Outcome
