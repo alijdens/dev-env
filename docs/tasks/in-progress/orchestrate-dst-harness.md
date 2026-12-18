@@ -6,6 +6,7 @@ arch: [2026-12-17-ports-and-dst-for-sdd-testing, 2026-11-28-a-deterministic-driv
 rules: []
 spec: [sdd-library-and-dst]
 uses: [sdd-orchestrate]
+claimed: 2026-12-18T16:06:53-03:00 axel.lijdens@gmail.com 877342 run=axel-Precision-5570:orchestrate-dst-harness
 ---
 
 ## Goal
