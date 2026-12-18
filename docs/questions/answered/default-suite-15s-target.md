@@ -1,10 +1,11 @@
 ---
 title: The default suite can't run in under 15s within sdd-swappable-test-suite: what target holds?
-tasks: [sdd-swappable-test-suite]
+tasks: [sdd-swappable-test-suite, default-suite-under-15s]
 arch: [2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
 blocks: [sdd-swappable-test-suite]
 asked: 2026-12-18
+answered: 2026-12-18
 ---
 
 ## Question
@@ -26,3 +27,5 @@ Measured on the PR's branch, on a machine other sessions loaded at the same time
 Assumed meanwhile: the PR delivers the migration and the rest of the criteria as written (both `--real-vcs` and `SDD_TEST_VCS=git` pass), with this criterion unmet; if the answer is B, the speed work comes on top of it.
 
 ## Answer
+
+**Accept for now.** PR #117 stands as it is: its "under 15 seconds" criterion is dropped from `sdd-swappable-test-suite`, with a dated line in the task's Notes saying it moved to the tech-debt task `default-suite-under-15s`. That task brings the whole default suite under 15 seconds with `-n 8`, starting with `core/tests/test_secrets.py`, which holds the floor of a parallel run, and the slowest sdd files. Speeding up the secrets tests alone wouldn't get there: the sdd suite took 16s with `-n 8` by itself.
