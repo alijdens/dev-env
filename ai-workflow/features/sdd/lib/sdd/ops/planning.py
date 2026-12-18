@@ -66,7 +66,6 @@ def accept(proj, names):
     """Marks proposed ADRs and business rules accepted once the plan is agreed; from then on `validate` flags changes to
     their body, which the user agrees to."""
     records = proj.all_records()
-    notes = []
     for name in names:
         a = records.get(name)
         if not a:
@@ -75,7 +74,9 @@ def accept(proj, names):
             raise Error(f"{a.path} has no frontmatter to record the status in")
         if a.meta.get("status") != "proposed":
             raise Error(f"{name} is {a.meta.get('status')}, not proposed")
-        proj.set_meta(a.path, "status", "accepted")
+    notes = []
+    for name in names:
+        proj.set_meta(records[name].path, "status", "accepted")
         notes.append(f"accepted {name}")
     return Outcome(tuple(notes))
 

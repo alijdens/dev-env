@@ -389,6 +389,19 @@ def test_accept_marks_proposed_records_accepted(repo, kind):
     assert "unknown architecture decision or business rule" in fails("accept", "nope", cwd=repo)
 
 
+@each_kind
+def test_accept_changes_nothing_when_a_name_fails(repo, kind):
+    good = record(repo, kind, "store", "--title", "Store")
+    done = record(repo, kind, "keys", "--title", "Keys")
+    run("accept", done, cwd=repo)
+    (repo / f"docs/{kind.dir}/old.md").write_text("# Old\n")
+    path = repo / f"docs/{kind.dir}/{good}.md"
+    before = path.read_text()
+    for bad in ("nope", done, "old"):
+        assert bad in fails("accept", good, bad, cwd=repo)
+        assert path.read_text() == before
+
+
 def test_dep_edits_frontmatter_and_rejects_cycles(repo):
     run("new", "a", "--title", "A", cwd=repo)
     run("new", "b", "--title", "B", "--after", "a", cwd=repo)
