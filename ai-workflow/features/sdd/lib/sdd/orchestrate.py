@@ -1835,6 +1835,7 @@ class Driver:
         pending = self.run.setdefault("withdrawals", [])
         try:
             self.cancel_merge(pr)
+            merged = pr in pending and self.pr_merged({"pr": pr})  # the host may have landed it during the outage
         except errors.Unreachable as e:
             self.unreachable(e)
             if pr not in pending:
@@ -1844,7 +1845,8 @@ class Driver:
             return
         if pr in pending:
             pending.remove(pr)
-            self.notice(f"PR #{pr}: its merge is withdrawn")
+            self.notice(f"PR #{pr}: it merged before its merge could be withdrawn: check what landed" if merged
+                        else f"PR #{pr}: its merge is withdrawn", blocking=merged)
 
     def moved_past_approved(self, slug, t, approved, head):
         """The host merges the head it has, so a commit pushed past the reviewed or decided one would land unseen:

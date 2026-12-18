@@ -4989,6 +4989,19 @@ def test_a_merge_the_host_is_out_of_reach_to_withdraw_is_withdrawn_later_and_the
     assert world.requested() == []
 
 
+def test_a_merge_that_lands_before_it_can_be_withdrawn_is_reported_for_the_user_to_check(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    commit_aside(d.worktree("a"), "after the merge was asked")
+    push_head(d.worktree("a"))
+    world.fake.outage("pr_cancel_merge")
+    d.tick()
+    world.fake.settle()
+    world.fake.restore()
+    d.tick()
+    said = [(n["text"], n["blocking"]) for n in d.run["notices"] if n["text"].startswith("PR #1:")]
+    assert said[-1] == ("PR #1: it merged before its merge could be withdrawn: check what landed", True)
+
+
 def test_stopping_a_run_keeps_the_merge_the_host_holds(world, monkeypatch):
     d = merging(world, monkeypatch)
     d.store.update_control(lambda c: c.update(stop=True))
