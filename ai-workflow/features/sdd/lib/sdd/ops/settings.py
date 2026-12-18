@@ -120,29 +120,29 @@ def format_section(url, path, host_lines=()):
     )
 
 
-def hosting_lines(content, args=None):
+def hosting_lines(content, host_name=None, merge_method=None, auto_merge=None, models=None, review_area=(), push_dropped=None):
     """The `sdd-host:`, `sdd-merge:`, `sdd-models:`, `sdd-review-areas:` and `sdd-push-dropped:` lines of the section: what
-    `sdd init`'s flags say, else what it has now."""
-    given = {k: getattr(args, k, None) for k in ("host", "merge_method", "auto_merge", "review_area", "push_dropped")}
+    `sdd init`'s flags say, else what it has now. `models` maps a slot to its model, or to `none` to drop it."""
     current = PUSH_DROPPED_RE.search(content)
-    push_dropped = given["push_dropped"] or (parse_push_dropped(current.group(1)) if current else None)
+    push_dropped = push_dropped or (parse_push_dropped(current.group(1)) if current else None)
     current = REVIEW_AREAS_RE.search(content)
     review_areas = parse_review_areas(current.group(1)) if current else []
-    if given["review_area"]:
-        review_areas = [] if given["review_area"] == ["none"] else given["review_area"]
+    if review_area:
+        review_areas = [] if list(review_area) == ["none"] else list(review_area)
     current = MODELS_RE.search(content)
-    models = parse_models(current.group(1)) if current else {}
+    set_models = parse_models(current.group(1)) if current else {}
     for slot in MODEL_SLOTS:
-        model = getattr(args, f"model_{slot}", None)
+        model = (models or {}).get(slot)
         if model == "none":
-            models.pop(slot, None)
+            set_models.pop(slot, None)
         elif model:
-            models[slot] = model
+            set_models[slot] = model
+    models = set_models
     name, merge = HOST_RE.search(content), MERGE_RE.search(content)
-    name = given["host"] or (name.group(1) if name else None)
+    name = host_name or (name.group(1) if name else None)
     method, flags = (merge.group(1), merge.group(2).split()) if merge else (None, [])
-    method = given["merge_method"] or method
-    auto = given["auto_merge"] == "yes" if given["auto_merge"] else "auto" in flags
+    method = merge_method or method
+    auto = auto_merge == "yes" if auto_merge else "auto" in flags
     lines = [f"sdd-host: {name}"] if name else []
     if method or auto:
         lines.append(f"sdd-merge: {method or 'squash'}{' auto' if auto else ''}")

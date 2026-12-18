@@ -3294,11 +3294,11 @@ def test_host_bodies_are_read_where_the_command_runs(repo, gh):
 
 def test_start_branch_waits_for_the_claim_as_long_as_the_retries_say(shared, monkeypatch):
     waits = []
-    monkeypatch.setattr(sdd.cli.time, "sleep", waits.append)
+    monkeypatch.setattr(sdd.ops.claims.time, "sleep", waits.append)
     monkeypatch.setenv("SDD_RETRY_SECONDS", "0.25,9")
     vcs = sdd.GitVcs(shared)
     with pytest.raises(sdd.Error, match="doesn't have the claim"):
-        sdd.cli.start_branch(vcs, "a", sdd.Project.open(vcs))
+        sdd.ops.start_branch(vcs, "a", sdd.Project.open(vcs))
     assert waits == [0.25, 0.25]
 
 
