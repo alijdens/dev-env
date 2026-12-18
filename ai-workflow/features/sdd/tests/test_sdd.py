@@ -639,6 +639,11 @@ def test_context_finds_the_adrs_cited_in_the_code_a_feature_touches(repo, tmp):
     matching = run("context", "--path", outside, cwd=repo).stdout.split("matching ADRs:")[1].split("matching business rules:")[0]
     assert cited in matching and other not in matching
 
+    B.write_bytes(outside.vcs, "a.py", f"# Caf\xe9\n# adr: {cited}\n".encode("latin-1"))
+    B.write_bytes(outside.vcs, "big.py", f"# adr: {other}\n".encode() + b"x" * sdd.project.CITE_MAX_BYTES)
+    matching = run("context", "--path", outside, cwd=repo).stdout.split("matching ADRs:")[1].split("matching business rules:")[0]
+    assert cited in matching and other not in matching
+
 
 def test_specs_open_with_the_sections_their_readers_need(repo):
     path = P(run("spec", "export", "--title", "Export", "--areas", "cli", "--feature", cwd=repo).stdout.strip())
@@ -2527,7 +2532,7 @@ ROUNDS = [
 ]
 
 
-def markers_of(prs,number, spec):
+def markers_of(prs, number, spec):
     ids = {"r": [], "d": []}
     for i, (kind, rnd, *rest) in enumerate(spec):
         if kind == "r":
@@ -2538,10 +2543,10 @@ def markers_of(prs,number, spec):
 
 
 @pytest.mark.parametrize("spec,expected", ROUNDS, ids=[f"row{i}" for i in range(len(ROUNDS))])
-def test_round_says_what_the_orchestrator_does_next(repo, prs,spec, expected):
+def test_round_says_what_the_orchestrator_does_next(repo, prs, spec, expected):
     run("new", "a", "--title", "A", cwd=repo)
     number = prs.pr("a", 12)
-    ids = markers_of(prs,number, spec)
+    ids = markers_of(prs, number, spec)
     out = parsed(run("round", "a", cwd=repo).stdout)
     assert out.pop("pr") == "12"
     assert out.pop("rules") == "dispatch.md"
@@ -2560,7 +2565,7 @@ def write_files(repo, files):
             path.write_text((path.read_text() if path.exists() else "") + content)
 
 
-def lows_and_final_fix(prs,repo, fixes, unfixed=0, between=None):
+def lows_and_final_fix(prs, repo,fixes, unfixed=0, between=None):
     """A review with only lows of the repo's HEAD, then (after `between()`) the decisions of a final fix that commits `fixes`."""
     number = prs.pr("a")
     reviewed = repo.vcs.rev_parse("HEAD")
@@ -2603,11 +2608,11 @@ def assert_lands(repo, fix_range, lands):
         "nothing-changed"])
 def test_round_lets_only_a_small_final_fix_land_without_a_re_review(repo, prs,fixes, unfixed, lands):
     built(repo)
-    assert_lands(repo, lows_and_final_fix(prs,repo, fixes, unfixed), lands)
+    assert_lands(repo, lows_and_final_fix(prs, repo, fixes, unfixed), lands)
 
 
 @pytest.mark.parametrize("merge, lands", [("main", True), ("main-resolved-by-hand", False), ("main-taking-one-side", False), ("a-side-branch", False)])
-def test_round_leaves_out_only_what_a_clean_merge_of_main_brought_into_a_final_fix(repo, prs,tmp, merge, lands):
+def test_round_leaves_out_only_what_a_clean_merge_of_main_brought_into_a_final_fix(repo, prs, tmp, merge, lands):
     built(repo)
     add_remote(repo, tmp / "remote.git")
     repo.vcs.switch_create("a")
@@ -2633,7 +2638,7 @@ def test_round_leaves_out_only_what_a_clean_merge_of_main_brought_into_a_final_f
         repo.vcs.switch_create("a", "a", force=True)
         B.merge(repo.vcs, merged, f"merge {merged}", resolve if conflicts else None)
 
-    assert_lands(repo, lows_and_final_fix(prs,repo, {"b.txt": "x\n"}, between=merge_in), lands)
+    assert_lands(repo, lows_and_final_fix(prs, repo, {"b.txt": "x\n"}, between=merge_in), lands)
 
 
 def test_round_sends_a_final_fix_whose_commit_it_cannot_get_to_a_re_review(repo, prs):
@@ -2655,23 +2660,23 @@ def test_round_sends_a_final_fix_on_a_rewritten_branch_to_a_re_review(repo, prs)
         write_files(repo, {"a.txt": "reviewed\n"})
         commit_all(repo, "reviewed, reworded")
 
-    assert_lands(repo, lows_and_final_fix(prs,repo, {"a.txt": "x\n"}, between=amend), False)
+    assert_lands(repo, lows_and_final_fix(prs, repo, {"a.txt": "x\n"}, between=amend), False)
 
 
 def test_round_sends_a_final_fix_to_a_re_review_when_git_cannot_read_the_attributes_of_the_reviewed_commit(repo, prs, monkeypatch):
     built(repo)
     # what Vcs.check_attr answers on a git too old for --source (test_vcs_contract pins it)
     monkeypatch.setattr(type(repo.vcs), "check_attr", lambda self, attr, paths, source: None)
-    assert_lands(repo, lows_and_final_fix(prs,repo, {"a.txt": "x\n"}), False)
+    assert_lands(repo, lows_and_final_fix(prs, repo, {"a.txt": "x\n"}), False)
 
 
-def test_round_fetches_a_final_fix_it_does_not_have(repo, prs,tmp):
+def test_round_fetches_a_final_fix_it_does_not_have(repo, prs, tmp):
     run("new", "a", "--title", "A", cwd=repo)
     (repo / "a.txt").write_text("a\n")
     commit_all(repo, "build")
     add_remote(repo, tmp / "remote.git")
     worker = other_clone(tmp, "worker")
-    fix_range = lows_and_final_fix(prs,worker, {"a.txt": "x\n"})
+    fix_range = lows_and_final_fix(prs, worker,{"a.txt": "x\n"})
     worker.vcs.push("origin", "+HEAD:refs/heads/a")
     assert parsed(run("round", "a", cwd=repo).stdout)["unreviewed"] == fix_range
 
@@ -2839,7 +2844,7 @@ def test_round_reads_only_comments_whose_first_line_is_a_marker_across_pages(rep
 
 def test_round_fails_on_what_it_cannot_read(repo, prs):
     run("new", "a", "--title", "A", cwd=repo)
-    assert "none of the git remotes" in fails("round", "a", cwd=repo)  # gh offline
+    assert "none of the git remotes" in fails("round", "a", cwd=repo)  # no remote to reach
 
     number = prs.pr("a")
     old = prs.comment(number, f"<!-- sdd-review pr={number} round=1 commit=c1 -->\n\nPosted before the counts.")
@@ -2914,7 +2919,7 @@ def test_brief_fix_too_long_to_print_goes_to_a_file_like_any_brief(repo, prs):
 def test_brief_review_adds_the_earlier_reviews_decisions_and_the_fixes_range(repo, prs):
     run("new", "a", "--title", "A", cwd=repo)
     first = run("brief", "a", "--review", cwd=repo)
-    assert "no earlier reviews read" in first.stderr  # gh offline: the first review needs nothing from the PR
+    assert "no earlier reviews read" in first.stderr  # no remote to reach: the first review needs nothing from the PR
 
     number = prs.pr("a")
     assert run("brief", "a", "--review", cwd=repo).stdout == first.stdout  # a PR with no markers yet
@@ -3046,11 +3051,16 @@ def test_invoke_uses_the_vcs_and_host_it_is_given(shared, tmp):
 def test_the_agent_section_links_where_sdd_comes_from_not_the_repo_it_is_in(tmp):
     repo = init_repo(tmp / "r")
     repo.vcs.set_local_config("remote.origin.url", "git@github.com:someone/else.git")
+    if B.world:  # no repo where sdd's code is until one is made; on real git, this checkout's
+        B.init(str(FEATURE)).set_local_config("remote.origin.url", "git@github.com:tools/dev-env.git")
     run("init", cwd=repo)
     tooling = B.vcs(str(FEATURE)).remote_url("origin") or ""
     section = (repo / "AGENTS.md").read_text()
     assert "someone/else" not in section
-    assert ("installed from https://" if tooling.startswith(("https://", "git@")) else "installed") in section
+    if B.world:
+        assert "installed from https://github.com/tools/dev-env (" in section
+    else:
+        assert ("installed from https://" if tooling.startswith(("https://", "git@")) else "installed") in section
 
 
 def test_start_branch_waits_for_the_claim_as_long_as_the_retries_say(shared, monkeypatch):

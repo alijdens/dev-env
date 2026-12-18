@@ -559,14 +559,20 @@ class FakeVcs:
             if sha is None or sha not in repo.objs or self.world.objects[sha][0] != "blob":
                 raise FileNotFoundError(f"{rev}:{path}")
             return _text(self.world.blob(sha))
+        return _text(self.read_bytes(path))
+
+    def read_bytes(self, path):
         p = self.world.follow(self._at(path))
         if p in self.world.dirs:
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), p)
         if p not in self.world.files:
             raise _not_found(p)
-        return _text(self.world.files[p].data)
+        return self.world.files[p].data
 
-    def list_files(self, *prefixes, rev=None):
+    def file_size(self, path):
+        return len(self.read_bytes(path))
+
+    def list_files(self, *prefixes, rev=None, hidden=True):
         if rev is not None:
             repo, wt = self._repo()
             flat = self._flat(repo, wt, rev)
@@ -579,17 +585,18 @@ class FakeVcs:
             if self.is_file(prefix):
                 found.append(prefix)
             if top in self.world.dirs:
-                found += self._walk(top, os.path.normpath(prefix))
+                found += self._walk(top, os.path.normpath(prefix), hidden)
         return found
 
-    def _walk(self, top, name):
+    def _walk(self, top, name, hidden):
         """os.walk's order, top down with sorted names: a directory's files, then each subdirectory."""
         under = top.rstrip("/") + "/"
         files = sorted(p[len(under):] for p in self.world.files if p.startswith(under) and "/" not in p[len(under):])
         subs = sorted(d[len(under):] for d in self.world.dirs if d.startswith(under) and "/" not in d[len(under):])
         out = [os.path.join(name, f) for f in files]
         for sub in subs:
-            out += self._walk(under + sub, os.path.normpath(os.path.join(name, sub)))
+            if hidden or not sub.startswith("."):
+                out += self._walk(under + sub, os.path.normpath(os.path.join(name, sub)), hidden)
         return out
 
     def batch_read_blobs(self, rev, paths):

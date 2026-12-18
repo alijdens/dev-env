@@ -57,6 +57,17 @@ def test_worktree_files(b):
     b.symlink(vcs, "gone", "link")
     assert vcs.lexists("link") and not vcs.exists("link")
 
+    b.write_bytes(vcs, "raw/latin1", b"Caf\xe9\r\n")
+    b.write_bytes(vcs, "raw/.h/x", b"")
+    b.write_bytes(vcs, "raw/.dotfile", b"")
+    assert vcs.read_bytes("raw/latin1") == b"Caf\xe9\r\n" and vcs.file_size("raw/latin1") == 6
+    assert vcs.list_files("raw") == ["raw/.dotfile", "raw/latin1", "raw/.h/x"]
+    assert vcs.list_files("raw", hidden=False) == ["raw/.dotfile", "raw/latin1"]
+    assert vcs.list_files("raw/.h", hidden=False) == ["raw/.h/x"]
+    for wrong in (vcs.read_bytes, vcs.file_size):
+        with pytest.raises(FileNotFoundError):
+            wrong("link")
+
 
 def test_copy_keeps_the_mode(b):
     vcs, _, _ = b()

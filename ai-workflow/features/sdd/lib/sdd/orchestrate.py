@@ -235,7 +235,8 @@ class ClaudeRunner:
 def final_result(stream):
     """As `ClaudeRunner.result`, of the log's text."""
     text = None
-    for line in (stream or "").splitlines():
+    # Not `splitlines`: it also splits on U+2028 and others that JSON leaves unescaped inside a string.
+    for line in (stream or "").split("\n"):
         with contextlib.suppress(ValueError):
             event = json.loads(line)
             if isinstance(event, dict) and event.get("type") == "result":

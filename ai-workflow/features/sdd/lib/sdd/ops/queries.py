@@ -265,18 +265,18 @@ def grep_citations(repo, top, skip):
 def walk_citations(vcs, top, skip):
     """Outside a repo: every text file under `top` that no hidden directory holds."""
     hits = []
-    for path in vcs.list_files(top):
+    for path in vcs.list_files(top, hidden=False):
         if skip and os.path.abspath(path).startswith(skip + os.sep):
             continue
-        if any(d.startswith(".") for d in os.path.relpath(path, top).split(os.sep)[:-1]):
-            continue
         try:
-            text = vcs.read_file(path)
-        except (OSError, ValueError):  # a file that isn't UTF-8 text
+            if vcs.file_size(path) > CITE_MAX_BYTES:
+                continue
+            data = vcs.read_bytes(path)
+        except OSError:
             continue
-        if len(text) > CITE_MAX_BYTES or "\0" in text[:8192]:
+        if b"\0" in data[:8192]:
             continue
-        hits += [(path, i, line) for i, line in enumerate(text.splitlines(), 1)]
+        hits += [(path, i, line) for i, line in enumerate(data.decode(errors="ignore").splitlines(), 1)]
     return hits
 
 

@@ -85,11 +85,6 @@ def branch_exists(path, name):
     return vcs(path).rev_parse(f"refs/heads/{name}", check=False) is not None
 
 
-def remote_refs(path, pattern):
-    """`git ls-remote origin <pattern>` as git prints it."""
-    return "\n".join(f"{sha}\t{ref}" for sha, ref in vcs(path).ls_remote("origin", pattern))
-
-
 class Clock:
     def __init__(self):
         self.t = 1_000_000.0
@@ -757,7 +752,7 @@ def test_a_run_started_again_by_its_name_keeps_what_was_pending_on_a_pr_it_dropp
     world.plan(("a",))
     claim_on_main(world, "a")
     store = world.store(RUN_R)
-    store.write("run.json", {"finished": 1, "settings": {"slugs": ["a"]},"tasks": {"a": {"pr": 1, "holding": "q", "final": {"state": "dropped"}}}})
+    store.write("run.json", {"finished": 1, "settings": {"slugs": ["a"]}, "tasks": {"a": {"pr": 1, "holding": "q", "final": {"state": "dropped"}}}})
     for _ in range(2):  # started again without having taken the PR on, too
         start_detached(world, monkeypatch, "--run", "r")
         again = world.make_driver(RUN_R)
@@ -2710,7 +2705,7 @@ def test_a_task_added_whose_worktree_has_work_in_it_waits_and_is_taken_on_once_t
     wt = world.at(first.run["tasks"]["a"]["worktree"])
     (wt / "notes.txt").write_text("not pushed\n")
     world.on_main(answer_q, "answer q")
-    holds =(f"the worktree {wt} has work that isn't pushed: save what you need from it, then `git worktree remove --force {wt}` "
+    holds = (f"the worktree {wt} has work that isn't pushed: save what you need from it, then `git worktree remove --force {wt}` "
              "lets the run take it on")
     if alongside == "nothing else":
         d = world.driver("every")

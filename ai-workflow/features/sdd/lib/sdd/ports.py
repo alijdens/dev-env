@@ -47,8 +47,13 @@ class Vcs(Protocol):
     def is_dir(self, path) -> bool: ...
     def read_file(self, path, rev=None) -> str:
         """Raises FileNotFoundError when it isn't there."""
-    def list_files(self, *prefixes, rev=None) -> list[str]:
-        """The files under each prefix, recursively, named from the prefix as given. One that isn't there has none."""
+    def read_bytes(self, path) -> bytes:
+        """The working tree's file as it is, for one that may not be text."""
+    def file_size(self, path) -> int:
+        """In bytes. Raises FileNotFoundError when it isn't there."""
+    def list_files(self, *prefixes, rev=None, hidden=True) -> list[str]:
+        """The files under each prefix, recursively, named from the prefix as given. One that isn't there has none.
+        Without `hidden`, a working tree's directories under a prefix whose names start with a dot aren't entered."""
     def batch_read_blobs(self, rev, paths) -> dict[str, str]:
         """The text of each of `paths` that `rev` has, in one call and without a worktree."""
     def write_file(self, path, text) -> None:
@@ -219,7 +224,14 @@ class GitVcs:
         with open(self._at(path)) as f:
             return f.read()
 
-    def list_files(self, *prefixes, rev=None):
+    def read_bytes(self, path):
+        with open(self._at(path), "rb") as f:
+            return f.read()
+
+    def file_size(self, path):
+        return os.path.getsize(self._at(path))
+
+    def list_files(self, *prefixes, rev=None, hidden=True):
         if rev is not None:
             return [p for p in self._git("ls-tree", "-r", "-z", "--name-only", rev, "--", *prefixes).split("\0") if p]
         found = []
@@ -227,7 +239,7 @@ class GitVcs:
             if os.path.isfile(self._at(prefix)):
                 found.append(prefix)
             for top, dirs, files in os.walk(self._at(prefix)):
-                dirs.sort()
+                dirs[:] = sorted(d for d in dirs if hidden or not d.startswith("."))
                 under = os.path.normpath(os.path.join(prefix, os.path.relpath(top, self._at(prefix))))
                 found += [os.path.join(under, f) for f in sorted(files)]
         return found

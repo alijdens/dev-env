@@ -24,6 +24,7 @@ import sdd  # noqa: E402
 import sdd.cli  # noqa: E402
 import sdd.ops  # noqa: E402
 from sdd import orchestrate as so  # noqa: E402
+from sdd import orchestrate_cli  # noqa: E402
 from sdd.cli import COMMANDS, CONTEXT_PARAMS, ArgSpec, CommandSpec  # noqa: E402
 
 
@@ -390,6 +391,25 @@ def test_the_github_host_merges_the_way_the_section_records(repo, gh):
                                                                    ["pr", "merge", "12", "--rebase", "--auto"]]
 
 
+def test_the_orchestrate_commands_reach_git_the_run_store_and_the_github_host_by_default(shared, gh, monkeypatch, capsys):
+    sdd_run("init", "--merge-method", "rebase", "--auto-merge", "yes", cwd=shared)
+    (shared / "docs/tasks/in-progress").mkdir(exist_ok=True)
+    (shared / "docs/tasks/todo/a.md").rename(shared / "docs/tasks/in-progress/a.md")
+    vcs = sdd.GitVcs(str(shared))
+    vcs.commit_all("claim a, set how PRs merge", ".")
+    vcs.push("origin", "HEAD:refs/heads/main")
+    gh.pr("a", 12)
+    monkeypatch.chdir(shared)
+    monkeypatch.setattr(orchestrate_cli, "detach", lambda cmd, cwd, log: 4242)
+    for argv in (["start", "--detach", "--ui-port", "0", "--run", "r", "a"], ["claims", "--json"]):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *argv])
+        orchestrate_cli.main()
+    assert [(r["slug"], r["pr"]) for r in json.loads(capsys.readouterr().out.splitlines()[-1])] == [("a", 12)]
+    assert (shared / ".git/sdd-orchestrate/r/run.json").is_file()
+    orchestrate_cli.PORTS.host(vcs).pr_merge(12)
+    assert gh.calls()[-1] == ["pr", "merge", "12", "--rebase", "--auto"]
+
+
 def test_the_github_host_tries_a_refused_merge_again_only_while_the_pr_reads_as_open(repo, gh):
     gh.pr("a", 12)
     gh.view(12, {"state": "OPEN", "mergeStateStatus": "UNKNOWN"})  # GitHub hasn't computed mergeability yet
@@ -579,6 +599,13 @@ def test_a_run_from_pick_through_a_fix_to_merge_starts_no_sdd_process(git_world,
     d = world.drive(world.driver())
     assert world.runner.roles() == ["worker", "review", "fix", "rereview"] and world.final(d) == {"a": "merged"}
     assert any(args[:2] == ["git", "push"] for args in started)  # the guard saw the driver's processes
+
+
+def test_a_claude_runner_reads_a_report_holding_characters_that_split_lines_in_text(tmp_path):
+    report = "a\u2028b\u2029c\x85d"
+    log = tmp_path / "agent.log"
+    log.write_text(json.dumps({"type": "result", "result": report}, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert so.ClaudeRunner.result(str(log)) == report
 
 
 def test_a_claude_runner_gives_its_agents_the_run_in_their_environment(tmp_path):
