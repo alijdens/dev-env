@@ -2565,7 +2565,7 @@ def write_files(repo, files):
             path.write_text((path.read_text() if path.exists() else "") + content)
 
 
-def lows_and_final_fix(prs, repo,fixes, unfixed=0, between=None):
+def lows_and_final_fix(prs, repo, fixes,unfixed=0, between=None):
     """A review with only lows of the repo's HEAD, then (after `between()`) the decisions of a final fix that commits `fixes`."""
     number = prs.pr("a")
     reviewed = repo.vcs.rev_parse("HEAD")
@@ -2606,7 +2606,7 @@ def assert_lands(repo, fix_range, lands):
     ({}, 0, False),
 ], ids=["20-lines", "21-lines", "a-low-unfixed", "a-new-file", "a-binary", "generated-files-left-out", "the-fix-marks-itself-generated",
         "nothing-changed"])
-def test_round_lets_only_a_small_final_fix_land_without_a_re_review(repo, prs,fixes, unfixed, lands):
+def test_round_lets_only_a_small_final_fix_land_without_a_re_review(repo, prs, fixes,unfixed, lands):
     built(repo)
     assert_lands(repo, lows_and_final_fix(prs, repo, fixes, unfixed), lands)
 
@@ -2676,7 +2676,7 @@ def test_round_fetches_a_final_fix_it_does_not_have(repo, prs, tmp):
     commit_all(repo, "build")
     add_remote(repo, tmp / "remote.git")
     worker = other_clone(tmp, "worker")
-    fix_range = lows_and_final_fix(prs, worker,{"a.txt": "x\n"})
+    fix_range = lows_and_final_fix(prs, worker, {"a.txt": "x\n"})
     worker.vcs.push("origin", "+HEAD:refs/heads/a")
     assert parsed(run("round", "a", cwd=repo).stdout)["unreviewed"] == fix_range
 
@@ -2765,7 +2765,7 @@ def test_round_gives_an_empty_list_when_the_reviews_diff_fits_no_area(repo, prs)
 
 
 @pytest.mark.parametrize("areas", ["web/ui, backend/api", " web/ui", "web/ui,,backend/api", "web/ui,"])
-def test_round_fails_on_areas_it_would_read_cut_short(repo, prs,areas):
+def test_round_fails_on_areas_it_would_read_cut_short(repo, prs, areas):
     run("new", "a", "--title", "A", cwd=repo)
     number = prs.pr("a", 12)
     review = prs.review(number, 1, "c1", "0/0/0/0", areas=areas)
