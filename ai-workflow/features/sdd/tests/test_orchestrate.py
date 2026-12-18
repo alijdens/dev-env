@@ -3388,6 +3388,20 @@ def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch, tmp_
     assert seen.read_text() == f"{so.socket.gethostname()}:all-4"
 
 
+@pytest.mark.parametrize("preset, expected", [(None, str(so.BG_WAIT_CEILING_MS)), ("0", "0")], ids=["default", "override"])
+def test_agents_get_the_background_wait_ceiling_unless_already_set(monkeypatch, tmp_path, preset, expected):
+    if preset is None:
+        monkeypatch.delenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", preset)
+    seen = tmp_path / "seen"
+    agent = f"{sys.executable} -c 'import os, sys; open(sys.argv[1], \"w\").write(os.environ.get(\"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS\", \"\"))' {seen}"
+    runner = so.ClaudeRunner(agent)
+    pid = runner.start("prompt", str(tmp_path), str(tmp_path / "log"), session="s")
+    assert runner.procs[pid].wait(timeout=30) == 0
+    assert seen.read_text() == expected
+
+
 def holds_on_q(world):
     return hands_back(world, "worker", "\nheld=q", before=lambda call: ask_q(Path(call.cwd)))
 
