@@ -246,7 +246,7 @@ def citations(vcs, paths, skip=None):
             raise Error(f"no such file or directory: {path}")
         top = os.path.normpath(os.path.join(vcs.path, path))
         repo = try_toplevel(vcs.for_path(top if vcs.is_dir(top) else os.path.dirname(top)))
-        hits = grep_citations(vcs.for_path(repo), top, skip) if repo else walk_citations(top, skip)
+        hits = grep_citations(vcs.for_path(repo), top, skip) if repo else walk_citations(vcs, top, skip)
         for path, lineno, text in hits:
             out += [(m.group(1), m.group(2), path, lineno) for m in CITE_RE.finditer(text)]
     return out
@@ -262,26 +262,21 @@ def grep_citations(repo, top, skip):
             for path, lineno, line in repo.grep(r"(adr|rule):[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}-", *spec)]
 
 
-def walk_citations(top, skip):
-    """Outside a repo: every non-hidden text file under `top`."""
-    files = [top] if os.path.isfile(top) else []
-    for d, dirs, names in os.walk(top):
-        dirs[:] = [x for x in dirs if not x.startswith(".")]
-        files += [os.path.join(d, n) for n in names]
+def walk_citations(vcs, top, skip):
+    """Outside a repo: every text file under `top` that no hidden directory holds."""
     hits = []
-    for path in files:
+    for path in vcs.list_files(top):
         if skip and os.path.abspath(path).startswith(skip + os.sep):
             continue
+        if any(d.startswith(".") for d in os.path.relpath(path, top).split(os.sep)[:-1]):
+            continue
         try:
-            if os.path.getsize(path) > CITE_MAX_BYTES:
-                continue
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError:
+            text = vcs.read_file(path)
+        except (OSError, ValueError):  # a file that isn't UTF-8 text
             continue
-        if b"\0" in data[:8192]:
+        if len(text) > CITE_MAX_BYTES or "\0" in text[:8192]:
             continue
-        hits += [(path, i, line) for i, line in enumerate(data.decode(errors="ignore").splitlines(), 1)]
+        hits += [(path, i, line) for i, line in enumerate(text.splitlines(), 1)]
     return hits
 
 

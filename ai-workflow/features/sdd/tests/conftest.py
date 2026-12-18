@@ -4,6 +4,7 @@ tests marked `fake_only` (those that need the fakes' fault injection) are skippe
 
 `backend` is the selected one; `make_backend(kind)` makes either, for the tests that hold both to the same behavior.
 """
+import fnmatch
 import os
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import subprocess
 import pytest
 
 import fakes
-from sdd.ports import FileStore, GitVcs
+from sdd.ports import FileRuns, FileStore, GitVcs
 
 # Fast, and blind to the machine's configuration. In the environment: `-c` arguments would move the subcommand that the
 # tests' `git` wrappers find in $1. The identity is in the environment too, so the config holds only these two.
@@ -132,6 +133,140 @@ class Backend:
 
     def store(self, path):
         return fakes.MemoryStore(self.registry, path) if self.registry else FileStore(path)
+
+    def runs(self, base):
+        return fakes.MemoryRuns(self.registry, base) if self.registry else FileRuns(base)
+
+    def read_log(self, path):
+        """An agent's log (`Store.agent_log_path`), None when it has none."""
+        if self.registry:
+            return self.registry.logs.get(path)
+        try:
+            with open(path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def append_log(self, path, text):
+        """What the agent writes to its log."""
+        if self.registry:
+            self.registry.logs[path] = self.registry.logs.get(path, "") + text
+            return
+        with open(path, "a") as f:
+            f.write(text)
+
+    def path(self, *parts):
+        """A `VPath` under the backend's root, or at the absolute path `parts` name."""
+        return VPath(self.vcs(self.root), os.path.join(self.root, *map(str, parts)))
+
+
+class VPath:
+    """What the tests do with a `pathlib.Path`, done through a `Vcs`, so on the fakes' files as on the disk. Not an
+    `os.PathLike`: code that would open it as a real file fails instead of missing the fake one. `vcs` is git seen from
+    the path, for the repo or worktree there."""
+
+    def __init__(self, vcs, path):
+        self.path = os.path.normpath(str(path))
+        self.vcs = vcs.for_path(self.path)
+
+    def __str__(self):
+        return self.path
+
+    def __repr__(self):
+        return f"VPath({self.path!r})"
+
+    def __eq__(self, other):
+        return isinstance(other, VPath) and other.path == self.path
+
+    def __hash__(self):
+        return hash(self.path)
+
+    def __lt__(self, other):
+        return self.path < other.path
+
+    def __truediv__(self, other):
+        return VPath(self.vcs, os.path.join(self.path, str(other)))
+
+    @property
+    def name(self):
+        return os.path.basename(self.path)
+
+    @property
+    def stem(self):
+        return os.path.splitext(self.name)[0]
+
+    @property
+    def suffix(self):
+        return os.path.splitext(self.name)[1]
+
+    @property
+    def parent(self):
+        return VPath(self.vcs, os.path.dirname(self.path))
+
+    @property
+    def parts(self):
+        return tuple(self.path.split(os.sep))
+
+    def with_suffix(self, suffix):
+        return VPath(self.vcs, os.path.splitext(self.path)[0] + suffix)
+
+    def with_name(self, name):
+        return self.parent / name
+
+    def relative_to(self, other):
+        return os.path.relpath(self.path, str(other))
+
+    def exists(self):
+        return self.vcs.exists(self.path)
+
+    def is_file(self):
+        return self.vcs.is_file(self.path)
+
+    def is_dir(self):
+        return self.vcs.is_dir(self.path)
+
+    def read_text(self):
+        return self.vcs.read_file(self.path)
+
+    def write_text(self, text):
+        self.vcs.write_file(self.path, text)
+
+    def append_text(self, text):
+        self.write_text((self.read_text() if self.exists() else "") + text)
+
+    def edit(self, old, new, count=-1):
+        """Replaces `old` with `new` in the file, failing when it isn't there: a hand edit."""
+        text = self.read_text()
+        assert old in text, f"{old!r} not in {self.path}"
+        self.write_text(text.replace(old, new, count))
+
+    def mkdir(self, parents=False, exist_ok=False):
+        self.vcs.make_dir(self.path)
+
+    def unlink(self):
+        self.vcs.remove_file(self.path)
+
+    def rename(self, target):
+        target = target if isinstance(target, VPath) else VPath(self.vcs, target)
+        self.vcs.move_file(self.path, target.path)
+        return target
+
+    def files(self):
+        """Every file under the directory, as paths relative to it, in `os.walk`'s order."""
+        return [os.path.relpath(p, self.path) for p in self.vcs.list_files(self.path)]
+
+    def iterdir(self):
+        """The directory's entries that are files or hold some (an empty directory has nothing for the `Vcs` to list)."""
+        return iter([self / n for n in sorted({f.split(os.sep, 1)[0] for f in self.files()})])
+
+    def glob(self, pattern):
+        """The files under the directory matching `pattern`, a `*` matching within one path segment."""
+        want = pattern.split("/")
+        found = [f for f in self.files() if len(f.split(os.sep)) == len(want) and all(map(fnmatch.fnmatchcase, f.split(os.sep), want))]
+        return iter([self / f for f in sorted(found)])
+
+    def rglob(self, pattern):
+        return iter([self / f for f in sorted(self.files()) if fnmatch.fnmatchcase(os.path.basename(f), pattern)])
 
 
 @pytest.fixture

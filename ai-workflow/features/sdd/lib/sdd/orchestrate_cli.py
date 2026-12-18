@@ -8,7 +8,6 @@ import http.server
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -22,7 +21,7 @@ from .ops.settings import PUSH_DROPPED, config, host_config
 from .orchestrate import (DEFAULT_MODELS, MERGE_POLICIES, OWNER_REFS, REPLAN_LIMIT, REWORK_REFS, RUN_NAME_RE, WAIT_DRIVER_GONE, WAIT_ENDED,
                           WAIT_NEEDS_YOU, ClaudeRunner, Driver, Notifier, alive, claim_run, claim_verdict, describe_holder, earlier_starts,
                           every_task, free_name, left_by_ended_run, left_unfinished, let_go, report, resume_hint, watch)
-from .ports import HOSTS, FileStore, GitVcs, VcsError, run_names, run_states
+from .ports import HOSTS, FileRuns, GitVcs, VcsError
 from .project import REMOTE, Project, RevProject
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -153,43 +152,62 @@ load(); setInterval(load, 3000);
 # --- the commands --------------------------------------------------------------------------------
 
 
+class Ports:
+    """What the commands reach the world through: tests hand in fakes by replacing `PORTS`
+    (adr: 2026-12-17-ports-and-dst-for-sdd-testing)."""
+
+    def cwd(self):
+        return os.getcwd()
+
+    def vcs(self, path):
+        return GitVcs(path)
+
+    def runs(self, base):
+        return FileRuns(base)
+
+    def host(self, vcs):
+        """The hosting service the checkout's `sdd-host:` line names, for its PRs."""
+        name, method, auto = host_config(vcs)
+        return HOSTS[name](vcs.path, method, auto)
+
+    def driver(self, repo, store, **kw):
+        return Driver(repo, store, vcs=self.vcs(repo), **kw)
+
+
+PORTS = Ports()
+
+
 def repo_and_runs():
-    """The user's checkout and the directory with each run's state, one subdirectory per run."""
-    vcs = GitVcs(os.getcwd())
+    """The user's checkout and its runs, each with its state in a subdirectory of the git common dir's `sdd-orchestrate`."""
+    vcs = PORTS.vcs(PORTS.cwd())
     top = vcs.toplevel()
     common = os.path.realpath(vcs.git_common_dir())
     # The user's checkout, not a worktree of it: the run's worktrees sit next to it.
     repo = os.path.dirname(common) if os.path.basename(common) == ".git" else top
-    return repo, os.path.join(common, "sdd-orchestrate")
+    return repo, PORTS.runs(os.path.join(common, "sdd-orchestrate"))
 
 
-def unfinished(base):
-    return [name for name, state in unfinished_states(base) if name]
+def unfinished(runs):
+    return [name for name, state in unfinished_states(runs) if name]
 
 
-def unfinished_states(base):
-    return [(name, state) for name, state in run_states(base) if not state.get("finished")]
+def unfinished_states(runs):
+    return [(name, state) for name, state in runs.states() if not state.get("finished")]
 
 
-def pick_run(base, name):
+def pick_run(runs, name):
     """The run a command is about: the one named, else the only unfinished one, else the last one."""
-    known = run_names(base)
+    known = runs.names()
     if name:
         if name not in known:
             raise Error(f"no run {name}" + (f"; the runs are {', '.join(known)}" if known else ""))
-        return FileStore(os.path.join(base, name))
-    going = unfinished(base)
+        return runs.store(name)
+    going = unfinished(runs)
     if len(going) > 1:
         raise Error(f"several runs are going ({', '.join(going)}): name one with --run")
     if not (going or known):
         raise Error("no run yet: `sdd orchestrate start`")
-    return FileStore(os.path.join(base, (going or known)[-1]))
-
-
-def repo_host(vcs):
-    """The hosting service the checkout's `sdd-host:` line names, for its PRs."""
-    name, method, auto = host_config(vcs)
-    return HOSTS[name](vcs.path, method, auto)
+    return runs.store((going or known)[-1])
 
 
 def main_data(proj):
@@ -198,12 +216,12 @@ def main_data(proj):
     return proj if proj.mode == "local" else RevProject(proj, latest_main(proj.repo))
 
 
-def new_run_name(base, args):
+def new_run_name(runs, args):
     if args.run:
         if not RUN_NAME_RE.match(args.run):
             raise Error(f"--run {args.run}: use lowercase kebab-case")
         return args.run
-    return free_name(base, (args.target or args.slugs or ["all"])[0])
+    return free_name(runs, (args.target or args.slugs or ["all"])[0])
 
 
 def free_port(start):
@@ -232,13 +250,14 @@ def detach(cmd, cwd, log):
 def keep_report(store):
     """Moves an ended run's report aside, under the first name no earlier one has; None when it has none."""
     n = 1
-    while os.path.exists(store.file(f"report-{n}.md")):
+    while store.read_text(f"report-{n}.md") is not None:
         n += 1
-    try:
-        os.rename(store.file("report.md"), store.file(f"report-{n}.md"))
-    except FileNotFoundError:
+    text = store.read_text("report.md")
+    if text is None:
         return None
-    return store.file(f"report-{n}.md")
+    store.write_text(f"report-{n}.md", text)
+    store.remove("report.md")
+    return os.path.join(store.dir, f"report-{n}.md")
 
 
 def restart_line(name, args, driver, report):
@@ -261,12 +280,12 @@ def restart_line(name, args, driver, report):
 
 
 def cmd_start(args):
-    repo, base = repo_and_runs()
-    name = new_run_name(base, args)
-    created = not os.path.isdir(os.path.join(base, name))
-    store = FileStore(os.path.join(base, name))
+    repo, runs = repo_and_runs()
+    name = new_run_name(runs, args)
+    created = name not in {n for n, _ in runs.entries()}
+    store = runs.store(name)
     previous = store.read("run.json")
-    driver = Driver(repo, store, runner=ClaudeRunner(args.agent_command, run=name), notifier=Notifier(name))
+    driver = PORTS.driver(repo, store, runner=ClaudeRunner(args.agent_command, run=name), notifier=Notifier(name))
     if previous and not previous.get("finished"):
         if alive(previous.get("pid")) and previous.get("pid") != os.getpid():
             raise Error(f"run {name} is already going (pid {previous['pid']}); `sdd orchestrate status --run {name}` shows it")
@@ -280,11 +299,11 @@ def cmd_start(args):
         merge = args.merge or earlier.get("merge", "none")
         if merge not in MERGE_POLICIES:
             raise Error(f"--merge must be one of {', '.join(MERGE_POLICIES)}")
-        for other, state in unfinished_states(base):
+        for other, state in unfinished_states(runs):
             if other != name and not alive(state.get("pid")):
-                print(f"run {other or '(unnamed)'} didn't end and its driver isn't running: {resume_hint(base, other, state)}; "
+                print(f"run {other or '(unnamed)'} didn't end and its driver isn't running: {resume_hint(runs, other, state)}; "
                       "until then, a run that covers its tasks takes their PRs on", file=sys.stderr)
-        repo_config = config(GitVcs(repo))
+        repo_config = config(PORTS.vcs(repo))
         models = {**DEFAULT_MODELS, **repo_config["models"], **earlier.get("models", {}),
                   **{k: v for k, v in (("light", args.model_light), ("default", args.model_default), ("stronger", args.model_stronger)) if v}}
         review_areas = earlier["review_areas"] if "review_areas" in earlier else repo_config["review_areas"]
@@ -318,10 +337,9 @@ def cmd_start(args):
                          outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}), earlier=earlier_starts(previous or {}))
         except Error:
             if created:  # a leftover directory would take the run's name from the next start (`free_name`)
-                shutil.rmtree(store.dir, ignore_errors=True)
+                store.drop()
             raise
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(store.file("status.json"))
+        store.remove("status.json")
         if previous:
             print(restart_line(name, args, driver, keep_report(store)), file=sys.stderr)
     port = free_port(args.ui_port) if args.ui_port else None
@@ -333,7 +351,7 @@ def cmd_start(args):
         # detached child resumes it and outlives the session that launched it.
         driver.run["pid"] = None
         driver.save()
-        log = store.file("driver.log")
+        log = os.path.join(store.dir, "driver.log")
         pid = detach([sys.executable, ENTRYPOINT, "start", "--run", name, "--ui-port", str(port or 0), "--agent-command", args.agent_command], repo, log)
         print(f"run {name} started (pid {pid}); log {log}" + (f"; progress page {url}" if url else ""))
         return
@@ -351,9 +369,9 @@ def cmd_start(args):
 
 
 def cmd_status(args):
-    _, base = repo_and_runs()
-    going = unfinished(base)
-    stores = [pick_run(base, args.run)] if args.run or args.json or len(going) <= 1 else [FileStore(os.path.join(base, n)) for n in going]
+    _, runs = repo_and_runs()
+    going = unfinished(runs)
+    stores = [pick_run(runs, args.run)] if args.run or args.json or len(going) <= 1 else [runs.store(n) for n in going]
     for store in stores:
         print_status(store, args.json)
 
@@ -395,8 +413,8 @@ def print_status(store, as_json):
 
 
 def going_run(args):
-    _, base = repo_and_runs()
-    store = pick_run(base, args.run)
+    _, runs = repo_and_runs()
+    store = pick_run(runs, args.run)
     if (store.read("run.json") or {}).get("finished"):
         raise Error(f"run {os.path.basename(store.dir)} is finished")
     return store
@@ -435,7 +453,7 @@ def cmd_add(args):
     repo, _ = repo_and_runs()
     store = going_run(args)
     name = store.name
-    data = main_data(Project.open(GitVcs(repo))).snapshot()
+    data = main_data(Project.open(PORTS.vcs(repo))).snapshot()
     on_main = {t["slug"]: t for t in queries.list_tasks(data.files)}
     unknown = [s for s in args.slugs if s not in on_main]
     if unknown:
@@ -457,7 +475,7 @@ def refuse_outside_prereqs_of_add(repo, store, data, tasks, slugs):
     """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
     takes them, against main as it is now (`data`, its snapshot): one in progress is the run's only when it would take
     its PR on (`not_addable`, then `out_of_reach`). Nothing is saved: the driver decides the add on its own."""
-    d = Driver(repo, store)
+    d = PORTS.driver(repo, store)
     d.list, run = tasks, d.run
     for s in [t for t in run.get("targets") or {} if t in tasks] + slugs:
         d.closures[s] = set(queries.ready(data, s).data.get("closure") or [])
@@ -477,14 +495,14 @@ def refuse_outside_prereqs_of_add(repo, store, data, tasks, slugs):
 
 def cmd_rework(args):
     """Posts the user's review as the PR's next review round and asks for a run to take the PR on."""
-    repo, base = repo_and_runs()
-    for name, state in unfinished_states(base):
+    repo, runs = repo_and_runs()
+    for name, state in unfinished_states(runs):
         t = (state.get("tasks") or {}).get(args.slug)
         if t and not t.get("final"):
-            hint = "" if alive(state.get("pid")) else f" (its driver isn't running: {resume_hint(base, name, state)})"
+            hint = "" if alive(state.get("pid")) else f" (its driver isn't running: {resume_hint(runs, name, state)})"
             raise Error(f"{args.slug} is in flight in run {name or '(unnamed)'}{hint}: rework is for a PR no run is working on")
-    vcs = GitVcs(repo)
-    host = repo_host(vcs)
+    vcs = PORTS.vcs(repo)
+    host = PORTS.host(vcs)
     prs = [str(n) for n in host.pr_find(args.slug)]
     if len(prs) != 1:
         raise Error(f"{args.slug}: {'no open PR' if not prs else 'several open PRs: ' + ', '.join(prs)}")
@@ -512,26 +530,26 @@ def cmd_rework(args):
             f"{text}\n")
     cid = host.comment_post(pr, body)
     vcs.push(REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{rnd}")
-    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {rework_taker(repo, base, args.slug, pr)}")
+    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {rework_taker(repo, runs, args.slug, pr)}")
 
 
 def cmd_claims(args):
     """Every task in progress on main, with the run that has it and whether anyone works on it, so an orphaned claim is
     told from a live one."""
-    repo, base = repo_and_runs()
-    vcs = GitVcs(repo)
+    repo, runs = repo_and_runs()
+    vcs = PORTS.vcs(repo)
     files = main_data(Project.open(vcs)).snapshot().files
     tasks = [t for t in queries.list_tasks(files) if t["state"] == "in-progress"]
     questions = [q for q in queries.questions(files, include_all=True).rows if q["state"] == "open"]
     # The lock names the run that took the PR on, which may not be the one that claimed it.
     locks = lock_holders(vcs) if tasks else {}
-    host = repo_host(vcs) if tasks else None
-    runs = run_states(base)
+    host = PORTS.host(vcs) if tasks else None
+    states = runs.states()
     rows, yours = [], set()
     for t in tasks:
         slug = t["slug"]
         holder = locks.get(slug) or claim_run(t.get("claimed"))
-        verdict, why, held, left_to_you = claim_verdict(runs, slug, holder)
+        verdict, why, held, left_to_you = claim_verdict(states, slug, holder)
         if args.orphaned and verdict != "orphaned":
             continue
         if left_to_you:
@@ -575,10 +593,10 @@ def lock_holders(vcs):
     return {slug: vcs.log(sha, fmt="%s", limit=1)[0].split(" ", 1)[0] for slug, sha in refs.items()}
 
 
-def rework_taker(repo, base, slug, pr):
+def rework_taker(repo, runs, slug, pr):
     """Who takes a sent-back PR on: the run holding its lock (on another machine, or one here that's gone,
     since a going one here is refused above), else a going run here whose tasks include it."""
-    vcs, ref = GitVcs(repo), f"{OWNER_REFS}{slug}"
+    vcs, ref = PORTS.vcs(repo), f"{OWNER_REFS}{slug}"
     try:
         sha = [sha for sha, _ in vcs.ls_remote(REMOTE, ref, retry=False)]
     except VcsError:
@@ -589,9 +607,9 @@ def rework_taker(repo, base, slug, pr):
             vcs.fetch(REMOTE, ref, retry=False, fetch_head=False)
             holder = vcs.log(sha[0], fmt="%s", limit=1)[0].split(" ", 1)[0]
         return f"{describe_holder(holder)} is working on PR #{pr} and takes your review on; if that run is gone, `git push {REMOTE} :{ref}` frees it"
-    runs = run_states(base)
-    going = [(n, s) for n, s in runs if n and not s.get("finished") and alive(s.get("pid"))]
-    covering = [n for n, s in going if run_covers(repo, runs, n, s, slug)]
+    states = runs.states()
+    going = [(n, s) for n, s in states if n and not s.get("finished") and alive(s.get("pid"))]
+    covering = [n for n, s in going if run_covers(repo, states, n, s, slug)]
     if covering:
         return (f"run {covering[0]} takes it on at its next refresh" if len(covering) == 1 else
                 f"the first of runs {', '.join(covering)} to refresh takes it on")
@@ -605,7 +623,7 @@ def run_covers(repo, runs, name, state, slug):
     if slug in (state.get("left") or {}):
         return True
     if targets:
-        data = main_data(Project.open(GitVcs(repo))).snapshot()
+        data = main_data(Project.open(PORTS.vcs(repo))).snapshot()
         return any(slug in target_closure(data, t) for t in targets)
     if slug in (state.get("allowed") or []):
         return True
@@ -620,8 +638,8 @@ def target_closure(data, target):
 
 
 def cmd_report(args):
-    _, base = repo_and_runs()
-    store = pick_run(base, args.run)
+    _, runs = repo_and_runs()
+    store = pick_run(runs, args.run)
     text = store.read_text("report.md")
     if text is not None:
         print(text)
@@ -633,15 +651,15 @@ def cmd_report(args):
 
 
 def cmd_wait(args):
-    _, base = repo_and_runs()
-    code, lines = watch(pick_run(base, args.run), args.since)
+    _, runs = repo_and_runs()
+    code, lines = watch(pick_run(runs, args.run), args.since)
     print("\n".join(lines))
     return code
 
 
 def cmd_ui(args):
-    _, base = repo_and_runs()
-    server = serve(pick_run(base, args.run), args.port)
+    _, runs = repo_and_runs()
+    server = serve(pick_run(runs, args.run), args.port)
     print(f"http://127.0.0.1:{args.port}/", file=sys.stderr)
     with contextlib.suppress(KeyboardInterrupt):
         server.serve_forever()

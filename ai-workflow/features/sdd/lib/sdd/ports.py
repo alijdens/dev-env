@@ -630,6 +630,10 @@ class Store(Protocol):
         """At once: a reader never sees half of it."""
     def read_text(self, name) -> "str | None": ...
     def write_text(self, name, text) -> None: ...
+    def remove(self, name) -> None:
+        """No file is no failure."""
+    def drop(self) -> None:
+        """Deletes all the run keeps: a start that failed leaves no run behind."""
     def mtime(self, name) -> "float | None":
         """When the file last changed, None when there is none."""
     def control(self) -> dict: ...
@@ -642,6 +646,48 @@ class Store(Protocol):
     def sibling_runs(self) -> "list[tuple[str | None, dict]]":
         """(name, `run.json` data) of each run of the repo, this one included, the one started or resumed last at the end.
         A run from before runs had names has None for one."""
+    def runs(self) -> "Runs":
+        """The repo's runs, this one's among them."""
+
+
+@runtime_checkable
+class Runs(Protocol):
+    """The repo's runs, each with its `Store` under its name in `base`. A run from before runs had names keeps its state
+    directly in `base`."""
+
+    base: str
+
+    def store(self, name) -> Store:
+        """The run `name`'s, made if need be; `name` None for the one from before runs had names."""
+    def names(self) -> list[str]:
+        """The runs with state, the one started or resumed last at the end."""
+    def states(self) -> "list[tuple[str | None, dict]]":
+        """As `Store.sibling_runs`."""
+    def entries(self) -> "list[tuple[str, bool]]":
+        """(name, whether it is a directory) of what `base` holds, by name: what a new run's name keeps clear of, and the
+        files of a run from before runs had names."""
+
+
+class FileRuns:
+    """The runs under a directory, `<git-common-dir>/sdd-orchestrate`."""
+
+    def __init__(self, base):
+        self.base = base
+
+    def store(self, name):
+        return FileStore(os.path.join(self.base, name) if name else self.base)
+
+    def names(self):
+        return run_names(self.base)
+
+    def states(self):
+        return run_states(self.base)
+
+    def entries(self):
+        try:
+            return [(n, os.path.isdir(os.path.join(self.base, n))) for n in sorted(os.listdir(self.base))]
+        except FileNotFoundError:
+            return []
 
 
 class FileStore:
@@ -686,6 +732,13 @@ class FileStore:
         with open(self.file(name), "w") as f:
             f.write(text)
 
+    def remove(self, name):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.file(name))
+
+    def drop(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
     def mtime(self, name):
         try:
             return os.path.getmtime(self.file(name))
@@ -712,7 +765,10 @@ class FileStore:
             return None
 
     def sibling_runs(self):
-        return run_states(os.path.dirname(self.dir.rstrip(os.sep)))
+        return self.runs().states()
+
+    def runs(self):
+        return FileRuns(os.path.dirname(self.dir.rstrip(os.sep)))
 
 
 def run_names(base):

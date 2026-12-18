@@ -2,6 +2,7 @@
 assertions against real git and against the fake, on every run, whichever backend the run selects for the other tests.
 """
 import os
+import shutil
 
 import pytest
 
@@ -82,6 +83,14 @@ def test_files_at_a_revision(b):
         vcs.read_file("missing.md", rev="HEAD")
     with pytest.raises(VcsError):
         vcs.list_files(rev="nope")
+
+
+def test_batch_read_blobs_reads_lines_as_files_are_read(b):
+    vcs, _, _ = b({"empty.md": ""})
+    b.write_bytes(vcs, "crlf.md", "Café\r\nb\r\n".encode())
+    vcs.commit_all("crlf", ".")
+    assert vcs.batch_read_blobs("HEAD", ["crlf.md", "empty.md"]) == {"crlf.md": vcs.read_file("crlf.md"), "empty.md": ""}
+    assert vcs.read_file("crlf.md") == vcs.read_file("crlf.md", rev="HEAD") == "Café\nb\n"
 
 
 # --- the repo ------------------------------------------------------------------------------
@@ -297,6 +306,18 @@ def test_check_attr_reads_the_attributes_of_a_past_commit(b):
         "gen/a.js": "set", "x.lock": "true", "keep.txt": "unset", "src/b.py": "unspecified", "sub/x.txt": "set", "x.txt": "unspecified"}
     assert set(vcs.check_attr("linguist-generated", paths, source="HEAD").values()) == {"unspecified"}
     assert vcs.check_attr("linguist-generated", paths, source="nope") is None
+
+
+# git only: the fake has no older version to stand in for; test_sdd.py's round tests take this None
+def test_check_attr_reads_nothing_on_a_git_too_old_for_source(make_backend, tmp_path, monkeypatch):
+    b = make_backend("git")
+    vcs, _, _ = b({".gitattributes": "*.gen linguist-generated\n"})
+    old = tmp_path / "oldgit"
+    old.mkdir()
+    (old / "git").write_text(f"#!/bin/sh\n[ \"$1\" = check-attr ] && {{ echo 'error: unknown option `source=...`' >&2; exit 129; }}\nexec {shutil.which('git')} \"$@\"\n")
+    (old / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{old}{os.pathsep}{os.environ['PATH']}")
+    assert vcs.check_attr("linguist-generated", ["a.gen"], source="HEAD") is None
 
 
 def test_grep_searches_tracked_and_untracked_text_files_not_ignored_ones(b):

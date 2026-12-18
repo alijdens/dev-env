@@ -214,6 +214,23 @@ def test_store_sees_its_sibling_runs_the_latest_last(stores):
     assert a.sibling_runs()[0] == (None, {"run": "before names"})
 
 
+def test_runs_name_store_and_list_their_base_and_a_store_removes_a_file_or_drops_its_run(stores):
+    legacy, a, b = stores(None), stores("a"), stores("b")
+    for store in (legacy, a, b):
+        store.write("run.json", {"run": store.name})
+    stores.later(a, "run.json")
+    runs = b.runs()
+    assert runs.base == legacy.dir and runs.names() == ["b", "a"] and runs.states()[0] == (None, {"run": "runs"})
+    assert runs.entries() == [("a", True), ("agents", True), ("b", True), ("run.json", False)]
+    assert runs.store("a").read("run.json") == {"run": "a"} and runs.store(None).dir == legacy.dir
+    a.write_text("report.md", "# Report\n")
+    a.remove("report.md")
+    a.remove("report.md")
+    assert a.read_text("report.md") is None and a.read("run.json") == {"run": "a"}
+    a.drop()
+    assert runs.names() == ["b"] and ("a", True) not in runs.entries()
+
+
 def test_memory_store_lock_is_not_reentrant(make_backend):
     store = fakes.MemoryStore(fakes.RunsRegistry(), "/runs/a")
     with store.locked(), pytest.raises(RuntimeError):

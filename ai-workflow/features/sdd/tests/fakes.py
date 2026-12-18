@@ -31,6 +31,7 @@ FILE, EXEC, LINK, DIR = "100644", "100755", "120000", "40000"
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 NAME, EMAIL = "Fake", "fake@example.com"
 NETWORK_DOWN = "fatal: unable to access the remote: Could not resolve host: example.com"
+LOCK_LOST = "error: cannot lock ref 'refs/remotes/origin/main': is at 0a1be5e but expected 7ed339c"
 
 
 def _hash(kind, data):
@@ -352,6 +353,7 @@ class World:
         self.config = {_key(k): v for k, v in (config or {}).items()}  # as GIT_CONFIG_*: over every repo's own
         self.time = 1_700_000_000
         self.outages = {}
+        self.lost_locks = {}
         self.attempts = []
         self.store_blob(b"")  # the base of a file both sides of a merge add
 
@@ -427,6 +429,11 @@ class World:
             self.outages.clear()
         else:
             self.outages.pop(verb, None)
+
+    def lose_locks(self, attempts, verb="fetch"):
+        """The next `attempts` tries of a fetch fail to lock a ref another process moved, which `GitVcs` tries again as
+        it does an outage but ends in a plain `VcsError`."""
+        self.lost_locks[verb] = self.lost_locks.get(verb, 0) + attempts
 
     def repo_at(self, path):
         path = os.path.normpath(path)
@@ -1295,24 +1302,35 @@ class FakeVcs:
 
     def _network(self, verb, retry):
         tries = len(retry_seconds()) + 1 if retry else 1
-        for _ in range(tries):
+        for i in range(tries):
             self.world.attempts.append(verb)
+            if self.world.lost_locks.get(verb):
+                self.world.lost_locks[verb] -= 1
+                if i == tries - 1:
+                    raise VcsError(f"git {verb.replace('_', '-')} failed:\n{LOCK_LOST}", LOCK_LOST)
+                continue
             left = self.world.outages.get(verb, 0)
             if not left:
                 return
             if left > 0:
                 self.world.outages[verb] = left - 1
+        command = verb.replace("_", "-")
         if retry:
-            raise Unreachable(f"git {verb}: out of reach after retrying for {round(sum(retry_seconds()))}s:\n{NETWORK_DOWN}")
-        raise VcsError(f"git {verb} failed:\n{NETWORK_DOWN}", NETWORK_DOWN)
+            raise Unreachable(f"git {command}: out of reach after retrying for {round(sum(retry_seconds()))}s:\n{NETWORK_DOWN}")
+        raise VcsError(f"git {command} failed:\n{NETWORK_DOWN}", NETWORK_DOWN)
 
     def _reach(self, repo, remote, verb, retry):
         """The remote's repo, after a try on the network: `remote` is a remote's name or a path."""
         url = remote if "/" in remote else repo.config.get(_key(f"remote.{remote}.url"))
-        if url is None:
-            raise VcsError(f"fatal: '{remote}' does not appear to be a git repository\nfatal: Could not read from remote repository.")
-        self._network(verb, retry)
-        return self.world.repo_at(os.path.join(self.path, url))
+        try:
+            if url is None:
+                raise VcsError(f"fatal: '{remote}' does not appear to be a git repository\nfatal: Could not read from remote repository.")
+            self._network(verb, retry)
+            return self.world.repo_at(os.path.join(self.path, url))
+        except VcsError as e:
+            if e.detail:
+                raise
+            raise VcsError(f"git {verb.replace('_', '-')} failed:\n{e}", str(e)) from None
 
     def _advertised(self, target):
         """What the remote shows of its refs: HEAD first, then each ref by name."""
@@ -1668,7 +1686,7 @@ class FakeHost:
         self.remote = remote
         self.auto_merge, self.up_to_date, self.delete_branch = auto_merge, up_to_date, delete_branch
         self.scratch = scratch or remote.path.rstrip(os.sep) + ".merging"
-        self.prs, self.next_comment = {}, 1001
+        self.prs, self.next_comment, self.landed = {}, 1001, []  # landed: the numbers of the PRs merged, in order
         self.outages, self.calls = {}, []
 
     # What a test sets.
@@ -1690,6 +1708,10 @@ class FakeHost:
 
     def close(self, pr):
         self._pr(pr)["state"] = "closed"
+
+    def land(self, pr):
+        """Lands a PR now, whatever it waits on: the merge queue taking it."""
+        self._land(self._pr(pr))
 
     def settle(self):
         """Lands each PR waiting to merge that can now: the numbers of those that did."""
@@ -1754,6 +1776,7 @@ class FakeHost:
         finally:
             remote.worktree_remove(self.scratch)
         p["state"], p["auto"] = "merged", False
+        self.landed.append(p["number"])
         if self.delete_branch:
             remote.branch_delete(p["head"])
 
@@ -1881,6 +1904,17 @@ class MemoryStore:
     def write_text(self, name, text):
         self._put(name, text)
 
+    def remove(self, name):
+        self.registry.files.pop((self.dir, name), None)
+
+    def drop(self):
+        under = self.dir + os.sep
+        self.registry.dirs -= {d for d in self.registry.dirs if d == self.dir or d.startswith(under)}
+        for key in [k for k in self.registry.files if k[0] == self.dir or k[0].startswith(under)]:
+            del self.registry.files[key]
+        for path in [p for p in self.registry.logs if p.startswith(under)]:
+            del self.registry.logs[path]
+
     def mtime(self, name):
         found = self.registry.files.get((self.dir, name))
         return None if found is None else found[1]
@@ -1910,13 +1944,41 @@ class MemoryStore:
         return self.registry.logs.get(path)
 
     def sibling_runs(self):
-        base = os.path.dirname(self.dir)
+        return self.runs().states()
+
+    def runs(self):
+        return MemoryRuns(self.registry, os.path.dirname(self.dir))
+
+
+class MemoryRuns:
+    """`sdd.ports.Runs` in a `RunsRegistry`: the `MemoryStore`s under `base`."""
+
+    def __init__(self, registry, base):
+        self.registry, self.base = registry, os.path.normpath(base)
+
+    def store(self, name):
+        return MemoryStore(self.registry, os.path.join(self.base, name) if name else self.base)
+
+    def names(self):
         files = self.registry.files
         found = [(files[(d, "run.json")][1], os.path.basename(d)) for d in self.registry.dirs
-                 if os.path.dirname(d) == base and (d, "run.json") in files]
+                 if os.path.dirname(d) == self.base and (d, "run.json") in files]
+        return [n for _, n in sorted(found)]
+
+    def states(self):
+        files = self.registry.files
         runs = []
-        for name, path in [(None, base), *((n, os.path.join(base, n)) for _, n in sorted(found))]:
-            if (path, "run.json") in files:
+        for name in [None, *self.names()]:
+            key = (os.path.join(self.base, name) if name else self.base, "run.json")
+            if key in files:
                 with contextlib.suppress(ValueError):
-                    runs.append((name, json.loads(files[(path, "run.json")][0]) or {}))
+                    runs.append((name, json.loads(files[key][0]) or {}))
         return runs
+
+    def entries(self):
+        # A store's directory holds `agents/`, as a `FileStore` makes it; files stored as "agents/<log>" are under it.
+        dirs = {os.path.basename(d) for d in self.registry.dirs if os.path.dirname(d) == self.base}
+        if self.base in self.registry.dirs:
+            dirs.add("agents")
+        files = {n.split("/", 1)[0] for d, n in self.registry.files if d == self.base and "/" not in n}
+        return sorted([(n, True) for n in dirs] + [(n, False) for n in files - dirs])
