@@ -142,6 +142,9 @@ class Vcs(Protocol):
     def rm_cached(self, path) -> None:
         """Best effort."""
     def merge_ff_only(self, rev) -> None: ...
+    def merge_squash(self, rev) -> None:
+        """Stages what `rev` changed since it forked, without committing; raises `VcsError` on a conflict, which leaves the
+        conflicted files to `reset_hard`."""
     def switch_create(self, branch, start=None, force=False) -> None:
         """A new branch at `start` (HEAD when not given) checked out; with `force`, one that exists is moved there."""
     def branch_force(self, branch, rev) -> None:
@@ -447,6 +450,9 @@ class GitVcs:
 
     def merge_ff_only(self, rev):
         self._git("merge", "--ff-only", "-q", rev)
+
+    def merge_squash(self, rev):
+        self._git("merge", "--squash", "-q", rev)
 
     def switch_create(self, branch, start=None, force=False):
         self._git("switch", "-q", "-C" if force else "-c", branch, *([start] if start else []))
