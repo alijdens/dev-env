@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from sdd import orchestrate as so  # noqa: E402
 from sdd import orchestrate_cli as cli  # noqa: E402
 from sdd.cli import invoke  # noqa: E402
+from sdd.errors import Error  # noqa: E402
 from sdd.ports import VcsError  # noqa: E402
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
@@ -262,7 +263,8 @@ class World:
         self.clock = clock or Clock()
         self.slept = []
         self.on_sleep = None
-        self.runner.behaviours.update(worker=self.open_pr, review=self.review(), rereview=self.review())
+        if runner is None:
+            self.runner.behaviours.update(worker=self.open_pr, review=self.review(), rereview=self.review())
 
     def at(self, path):
         return self.backend.path(str(path))
@@ -4808,3 +4810,233 @@ def test_an_add_to_a_run_with_targets_refuses_a_target_whose_plan_has_a_task_ski
                             "or pass --allow-outside-prereqs to add anyway: the run waits for them")
     orchestrate_add(world, monkeypatch, "u", "n")
     assert d.store.control() == {"add": ["u", "n"]}
+
+
+# --- a driver that dies, and merges the host holds (found by test_orchestrate_dst.py) -------
+
+
+def tick_apart(world, d, times):
+    for _ in range(times):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+
+
+def dies_in_tick(world, d, monkeypatch):
+    """The driver dies at the end of its next pass, before saving it; a new one resumes the run."""
+    def dies():
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(d, "write_status", dies)
+        with pytest.raises(KeyboardInterrupt):
+            d.tick()
+    again = world.make_driver()
+    again.resume()
+    return again
+
+
+def merging(world, monkeypatch):
+    """A run of one task whose PR the host was asked to merge and holds."""
+    world.plan(("a",))
+    world.host.wait = True
+    d = world.driver()
+    tick_apart(world, d, 3)
+    assert world.requested() == [1] and d.run["tasks"]["a"]["merging"]
+    return d
+
+
+def test_a_merge_the_driver_died_right_after_is_reported_as_merged_not_as_someone_elses_change(world, monkeypatch):
+    world.plan(("a",))
+    d = world.driver()
+    tick_apart(world, d, 2)
+    again = world.drive(dies_in_tick(world, d, monkeypatch))
+    assert world.merged() == [1] and world.final(again) == {"a": "merged"}
+
+
+@pytest.mark.fake_only
+def test_a_driver_that_dies_after_removing_a_merged_tasks_worktree_still_ends_the_run(world, monkeypatch):
+    world.plan(("a",))
+    d = world.driver()
+    tick_apart(world, d, 2)
+    world.fake.outage("pr_merge")
+    tick_apart(world, d, 1)
+    assert d.run["tasks"]["a"]["queued"] and not world.merged()
+    world.fake.restore()
+    again = world.drive(dies_in_tick(world, d, monkeypatch))
+    assert world.final(again) == {"a": "merged"}
+
+
+def test_a_commit_pushed_while_the_host_holds_the_merge_has_it_withdrawn_and_the_pr_left_to_the_user(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    commit_aside(d.worktree("a"), "after the merge was asked")
+    push_head(d.worktree("a"))
+    d.tick()
+    assert world.requested() == [] and world.final(d) == {"a": "user"}
+    assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+
+
+def test_a_pr_dropped_while_the_host_holds_its_merge_has_it_withdrawn(world, monkeypatch):
+    d = merging(world, monkeypatch)
+
+    def odd(pr):
+        raise Error("gh: unexpected reply")
+
+    monkeypatch.setattr(world.host, "pr_state", odd)
+    world.runner.behaviours["triage"] = lambda call: "drop=odd"
+    d.tick()
+    d.tick()
+    assert world.requested() == [] and world.final(d) == {"a": "dropped"}
+
+
+@pytest.mark.parametrize("refusal, state", [("a check failed", None), ("odd", "user")])
+def test_a_merge_asked_by_a_driver_that_died_is_withdrawn_when_the_host_refuses_to_merge_again(world, monkeypatch, refusal, state):
+    world.plan(("a",))
+    world.host.wait = True
+    world.runner.behaviours["fix"] = lambda call: "RUNNING"
+    d = world.driver()
+    tick_apart(world, d, 2)
+    again = dies_in_tick(world, d, monkeypatch)
+    assert world.requested() == [1]
+    if state:
+        def refuse(pr, head=None):
+            raise Error("gh: unexpected reply")
+
+        monkeypatch.setattr(world.host, "pr_merge", refuse)
+    else:
+        world.fail(1, "unit-tests")
+    again.tick()
+    assert world.requested() == [] and world.final(again) == {"a": state}
+
+
+@pytest.mark.fake_only
+def test_a_driver_that_dies_as_its_pick_makes_the_worktree_picks_the_task_again(world, monkeypatch):
+    world.plan(("a",))
+    d = world.driver()
+    add = d.vcs.worktree_add
+
+    def add_then_die(*args, **kwargs):
+        add(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(d.vcs, "worktree_add", add_then_die)
+    with pytest.raises(KeyboardInterrupt):
+        d.tick()
+    again = world.make_driver()
+    again.resume()
+    world.drive(again)
+    assert world.final(again) == {"a": "merged"}
+
+
+def test_a_driver_that_dies_while_shipping_a_holds_question_holds_the_pr_after_a_restart(world, monkeypatch):
+    d = holds_on_its_branch(world)
+    create = world.host.pr_create
+
+    def die_on_the_ship(base, head, title, body):
+        if head.startswith("ship/"):
+            raise KeyboardInterrupt
+        return create(base, head, title, body)
+
+    with monkeypatch.context() as m:
+        m.setattr(world.host, "pr_create", die_on_the_ship)
+        with pytest.raises(KeyboardInterrupt):
+            tick_apart(world, d, 2)
+    again = world.make_driver()
+    again.resume()
+    again.refresh()
+    assert "q" not in again.questions  # the copy made for the ship isn't taken for main's
+    again.tick()
+    assert again.run["tasks"]["a"]["held"] == "q" and "triage" not in world.runner.roles()
+
+
+def test_a_second_hold_before_a_refresh_doesnt_ship_the_first_ones_question_again(world):
+    world.plan(("a",), ("b",))
+
+    def worker(call):
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        if slug == "b":
+            return world.runs_on(call)
+        ask_q(world.at(call.cwd))
+        return world.open_pr(call, held="q")
+
+    world.runner.behaviours["worker"] = worker
+    d = world.driver(concurrency=2)
+    tick_apart(world, d, 1)
+    d.tick()
+    assert d.run["tasks"]["a"]["held"] == "q"
+    world.on_main(answer_q, "answer q")
+    call = next(c for c in world.runner.calls if "Task b," in c.prompt)
+    wt = world.at(call.cwd)
+    path = wt / sdd("ask", "r", "--title", "Which?", "--task", "b", "--blocks", "b", cwd=wt).strip()
+    path.write_text(path.read_text().replace("## Question\n", "## Question\n\nWhich?\n").replace("## Context\n", "## Context\n\nSee b.\n"))
+    world.ends(d.run["tasks"]["b"]["agent"], world.push_pr(call, held="r"))
+    world.clock.t += 1
+    d.tick()
+    assert d.run["tasks"]["b"]["held"] == "r" and "triage" not in world.runner.roles()
+
+
+@pytest.mark.fake_only
+def test_a_merge_the_host_is_out_of_reach_to_withdraw_is_withdrawn_later_and_the_run_waits_for_it(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    commit_aside(d.worktree("a"), "after the merge was asked")
+    push_head(d.worktree("a"))
+    world.fake.outage("pr_cancel_merge")
+    d.tick()
+    d.store.update_control(lambda c: c.update(stop=True))
+    tick_apart(world, d, 2)
+    assert world.final(d) == {"a": "user"} and world.requested() == [1] and not d.run["finished"]
+    world.fake.restore()
+    assert d.tick()
+    assert world.requested() == []
+
+
+def test_a_merge_that_lands_before_it_can_be_withdrawn_is_reported_for_the_user_to_check(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    commit_aside(d.worktree("a"), "after the merge was asked")
+    push_head(d.worktree("a"))
+    world.fake.outage("pr_cancel_merge")
+    d.tick()
+    world.fake.settle()
+    world.fake.restore()
+    d.tick()
+    said = [(n["text"], n["blocking"]) for n in d.run["notices"] if n["text"].startswith("PR #1:")]
+    assert said[-1] == ("PR #1: it merged before its merge could be withdrawn: check what landed", True)
+
+
+def test_stopping_a_run_keeps_the_merge_the_host_holds(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    d.store.update_control(lambda c: c.update(stop=True))
+    assert d.tick()
+    assert world.requested() == [1]
+
+
+@pytest.mark.fake_only
+def test_resuming_a_died_pick_leaves_the_worktree_of_the_run_that_took_the_task(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # just started: its worktree is detached, with nothing in it
+    died = world.driver()
+    other = world.driver(run="other")
+    other.tick()
+    died.run["picking"] = "a"  # picked at once with the other, which took it meanwhile
+    died.save()
+    wt = other.run["tasks"]["a"]["worktree"]
+    again = world.make_driver()
+    again.resume()
+    assert B.path(wt).is_dir()
+
+
+@pytest.mark.parametrize("work", ["on a branch", "uncommitted files", "a commit of its own"])
+def test_resuming_a_died_pick_keeps_a_worktree_with_work_in_it(world, work):
+    world.plan(("a",))
+    d = world.driver()
+    wt = d.worktree("a")
+    d.vcs.worktree_add(wt, "origin/main")
+    if work == "on a branch":
+        vcs(wt).switch_create("a", "HEAD")
+    elif work == "uncommitted files":
+        (B.path(wt) / "notes.txt").write_text("mine\n")
+    else:
+        commit_aside(wt, "mine")
+    d.run["picking"] = "a"
+    d.save()
+    world.make_driver().resume()
+    assert B.path(wt).is_dir()

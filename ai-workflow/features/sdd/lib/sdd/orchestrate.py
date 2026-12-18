@@ -418,14 +418,28 @@ class Driver:
 
     def resume(self):
         self.run["pid"] = os.getpid()
-        self.run.pop("picking", None)  # a pick the driver died in, before the task had a record: the pass picks again
+        picking = self.run.pop("picking", None)  # a pick the driver died in, before the task had a record: the pass picks again
         try:
             self.ensure_orchestrator_worktree()
         except errors.Unreachable as e:
             if not self.vcs.is_dir(self.orch):
                 raise
             self.unreachable(e)
+        if picking and not self.run_elsewhere(picking):  # another run's fresh worker leaves its worktree just as unused
+            self.remove_unused_worktree(picking)
         self.save()
+
+    def remove_unused_worktree(self, slug):
+        """A pick the driver died in may have made the task's worktree: still detached on main with nothing in it, it
+        would read as an earlier attempt's in the way, and the task would wait for the user."""
+        wt = self.worktree(slug)
+        if not self.vcs.is_dir(wt):
+            return
+        at = self.at(wt)
+        with contextlib.suppress(VcsError):
+            if (at.symbolic_ref("HEAD") is None and not at.status_porcelain().strip()
+                    and not at.log("HEAD", exclude=(f"{REMOTE}/{self.default_branch()}",), limit=1)):
+                self.vcs.worktree_remove(wt, force=False)
 
     def ensure_orchestrator_worktree(self):
         self.fetch(self.repo)
@@ -890,6 +904,8 @@ class Driver:
                 self.unreachable(e)
         for slug, t in list(self.tasks()):
             self.guard(slug, self.reap, slug, t)
+        for pr in list(self.run.get("withdrawals", [])):
+            self.withdraw_merge(pr)
         for slug, t in list(self.tasks()):
             if t.get("merging"):
                 self.guard(slug, self.check_merge, slug, t)
@@ -1110,6 +1126,10 @@ class Driver:
             # Modified only: a claim adds the task's file to in-progress, which isn't a change to the task.
             changed = orch.diff_names(old, new, f"{rel}/tasks/in-progress/", f"{rel}/specs/", modified=True)
         orch.reset_hard(new)
+        if rel:
+            # A question copied here for a hold (`ship_question`) by a driver that died shipping it: untracked, it would read
+            # as open for good, and go out with the next hold.
+            orch.clean(f"{rel}/questions")
         self.run["main_seen"] = new
         self.load_data()
         self.apply_control()
@@ -1156,6 +1176,9 @@ class Driver:
         if info and info["state"] == "in-progress":
             t["seen_in_progress"] = True
         if t["seen_in_progress"] and (not info or info["state"] != "in-progress") and not t["queued"]:
+            if info and info["state"] == "done" and self.pr_merged(t):
+                self.finish_merged(slug, t)  # merged by a driver that died before saving it, or by hand
+                return
             self.drop(slug, "the task was moved out of in-progress or removed on main by someone else")
             return
         if not info:
@@ -1757,13 +1780,13 @@ class Driver:
         """Asks the host to merge the approved head. What has to pass first, the merge method and
         whether PRs land at once or through a queue are the repo's (hosting.md); the driver reads
         what came of it from the PR's state."""
-        self.fetch(t["worktree"])
-        wt = self.at(t["worktree"])
-        head = wt.rev_parse(f"{REMOTE}/{slug}")
+        # From the orchestrator's worktree: a driver that died right after a merge left the task's removed already.
+        self.fetch(self.orch)
+        orch = self.at(self.orch)
+        head = orch.rev_parse(f"{REMOTE}/{slug}")
         approved = t.get("approved_head")
-        if approved and wt.rev_parse(f"{approved}^{{commit}}", check=False) != head:
-            # The host merges the head it is given, so a commit pushed past the reviewed or decided one would land unseen.
-            self.hand_to_user(slug, f"the branch moved past the approved commit {approved[:12]} to {head[:12]}: no review covers the rest")
+        if approved and orch.rev_parse(f"{approved}^{{commit}}", check=False) != head:
+            self.moved_past_approved(slug, t, approved, head)
             return
         try:
             self.hosted("pr-merge", t["pr"], head)
@@ -1771,7 +1794,9 @@ class Driver:
             raise
         except Error as e:
             state = self.hosted("pr-state", t["pr"]).strip()
-            if state.split()[:1] in (["conflict"], ["behind"], ["failed"]):
+            if state.split()[:1] == ["merged"]:
+                self.merged(slug, t)  # by a driver that died before saving it, or by hand
+            elif state.split()[:1] in (["conflict"], ["behind"], ["failed"]):
                 self.merge_returned(slug, t, state)
             else:
                 self.hand_to_user(slug, f"the host refused the merge: {last_line(e)}")
@@ -1787,18 +1812,60 @@ class Driver:
         elif kind == "closed":
             self.hand_to_user(slug, f"PR #{t['pr']} was closed without merging")
         elif kind in ("conflict", "behind", "failed"):
-            try:
-                self.hosted("pr-cancel-merge", t["pr"])  # a fix pushed meanwhile mustn't land unreviewed
-            except errors.Unreachable:
-                raise
-            except Error:
-                pass
             self.merge_returned(slug, t, state)
         elif kind not in ("open", "waiting"):
             raise Failure(["sdd", "host", "pr-state", str(t["pr"])], f"not a PR state: {state or 'no output'}")
+        else:
+            # A host that waits keeps the merge it was asked for when the branch moves, and lands the new head.
+            heads = self.at(self.orch).ls_remote(REMOTE, f"refs/heads/{slug}", retry=False)
+            if heads and heads[0][0] != t["merging"]:
+                self.moved_past_approved(slug, t, t["merging"], heads[0][0])
+
+    def cancel_merge(self, pr):
+        try:
+            self.hosted("pr-cancel-merge", pr)
+        except errors.Unreachable:
+            raise
+        except Error:
+            pass  # there may be none waiting
+
+    def withdraw_merge(self, pr):
+        """Withdraws the merge the host may be waiting on for a task the run stops watching. While the host is out of
+        reach it stays in the run, which tries again each pass and doesn't end before it gets through."""
+        pending = self.run.setdefault("withdrawals", [])
+        try:
+            self.cancel_merge(pr)
+            merged = pr in pending and self.pr_merged({"pr": pr})  # the host may have landed it during the outage
+        except errors.Unreachable as e:
+            self.unreachable(e)
+            if pr not in pending:
+                pending.append(pr)
+                self.notice(f"PR #{pr}: its merge couldn't be withdrawn yet, so a commit pushed to it could still land; "
+                            "the run tries again", blocking=True)
+            return
+        if pr in pending:
+            pending.remove(pr)
+            self.notice(f"PR #{pr}: it merged before its merge could be withdrawn: check what landed" if merged
+                        else f"PR #{pr}: its merge is withdrawn", blocking=merged)
+
+    def moved_past_approved(self, slug, t, approved, head):
+        """The host merges the head it has, so a commit pushed past the reviewed or decided one would land unseen:
+        handing the task over withdraws the merge."""
+        self.hand_to_user(slug, f"the branch moved past the approved commit {approved[:12]} to {head[:12]}: no review covers the rest")
+
+    def pr_merged(self, t):
+        if not t["pr"]:
+            return False
+        try:
+            return self.hosted("pr-state", t["pr"]).split()[:1] == ["merged"]
+        except errors.Unreachable:
+            raise
+        except Error:
+            return False
 
     def merge_returned(self, slug, t, state):
         """The host can't land the PR as it is: the next fix worker makes it landable, and a review follows."""
+        self.cancel_merge(t["pr"])  # a fix pushed meanwhile mustn't land unreviewed; asked, maybe, by a driver that died before saving it
         t["merging"], t["queued"] = None, False
         t["merge_returns"] = t.get("merge_returns", 0) + 1
         if t["merge_returns"] > MERGE_RETURN_CAP:
@@ -1823,6 +1890,10 @@ class Driver:
         if self.data_rel() is None:
             proj = self.project()
             self.call(["sdd", "done", slug, "--merge"], ops.done, proj, self.at(self.orch), self.host_at(proj.repo.path), slug, merge=True)
+        self.finish_merged(slug, t)
+
+    def finish_merged(self, slug, t):
+        """Lets go of a task whose PR is merged and which main has, or is about to have, as done."""
         self.finalize(slug, "merged", f"PR #{t['pr']} merged at risk {t.get('risk')}")
         self.run["picked_merged"] = self.run.get("picked_merged", 0) + 1
         self.last_refresh = None  # dependents may be ready now
@@ -1832,27 +1903,29 @@ class Driver:
     def hold(self, slug, t, q):
         """The PR waits on a question only the user answers: the question goes to main so the
         decisions band shows it, and the slot is freed."""
-        again = t.get("holding") == q
         t["holding"] = q  # until it is held: a step that fails on the way runs the hold again, never the PR on without it
         rel = self.data_rel()
         if rel:
-            self.ship_question(slug, t, q, rel, again)
+            self.ship_question(slug, t, q, rel)
         t["holding"] = None
         t["held"], t["held_since"] = q, self.clock()
         # Nobody works on the PR while it's held: whichever run takes it on once it's answered takes the lock.
         self.release_owner(t)
         self.notice(f"{slug}: PR #{t['pr']} is held on question {q}; answer it to let the run go on", slug=slug, blocking=True)
 
-    def ship_question(self, slug, t, q, rel, again):
-        """Puts the PR's question on main, unless it is there. `again`: an earlier try failed on the way."""
+    def ship_question(self, slug, t, q, rel):
+        """Puts the PR's question on main, unless it is there."""
         path = os.path.join(rel, "questions", "open", f"{q}.md")
         src, dst = os.path.join(t["worktree"], path), os.path.join(self.orch, path)
         orch = self.at(self.orch)
         if not orch.exists(src) or self.question_landed(t, q, rel):
             return
         branch = f"ship/hold-{slug}-{q}"
-        if again:
-            quietly(orch.delete_remote_branch, REMOTE, branch)  # what the earlier try left would refuse this one's push
+        # What an earlier try left would refuse this one's push; a driver that died in it kept no record of the try.
+        quietly(orch.delete_remote_branch, REMOTE, branch)
+        # An earlier hold's copy stays until the next refresh, and would go out again, answered on main since or not.
+        orch.reset_hard()
+        orch.clean(f"{rel}/questions")
         orch.copy_file(src, dst)
         try:
             proj = self.project()
@@ -2245,8 +2318,13 @@ class Driver:
         # Ready now, so a task claimed at the drop has been released since.
         return snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", [])))
 
-    def finalize(self, slug, state, reason, keep_worktree=False):
+    def finalize(self, slug, state, reason, keep_worktree=False, keep_merge=False):
         t = self.run["tasks"][slug]
+        if (t["queued"] or t.get("merging")) and state in ("user", "dropped") and not keep_merge:
+            # Nothing watches it from here on, so a commit pushed later would land unreviewed. `queued` alone: the merge
+            # may have been asked by a driver that died before saving it.
+            self.withdraw_merge(t["pr"])
+            t["merging"] = None
         if t["agent"]:
             self.runner.stop(t["agent"]["pid"])
             self.hand_back(t, t["agent"])
@@ -2610,7 +2688,7 @@ class Driver:
                 t = self.run["tasks"][slug]
                 if t.get("merging"):
                     # Its head is pushed, and the host may delete the branch once merged: pushing it again would bring it back.
-                    self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}")
+                    self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}", keep_merge=True)
                     continue
                 reason = "the run stopped before this task's next step"
                 self.finalize(slug, "user", reason, keep_worktree=True)
@@ -2749,6 +2827,8 @@ class Driver:
         return False
 
     def end(self, how):
+        if self.run.get("withdrawals"):  # nothing would retry them after the run
+            return self.moving()
         self.run["blocked"] = None
         if self.list:  # empty when a resumed run stops before it could read main
             # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The
