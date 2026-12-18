@@ -2091,12 +2091,19 @@ class Driver:
 
     def remote_head(self, slug):
         """The head of the task's branch on the remote, fetched, or None when it isn't pushed."""
-        # A branch that isn't there lists nothing: a failure isn't "not pushed", which would start the pick from main.
-        heads = self.vcs.ls_remote(REMOTE, f"refs/heads/{slug}")
-        if not heads:
-            return None
-        # Unfetched, the head isn't here to compare with main, and the pushed attempt would read as nothing to resume.
-        self.vcs.fetch(REMOTE, f"+refs/heads/{slug}:refs/remotes/{REMOTE}/{slug}")
+        # Tried once, as the old script did: the refresh that looks at an obstructed task again is the retry, and a wait
+        # here would stall the loop past its injected sleep.
+        try:
+            # A branch that isn't there lists nothing: a failure isn't "not pushed", which would start the pick from main.
+            heads = self.vcs.ls_remote(REMOTE, f"refs/heads/{slug}", retry=False)
+            if not heads:
+                return None
+            # Unfetched, the head isn't here to compare with main, and the pushed attempt would read as nothing to resume.
+            self.vcs.fetch(REMOTE, f"+refs/heads/{slug}:refs/remotes/{REMOTE}/{slug}", retry=False)
+        except VcsError as e:
+            if NETWORK_RE.search(e.detail):
+                raise Unreachable(e.cmd, e.detail) from None
+            raise
         return heads[0][0]
 
     def is_ancestor(self, a, b):

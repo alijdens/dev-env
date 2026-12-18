@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -476,6 +477,7 @@ def test_a_task_goes_from_its_worker_through_review_to_merge_and_frees_its_depen
     first, review = world.runner.calls[:2]
     wt = os.path.join(d.wt_root, "a")
     assert first.prompt == f"Follow {d.docs}/role-worker.md. Task a, worktree {wt}."
+    assert os.path.isfile(os.path.join(so.docs_dir(), "role-worker.md"))
     assert review.prompt.startswith(f"Follow {d.docs}/role-review.md. Task a, PR 1, round: 1, checks: ")
     assert world.host_calls("pr-ready") == [["pr-ready", "1"], ["pr-ready", "2"]]
     assert world.host_calls("pr-approve") == [["pr-approve", "1"], ["pr-approve", "2"]]
@@ -1639,11 +1641,14 @@ def test_a_task_another_run_here_lets_go_before_its_claim_is_taken_by_the_run_th
     assert [c.cwd for c in world.runner.calls if "Task c," in c.prompt][-1] == first.worktree("c")
 
 
-def test_a_pushed_attempt_that_cant_be_fetched_isnt_taken_for_no_attempt(world):
+def test_a_pushed_attempt_that_cant_be_fetched_isnt_taken_for_no_attempt(world, monkeypatch):
     world.plan(("c",))
     d = world.driver()
     pushed_branch(world, "c", "remote work")
     git("update-ref", "refs/remotes/origin/c/x", "HEAD", cwd=world.repo)  # refs/remotes/origin/c can't be written now
+    # The look is tried once: the next refresh is its retry, and a real wait would stall the loop.
+    monkeypatch.setenv("SDD_RETRY_SECONDS", "30")
+    monkeypatch.setattr(time, "sleep", lambda s: pytest.fail(f"slept {s}s outside the driver's sleep"))
     with pytest.raises(VcsError, match="cannot lock ref"):
         d.resume_point("c", act=False)
 
