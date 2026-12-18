@@ -425,7 +425,7 @@ class Driver:
             if not self.vcs.is_dir(self.orch):
                 raise
             self.unreachable(e)
-        if picking:
+        if picking and not self.run_elsewhere(picking):  # another run's fresh worker leaves its worktree just as unused
             self.remove_unused_worktree(picking)
         self.save()
 
@@ -904,6 +904,8 @@ class Driver:
                 self.unreachable(e)
         for slug, t in list(self.tasks()):
             self.guard(slug, self.reap, slug, t)
+        for pr in list(self.run.get("withdrawals", [])):
+            self.withdraw_merge(pr)
         for slug, t in list(self.tasks()):
             if t.get("merging"):
                 self.guard(slug, self.check_merge, slug, t)
@@ -1819,18 +1821,34 @@ class Driver:
             if heads and heads[0][0] != t["merging"]:
                 self.moved_past_approved(slug, t, t["merging"], heads[0][0])
 
-    def cancel_merge(self, t):
+    def cancel_merge(self, pr):
         try:
-            self.hosted("pr-cancel-merge", t["pr"])
+            self.hosted("pr-cancel-merge", pr)
         except errors.Unreachable:
             raise
         except Error:
             pass  # there may be none waiting
 
+    def withdraw_merge(self, pr):
+        """Withdraws the merge the host may be waiting on for a task the run stops watching. While the host is out of
+        reach it stays in the run, which tries again each pass and doesn't end before it gets through."""
+        pending = self.run.setdefault("withdrawals", [])
+        try:
+            self.cancel_merge(pr)
+        except errors.Unreachable as e:
+            self.unreachable(e)
+            if pr not in pending:
+                pending.append(pr)
+                self.notice(f"PR #{pr}: its merge couldn't be withdrawn yet, so a commit pushed to it could still land; "
+                            "the run tries again", blocking=True)
+            return
+        if pr in pending:
+            pending.remove(pr)
+            self.notice(f"PR #{pr}: its merge is withdrawn")
+
     def moved_past_approved(self, slug, t, approved, head):
-        """The host merges the head it has, so a commit pushed past the reviewed or decided one would land unseen."""
-        self.cancel_merge(t)  # one asked before this head, possibly by a driver that died before saving it
-        t["merging"] = None
+        """The host merges the head it has, so a commit pushed past the reviewed or decided one would land unseen:
+        handing the task over withdraws the merge."""
         self.hand_to_user(slug, f"the branch moved past the approved commit {approved[:12]} to {head[:12]}: no review covers the rest")
 
     def pr_merged(self, t):
@@ -1845,7 +1863,7 @@ class Driver:
 
     def merge_returned(self, slug, t, state):
         """The host can't land the PR as it is: the next fix worker makes it landable, and a review follows."""
-        self.cancel_merge(t)  # a fix pushed meanwhile mustn't land unreviewed; asked, maybe, by a driver that died before saving it
+        self.cancel_merge(t["pr"])  # a fix pushed meanwhile mustn't land unreviewed; asked, maybe, by a driver that died before saving it
         t["merging"], t["queued"] = None, False
         t["merge_returns"] = t.get("merge_returns", 0) + 1
         if t["merge_returns"] > MERGE_RETURN_CAP:
@@ -2303,7 +2321,7 @@ class Driver:
         if (t["queued"] or t.get("merging")) and state in ("user", "dropped") and not keep_merge:
             # Nothing watches it from here on, so a commit pushed later would land unreviewed. `queued` alone: the merge
             # may have been asked by a driver that died before saving it.
-            quietly(self.hosted, "pr-cancel-merge", t["pr"], failing=Error)
+            self.withdraw_merge(t["pr"])
             t["merging"] = None
         if t["agent"]:
             self.runner.stop(t["agent"]["pid"])
@@ -2807,6 +2825,8 @@ class Driver:
         return False
 
     def end(self, how):
+        if self.run.get("withdrawals"):  # nothing would retry them after the run
+            return self.moving()
         self.run["blocked"] = None
         if self.list:  # empty when a resumed run stops before it could read main
             # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The

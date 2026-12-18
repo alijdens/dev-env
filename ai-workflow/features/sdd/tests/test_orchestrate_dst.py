@@ -765,12 +765,15 @@ def forgets_held_prs_on_resume(monkeypatch):
 
 # Each search starts at the first seed that catches the rule today, so it costs one run.
 @pytest.mark.fake_only
-@pytest.mark.parametrize("breaks, seeds", [(merges_past_the_approved_commit, range(18, 200)), (forgets_held_prs_on_resume, range(33, 200))])
-def test_dst_invariants_catch_a_broken_rule(breaks, seeds, monkeypatch):
+@pytest.mark.parametrize("breaks, seeds, caught", [(merges_past_the_approved_commit, range(18, 200), "past the approved"),
+                                                  (forgets_held_prs_on_resume, range(33, 200), "its record is gone")])
+def test_dst_invariants_catch_a_broken_rule(breaks, seeds, caught, monkeypatch):
     breaks(monkeypatch)
     for seed in seeds:
         try:
             SimHarness(seed, monkeypatch).run()
-        except Violation:
+        except Violation as e:
+            # The first line is the violation; the trace and notices below it may hold the same words.
+            assert caught in str(e).splitlines()[0], str(e)
             return
     pytest.fail(f"no seed of {seeds} caught it")

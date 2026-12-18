@@ -4972,3 +4972,58 @@ def test_a_second_hold_before_a_refresh_doesnt_ship_the_first_ones_question_agai
     world.clock.t += 1
     d.tick()
     assert d.run["tasks"]["b"]["held"] == "r" and "triage" not in world.runner.roles()
+
+
+@pytest.mark.fake_only
+def test_a_merge_the_host_is_out_of_reach_to_withdraw_is_withdrawn_later_and_the_run_waits_for_it(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    commit_aside(d.worktree("a"), "after the merge was asked")
+    push_head(d.worktree("a"))
+    world.fake.outage("pr_cancel_merge")
+    d.tick()
+    d.store.update_control(lambda c: c.update(stop=True))
+    tick_apart(world, d, 2)
+    assert world.final(d) == {"a": "user"} and world.requested() == [1] and not d.run["finished"]
+    world.fake.restore()
+    assert d.tick()
+    assert world.requested() == []
+
+
+def test_stopping_a_run_keeps_the_merge_the_host_holds(world, monkeypatch):
+    d = merging(world, monkeypatch)
+    d.store.update_control(lambda c: c.update(stop=True))
+    assert d.tick()
+    assert world.requested() == [1]
+
+
+@pytest.mark.fake_only
+def test_resuming_a_died_pick_leaves_the_worktree_of_the_run_that_took_the_task(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = lambda call: "RUNNING"  # just started: its worktree is detached, with nothing in it
+    died = world.driver()
+    other = world.driver(run="other")
+    other.tick()
+    died.run["picking"] = "a"  # picked at once with the other, which took it meanwhile
+    died.save()
+    wt = other.run["tasks"]["a"]["worktree"]
+    again = world.make_driver()
+    again.resume()
+    assert B.path(wt).is_dir()
+
+
+@pytest.mark.parametrize("work", ["on a branch", "uncommitted files", "a commit of its own"])
+def test_resuming_a_died_pick_keeps_a_worktree_with_work_in_it(world, work):
+    world.plan(("a",))
+    d = world.driver()
+    wt = d.worktree("a")
+    d.vcs.worktree_add(wt, "origin/main")
+    if work == "on a branch":
+        vcs(wt).switch_create("a", "HEAD")
+    elif work == "uncommitted files":
+        (B.path(wt) / "notes.txt").write_text("mine\n")
+    else:
+        commit_aside(wt, "mine")
+    d.run["picking"] = "a"
+    d.save()
+    world.make_driver().resume()
+    assert B.path(wt).is_dir()
