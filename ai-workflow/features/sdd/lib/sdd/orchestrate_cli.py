@@ -447,6 +447,21 @@ def set_continue(c, args):
     c.setdefault("continue", []).append(args.target)
 
 
+def cmd_concurrency(args):
+    if args.n < 1:
+        raise Error(f"concurrency {args.n}: give a number of tasks, 1 or more")
+    store = going_run(args)
+    current = store.read("run.json")["settings"]["concurrency"]
+    replaced = []
+
+    def ask(c):
+        replaced.append(c.get("concurrency", current))  # a request not applied yet is what this one replaces
+        c["concurrency"] = args.n
+
+    store.update_control(ask)
+    print(f"asked run {store.name} to run {args.n} task{'' if args.n == 1 else 's'} at once (now {replaced[0]}); it applies it at its next pass")
+
+
 def cmd_add(args):
     """Asks a run going to take tasks in at its next pass. The slugs are checked against main here, so a typo fails
     in the user's terminal; the driver decides the rest on its own fresh view of main."""
@@ -738,6 +753,11 @@ def main():
     s.add_argument("slug")
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.set_defaults(fn=control_cmd(set_resume))
+
+    s = sub.add_parser("concurrency", help="change how many tasks are in flight at once, from the run's next pass; lowering it stops nothing")
+    s.add_argument("n", type=int)
+    s.add_argument("--run", metavar="NAME", help=run_help)
+    s.set_defaults(fn=cmd_concurrency)
 
     s = sub.add_parser("targets", help="replace the targets and their order")
     s.add_argument("slugs", nargs="+")

@@ -4324,6 +4324,97 @@ def test_the_commands_reach_a_run_through_its_control_file(world, monkeypatch, c
     assert "a\tworker" in orchestrate("status") and "- a: started" in orchestrate("status")
 
 
+def concurrency(d, n):
+    """What `sdd orchestrate concurrency` leaves for the driver."""
+    d.store.update_control(lambda c: c.update(concurrency=n))
+
+
+def test_concurrency_reaches_a_going_run_through_its_control_file_saying_what_it_replaces(world, monkeypatch, capsys):
+    store = world.store(RUN_R)
+    store.write("run.json", {"pid": None, "finished": None, "settings": {"concurrency": 1}})
+
+    def orchestrate(*args):
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "concurrency", *args])
+        cli.main()
+
+    with pytest.raises(SystemExit, match="1 or more"):
+        orchestrate("0")
+    assert store.control() == {}
+    orchestrate("3", "--run", "r")
+    orchestrate("2")
+    assert store.control() == {"concurrency": 2}
+    assert capsys.readouterr().out.splitlines() == ["asked run r to run 3 tasks at once (now 1); it applies it at its next pass",
+                                                    "asked run r to run 2 tasks at once (now 3); it applies it at its next pass"]
+    store.write("run.json", {"pid": None, "finished": {"at": 1, "how": "done"}})
+    with pytest.raises(SystemExit, match="run r is finished"):
+        orchestrate("4")
+    assert store.control() == {"concurrency": 2}
+
+
+def test_a_raised_concurrency_is_applied_at_the_next_pass_without_a_refresh_and_picks_another_task(world):
+    world.plan(("a",), ("b",))
+    world.runner.behaviours.update(worker=[world.runs_on, world.runs_on])
+    d = world.driver()
+    d.tick()
+    assert [s for s, _ in d.tasks()] == ["a"]
+    refreshed = d.last_refresh
+
+    concurrency(d, 2)
+    d.tick()
+    assert [s for s, _ in d.tasks()] == ["a", "b"]
+    assert d.last_refresh == refreshed
+    assert d.store.control() == {}
+    assert "concurrency 2, was 1" in [n["text"] for n in d.run["notices"]]
+    assert d.store.read("status.json")["settings"]["concurrency"] == 2
+
+
+def test_a_lowered_concurrency_stops_nothing_and_picks_again_only_once_in_flight_is_below_it(world):
+    world.plan(("a",), ("b",), ("c",))
+    world.runner.behaviours.update(worker=[world.runs_on, world.runs_on, world.open_pr])
+    d = world.driver(concurrency=2)
+    d.tick()
+    agents = {s: t["agent"]["pid"] for s, t in d.tasks()}
+    workers = dict(zip("ab", world.runner.calls))
+    assert list(agents) == ["a", "b"]
+
+    concurrency(d, 1)
+    d.tick()
+    assert {s: t["agent"]["pid"] for s, t in d.tasks()} == agents and set(agents.values()) <= world.runner.running
+
+    def end(slug):
+        finish_running_worker(world, d, slug, workers[slug])
+        for _ in range(10):
+            d.tick()
+            if d.run["tasks"][slug]["final"]:
+                return
+            world.clock.t += so.REFRESH_SECONDS + 1
+        raise AssertionError(f"{slug} never ended")
+
+    end("a")
+    assert d.run["tasks"]["a"]["final"]["state"] == "merged"
+    assert "c" not in d.run["tasks"]  # `b` alone fills the one slot
+    end("b")
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "b": "merged", "c": "merged"}
+
+
+def test_a_changed_concurrency_is_kept_by_a_resumed_run_and_by_the_ended_one_started_again(world, monkeypatch):
+    world.plan(("a",))
+    start_detached(world, monkeypatch, "a", "--run", "r")
+    first = world.make_driver(RUN_R)
+    first.resume()
+    concurrency(first, 3)
+    first.tick()
+
+    resumed = world.make_driver(RUN_R)
+    assert resumed.settings["concurrency"] == 3
+    resumed.resume()
+    world.drive_and_stop(resumed)
+
+    start_detached(world, monkeypatch, "--run", "r")
+    assert world.make_driver(RUN_R).settings["concurrency"] == 3
+
+
 def add(d, *slugs):
     """What `sdd orchestrate add` leaves for the driver."""
     d.store.update_control(lambda c: c.update(add=c.get("add", []) + list(slugs)))

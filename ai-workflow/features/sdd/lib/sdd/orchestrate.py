@@ -890,6 +890,8 @@ class Driver:
         control = self.store.control()
         if any(k in control for k in CONTROL_ON_REFRESH):
             self.last_refresh = None  # applied against main as it is now, so a task planned a moment ago is found
+        if "concurrency" in control:
+            self.apply_concurrency()
         if control.get("stop_now") and not self.run.get("stopping_now"):
             self.run["stopping_now"] = True
             for slug, t in self.tasks():
@@ -930,6 +932,13 @@ class Driver:
     def stopping(self):
         control = self.store.control()
         return bool(control.get("stop") or control.get("stop_now"))
+
+    def apply_concurrency(self):
+        taken = []
+        self.store.update_control(lambda c: taken.append(c.pop("concurrency")))
+        old, self.settings["concurrency"] = self.settings["concurrency"], taken[0]
+        self.notice(f"concurrency {taken[0]}, was {old}")
+        self.save()  # off the control file already: a driver dying later in the pass would lose it
 
     def apply_control(self):
         """Scope changes the commands asked for, against main as the refresh just read it, a pending `targets` before
