@@ -6,6 +6,7 @@ import builtins
 import inspect
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -174,3 +175,13 @@ def test_the_repo_and_the_host_are_reached_only_when_used(tmp_path):
     assert sdd.cli.run_spec(spec, argparse.Namespace(dir=None, main=False, slug="a"), ctx, out, io.StringIO()) == 0 and out.getvalue() == "a\n"
     with pytest.raises(sdd.Error, match="not inside a git repository"):
         sdd.cli.run_spec(spec, argparse.Namespace(dir=None, main=False, slug="reach"), ctx, out, io.StringIO())
+
+
+def test_the_data_host_runs_in_a_separate_data_repo_and_the_host_in_the_code_repo(tmp_path):
+    code, data = (tmp_path / "code").resolve(), (tmp_path / "data").resolve()
+    for repo in (code, data):
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, stdin=subprocess.DEVNULL)
+    assert sdd.cli.invoke(["init", "../data"], cwd=code).returncode == 0
+    hosts = sdd.cli.context_values(["host", "data_host"], sdd.cli.Context(sdd.GitVcs(str(code))), None)
+    assert (hosts["host"].path, hosts["data_host"].path) == (str(code), str(data))
