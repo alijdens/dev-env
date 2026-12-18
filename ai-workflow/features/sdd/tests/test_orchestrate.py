@@ -1779,10 +1779,14 @@ def test_a_remote_out_of_reach_while_the_run_looks_again_at_a_task_waiting_on_th
     d.tick()
     why = d.run["obstructed"]["c"]
 
-    def out_of_reach(slug):
-        raise so.Unreachable(["git", "ls-remote"], "fatal: Could not resolve host: example.com")
+    ls_remote = d.vcs.ls_remote
 
-    monkeypatch.setattr(d, "remote_head", out_of_reach)
+    def out_of_reach(remote, *patterns, retry=True):
+        if "refs/heads/c" in patterns:
+            raise VcsError("git ls-remote failed", "fatal: Could not resolve host: example.com", ["git", "ls-remote"])
+        return ls_remote(remote, *patterns, retry=retry)
+
+    monkeypatch.setattr(d.vcs, "ls_remote", out_of_reach)
     git("worktree", "remove", str(other), cwd=world.repo)
     pings = len(world.pings.sent)
     world.clock.t += so.REFRESH_SECONDS + 1
