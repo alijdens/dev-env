@@ -76,6 +76,16 @@ def test_refused_arguments_exit_with_their_code(tmp_path, argv, code, err):
     assert r.returncode == code and err in r.stderr and not r.stdout
 
 
+@pytest.mark.parametrize("raised, expected", [
+    (SystemExit(None), (0, "", "")), (SystemExit(3), (3, "", "")), (SystemExit("why"), (1, "", "why\n")),
+    (sdd.Error("no"), (1, "", "sdd: no\n")), (sdd.Unreachable("offline"), (75, "", "sdd: offline\n"))])
+def test_invoke_returns_an_exit_code_whatever_the_command_raises(tmp_path, monkeypatch, raised, expected):
+    def command(*args):
+        raise raised
+    monkeypatch.setattr(sdd.cli, "run_spec", command)
+    assert sdd.cli.invoke(["root"], cwd=tmp_path) == expected
+
+
 class Found:
     def __init__(self, warnings, data):
         self.warnings, self.data = warnings, data

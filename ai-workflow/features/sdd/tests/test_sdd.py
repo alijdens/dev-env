@@ -3262,16 +3262,6 @@ def test_a_command_runs_in_the_given_directory_wherever_the_process_is(planned, 
     assert list(unrelated.iterdir()) == []
 
 
-@pytest.mark.parametrize("raised, expected", [
-    (SystemExit(None), (0, "", "")), (SystemExit(3), (3, "", "")), (SystemExit("why"), (1, "", "why\n")),
-    (sdd.Error("no"), (1, "", "sdd: no\n")), (sdd.Unreachable("offline"), (75, "", "sdd: offline\n"))])
-def test_invoke_returns_an_exit_code_whatever_the_command_raises(repo, monkeypatch, raised, expected):
-    def command(*args):
-        raise raised
-    monkeypatch.setattr(sdd.cli, "run_spec", command)
-    assert sdd.cli.invoke(["root"], cwd=repo) == expected
-
-
 def test_invoke_uses_the_vcs_and_host_it_is_given(shared, tmp_path):
     class Host:
         def pr_find(self, branch):
