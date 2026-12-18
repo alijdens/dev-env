@@ -5,6 +5,7 @@ after: [orchestrate-in-process-sdd]
 arch: [2026-12-17-ports-and-dst-for-sdd-testing, 2026-11-25-runs-share-a-repo-through-git]
 rules: []
 spec: [sdd-library-and-dst]
+claimed: 2026-12-18T09:27:26-03:00 axel.lijdens@gmail.com b84c58 run=axel-Precision-5570:orchestrate-dst-harness
 ---
 
 ## Goal
