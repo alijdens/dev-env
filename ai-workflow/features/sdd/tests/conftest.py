@@ -23,6 +23,8 @@ GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CON
 
 def pytest_addoption(parser):
     parser.addoption("--real-vcs", action="store_true", help="run sdd's tests against real git and files instead of the in-memory fakes")
+    parser.addoption("--dst-seed", type=int, help="replay one seed of the orchestrator's simulation (test_orchestrate_dst.py)")
+    parser.addoption("--dst-seeds", type=int, help="how many seeds the orchestrator's simulation runs (else DST_SEEDS, else its default)")
 
 
 def pytest_configure(config):

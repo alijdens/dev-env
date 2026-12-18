@@ -45,6 +45,8 @@ Why: in turnos run `all-3` (2026-12-16), 12 of 17 drops were checks broken by ma
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
 
+What merges is what was reviewed: a merge the host is waiting on is withdrawn when the branch moves, and when the run drops the task or leaves it to the user, except a stopped run's, which is theirs to watch. A commit pushed between the run's looks at the branch can still land.
+
 ## A fix round resolves a conflict with main it finds
 
 Every fix round, whatever its findings, merges main when the branch conflicts with it and resolves the conflict, and the re-review reviews that resolution. A branch only behind main isn't merged for this.

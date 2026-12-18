@@ -4,7 +4,7 @@ areas: [core/secrets]
 after: [install-feature-lib]
 arch: [2026-12-17-features-ship-stdlib-libraries-beside-bin]
 rules: []
-spec: [sdd-library-and-dst]
+spec: []
 ---
 
 ## Goal
