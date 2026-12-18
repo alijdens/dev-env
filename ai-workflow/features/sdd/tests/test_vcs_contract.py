@@ -172,6 +172,20 @@ def test_revisions(b):
     assert detached.symbolic_ref("HEAD") is None and detached.rev_parse("HEAD") == c1
 
 
+def test_a_commit_another_clone_made_is_missing_until_fetched(b):
+    vcs, host, _ = b()
+    other = b.clone(host.remote, at(b, "other"))
+    c = commit(other, {"n.md": vcs.read_file("README.md")})  # its blob is one this repo has
+    assert [vcs.rev_parse(f"{c}{s}", check=False) for s in ("^{commit}", "^{tree}", "~1")] == [None, None, None]
+    assert not vcs.cat_file_exists(f"{c}^{{commit}}") and not vcs.cat_file_exists(f"{c}:n.md")
+    with pytest.raises(FileNotFoundError):
+        vcs.read_file("n.md", rev=c)
+    assert vcs.batch_read_blobs(c, ["n.md"]) == {}
+    other.push("origin", "HEAD:refs/heads/main")
+    vcs.fetch("origin", "main")
+    assert vcs.cat_file_exists(f"{c}^{{commit}}") and vcs.read_file("n.md", rev=c) == vcs.read_file("README.md")
+
+
 # --- merges -------------------------------------------------------------------------------
 
 

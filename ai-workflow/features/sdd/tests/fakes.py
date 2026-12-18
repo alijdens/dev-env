@@ -750,7 +750,8 @@ class FakeVcs:
         """The object `rev` names, git's revision syntax as sdd uses it; None when it names none."""
         if ":" in rev and not rev.startswith(":"):
             base, _, path = rev.partition(":")
-            flat = self._flat_of(self._resolve(repo, wt, base or "HEAD"))
+            sha = self._resolve(repo, wt, base or "HEAD")
+            flat = self._flat_of(sha) if sha in repo.objs else None
             if flat is None:
                 return None
             path = os.path.normpath(os.path.join(self._prefix(wt), path)) if path.startswith(("./", "../")) else path.strip("/")
@@ -764,7 +765,7 @@ class FakeVcs:
         if not m or m.start() == 0:
             return self._ref(repo, wt, rev)
         sha = self._resolve(repo, wt, rev[:m.start()])
-        obj = self.world.objects.get(sha) if sha else None
+        obj = self.world.objects.get(sha) if sha in repo.objs else None
         suffix = m.group(1)
         if obj is None:
             return None

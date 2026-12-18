@@ -18,7 +18,7 @@ Turn `sdd` (and `secrets`) into stdlib-only Python libraries behind thin declara
 - **Library usage:** Callers (`sdd-orchestrate`, tests) import `sdd` directly, open a `Project` against a `Vcs` implementation, take one `Project.snapshot()` per refresh, and call pure `sdd.ops` functions returning typed dataclasses/dicts.
 - **Testing modes:**
   - `pytest` (optionally with `-n 8` via `pytest-xdist`) runs domain and orchestrator tests against `FakeVcs`, `FakeHost`, and `MemoryStore`, runs `test_vcs_contract.py` against **both** `GitVcs` and `FakeVcs`, runs a reduced-scope real-`git` + subprocess E2E smoke suite, and runs seeded DST simulations.
-  - `pytest --real-vcs` (or `SDD_TEST_VCS=git`) swaps the shared fixture to real `GitVcs` + `FileStore` across all domain and deterministic scenario tests (skipping `@pytest.mark.fake_only` randomized fault storms).
+  - `pytest --real-vcs` (or `SDD_TEST_VCS=git`) swaps the shared fixture to real `GitVcs` + `FileStore` across all domain and deterministic scenario tests (skipping `@pytest.mark.fake_only` randomized fault storms). pytest only accepts `--real-vcs` when the path it is given is `ai-workflow/features/sdd/tests` or a file in it, since the option lives in that directory's `conftest.py`; from a parent path such as `ai-workflow/features`, use `SDD_TEST_VCS=git`.
   - `pytest -k test_dst --dst-seed=<N>` replays any failing DST seed deterministically in milliseconds; `DST_SEEDS=<N>` / `--dst-seeds=<N>` controls sweep depth.
 
 ## Shape
