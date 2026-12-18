@@ -27,6 +27,7 @@ sys.path.insert(0, str(LIB))
 
 import sdd  # noqa: E402
 import sdd.cli  # noqa: E402
+import sdd.ops  # noqa: E402
 import sdd.project  # noqa: E402
 
 FAKE_GH = """\
@@ -394,6 +395,8 @@ def test_ready_reports_a_dependency_cycle_instead_of_crashing(repo):
     r = run("ready", cwd=repo)
     assert r.stdout == "x\ttodo\tX\t0\t\t\t\n"
     assert "dependency cycle: a -> b -> a" in r.stderr
+    r = run("ready", "--json", cwd=repo)
+    assert json.loads(r.stdout)["cycle"] == ["a", "b", "a"] and "dependency cycle: a -> b -> a" in r.stderr
     assert fails("ready", "--for", "t", cwd=repo) == "sdd: dependency cycle: a -> b -> a\n"
 
 
@@ -3150,8 +3153,8 @@ def query_everything(snapshot):
     """Everything the read-only commands take from a snapshot, as text."""
     data = sdd.project.Loaded(snapshot)
     return (sorted(snapshot.tasks), sorted(snapshot.questions), sorted(snapshot.ideas), sorted(snapshot.records), sorted(snapshot.specs),
-            sorted(snapshot.graph.edges), snapshot.get("a").state, sdd.cli.blockers(snapshot), sdd.cli.brief_costs(data),
-            sdd.cli.brief_parts(data, "a", review=True, full=True), snapshot.files.markdown())
+            sorted(snapshot.graph.edges), snapshot.get("a").state, sdd.ops.blockers(snapshot), sdd.ops.brief_costs(data),
+            sdd.ops.brief_parts(data, "a", review=True, full=True), snapshot.files.markdown())
 
 
 @pytest.fixture
@@ -3263,9 +3266,9 @@ def test_a_command_runs_in_the_given_directory_wherever_the_process_is(planned, 
     (SystemExit(None), (0, "", "")), (SystemExit(3), (3, "", "")), (SystemExit("why"), (1, "", "why\n")),
     (sdd.Error("no"), (1, "", "sdd: no\n")), (sdd.Unreachable("offline"), (75, "", "sdd: offline\n"))])
 def test_invoke_returns_an_exit_code_whatever_the_command_raises(repo, monkeypatch, raised, expected):
-    def command(args):
+    def command(*args):
         raise raised
-    monkeypatch.setattr(sdd.cli, "run_command", command)
+    monkeypatch.setattr(sdd.cli, "run_spec", command)
     assert sdd.cli.invoke(["root"], cwd=repo) == expected
 
 
