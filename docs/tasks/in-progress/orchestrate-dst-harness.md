@@ -22,7 +22,7 @@ Add a seeded Deterministic Simulation Testing (DST) suite for `sdd.orchestrate` 
   - external world mutations (commits pushed to `main` causing merge conflicts, commits pushed to a PR branch after review approval, PR merged externally, CI check failures, transient and sustained `Unreachable` outages on `Vcs` and `Host`, owner answering a held question);
   - mid-flight driver crashes (`del driver`, reconstruct `Driver` from `MemoryStore` + `FakeVcs` + `FakeHost`).
 - Universal invariants are asserted after every simulation step and at termination:
-  1. No PR is merged with a head commit newer than its latest approved review commit.
+  1. No PR is merged with a head commit newer than its latest approved review commit, as of the run's looks at the branch: a commit pushed between two looks while the host holds the merge may land (question `held-merge-unreviewed-window`).
   2. No PR touching `review_areas`, marked `user-review`, or rated above the run's merge policy is merged automatically.
   3. Crash and reload from `MemoryStore` never drops an in-progress, held, or left PR.
   4. Transient `Unreachable` failures never drop a held or active task within `UNREACHABLE_REDOS`.
