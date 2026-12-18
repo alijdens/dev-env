@@ -1,14 +1,49 @@
-"""What several operations share: the remote main branch, and worktrees of it."""
+"""What several operations share: what a change reports, the remote main branch, and worktrees of it."""
 import contextlib
+import dataclasses
+import datetime
 import os
 import shutil
 import tempfile
 
+from ..errors import Error
 from ..ports import VcsError
 from ..project import REMOTE, Project
 
 # The `sdd` package's directory: lib/sdd of the feature, or of the rendered install.
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """What an operation that changes the data did."""
+    notes: tuple = ()  # what it did, a line each, for whoever ran it
+    warnings: tuple = ()
+    path: str | None = None  # the file it created or moved
+    pr: str | None = None  # the PR it opened, as its URL, or the branch it pushed without one
+
+
+@contextlib.contextmanager
+def noting(notes):
+    """Yields `notes` for an operation to add what it did to; an `Error` raised partway carries them as its `notes`, so
+    whoever ran it still learns what was done before it failed: a PR opened, a claim merged."""
+    try:
+        yield notes
+    except Error as e:
+        e.notes = (*notes,)
+        raise
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def code_top(code_repo):
+    """The top level of the repo the command runs in, or None when it runs outside one."""
+    try:
+        return code_repo.path
+    except Error:
+        return None
 
 
 def default_branch(repo):

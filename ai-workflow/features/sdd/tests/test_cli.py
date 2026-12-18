@@ -1,10 +1,12 @@
 """`sdd.cli`'s declarative layer: how each `CommandSpec` maps the command line to its `sdd.ops` function and back. What the
 commands do is test_sdd.py's."""
 import argparse
+import ast
 import builtins
 import inspect
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,11 +20,21 @@ import sdd.ops  # noqa: E402
 from sdd.cli import COMMANDS, CONTEXT_PARAMS, ArgSpec, CommandSpec  # noqa: E402
 
 
+LIB = Path(__file__).resolve().parents[1] / "lib" / "sdd"
+CLI_ONLY = {"orchestrate"}  # runs the sdd-orchestrate executable: callers import its library instead
+
+
+def test_every_command_is_declared():
+    commands = sdd.cli.build_parser()._subparsers._group_actions[0].choices
+    assert len(commands) == 46 and list(commands) == [spec.name for spec in COMMANDS]
+    assert all(s._defaults["declared"].name == name for name, s in commands.items())
+
+
 @pytest.mark.parametrize("spec", COMMANDS, ids=lambda s: s.name)
 def test_every_command_binds_to_its_ops_function(spec):
     params = inspect.signature(spec.fn).parameters
-    given = [a.param for a in spec.args] + [k for k, _ in spec.fixed_kwargs]
-    assert spec.fn.__module__.startswith("sdd.ops.")
+    given = [a.param for a in spec.args] + [k for k, _ in spec.fixed_kwargs] + [k for k, _ in spec.env_kwargs]
+    assert spec.fn.__module__.startswith("sdd.ops.") or spec.name in CLI_ONLY
     assert len(given) == len(set(given)) and set(given) <= set(params) and not set(given) & set(CONTEXT_PARAMS)
     required = {n for n, p in params.items() if p.default is inspect.Parameter.empty}
     assert required <= set(given) | set(CONTEXT_PARAMS)
@@ -32,6 +44,38 @@ def test_every_command_binds_to_its_ops_function(spec):
 def test_no_op_or_parameter_shadows_a_builtin():
     names = set(sdd.ops.__all__) | {p for spec in COMMANDS for p in inspect.signature(spec.fn).parameters}
     assert not {n for n in names if hasattr(builtins, n)}
+
+
+FORBIDDEN = {("sys", "exit"), ("os", "getcwd"), ("sys", "argv")}
+
+
+def leaks(source):
+    """What in `source` parses arguments, prints, exits or reads the process's directory or arguments."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found += [a.name for a in node.names if a.name == "argparse"]
+        elif isinstance(node, ast.ImportFrom):
+            found += [f"{node.module}.{a.name}" for a in node.names if node.module == "argparse" or (node.module, a.name) in FORBIDDEN]
+        elif isinstance(node, ast.Name) and node.id == "print":
+            found.append("print")
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (node.value.id, node.attr) in FORBIDDEN:
+            found.append(f"{node.value.id}.{node.attr}")
+    return found
+
+
+@pytest.mark.parametrize("source, found", [("import argparse", ["argparse"]), ("from argparse import ArgumentParser", ["argparse.ArgumentParser"]),
+                                           ("print(1)", ["print"]), ("f = print", ["print"]), ("import sys\nsys.exit(1)", ["sys.exit"]),
+                                           ("import os\nos.getcwd()", ["os.getcwd"]), ("from os import getcwd", ["os.getcwd"]),
+                                           ("import sys\nx = sys.argv[1:]", ["sys.argv"]), ("out.write(text)", [])])
+def test_leaks_are_found(source, found):
+    assert leaks(source) == found
+
+
+def test_the_domain_never_parses_prints_exits_or_reads_the_process_cwd_or_arguments():
+    files = [*sorted((LIB / "ops").rglob("*.py")), LIB / "project.py"]
+    found = {str(f.relative_to(LIB)): leaks(f.read_text()) for f in files}
+    assert len(found) > 2 and {f: x for f, x in found.items() if x} == {}
 
 
 def values(argv):
@@ -48,6 +92,12 @@ def test_repeat_parses_on_the_cached_parser_never_leak_state():
     assert values(["questions", "--all", "--task", "t"])["include_all"] and values(["questions"]) == {
         "task": None, "arch": None, "rule": None, "include_all": False, "since": None, "stale": False}
     assert values(["list"]) == {"state": None} and values(["ready"]) == {"target": None}
+
+
+def test_set_tells_options_left_out_from_options_given_empty():
+    assert values(["set", "x"]) == {"name": "x", "as_": None, "title": None, "areas": None, "user_review": None}
+    assert values(["set", "x", "--areas", "--user-review"]) == {"name": "x", "as_": None, "title": None, "areas": [], "user_review": sdd.ops.CLEAR}
+    assert values(["set", "x", "--areas", "a", "--areas", "b", "--user-review", "t"])["areas"] == ["a", "b"]
 
 
 @pytest.mark.parametrize("argv, main", [(["--main", "blockers"], True), (["blockers", "--main"], True), (["blockers"], False),
@@ -125,3 +175,13 @@ def test_the_repo_and_the_host_are_reached_only_when_used(tmp_path):
     assert sdd.cli.run_spec(spec, argparse.Namespace(dir=None, main=False, slug="a"), ctx, out, io.StringIO()) == 0 and out.getvalue() == "a\n"
     with pytest.raises(sdd.Error, match="not inside a git repository"):
         sdd.cli.run_spec(spec, argparse.Namespace(dir=None, main=False, slug="reach"), ctx, out, io.StringIO())
+
+
+def test_the_data_host_runs_in_a_separate_data_repo_and_the_host_in_the_code_repo(tmp_path):
+    code, data = (tmp_path / "code").resolve(), (tmp_path / "data").resolve()
+    for repo in (code, data):
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True, stdin=subprocess.DEVNULL)
+    assert sdd.cli.invoke(["init", "../data"], cwd=code).returncode == 0
+    hosts = sdd.cli.context_values(["host", "data_host"], sdd.cli.Context(sdd.GitVcs(str(code))), None)
+    assert (hosts["host"].path, hosts["data_host"].path) == (str(code), str(data))
