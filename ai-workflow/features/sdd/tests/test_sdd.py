@@ -2310,7 +2310,9 @@ def test_claims_wait_until_the_host_says_merged_and_delete_their_branch(shared, 
     commit_all(shared, "plan c")
     git("push", "-q", "origin", "HEAD:main", cwd=shared)
     gh.view(9, {"state": "OPEN", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"})
-    assert f"{url} didn't merge: conflict" in fails("start", "c", "--merge", cwd=shared)
+    r = run("start", "c", "--merge", cwd=shared, check=False)
+    assert r.returncode == 1 and f"{url} didn't merge: conflict" in r.stderr
+    assert r.stdout == f"{url}\n"  # the PR it opened before the merge failed
 
 
 @pytest.mark.parametrize("view, state", [
