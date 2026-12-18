@@ -11,7 +11,7 @@ In its agent-file section, next to the `sdd:` line; `sdd init --host github --me
 
 ## The verbs
 
-`sdd host <verb> <args>` runs the verb in a checkout of the repo the PR belongs to, prints its result on stdout, and exits non-zero with the reason on stderr when it fails: 75 when the host stayed out of reach through a few minutes of retries, 1 when it refused. A new host is a table of these verbs like `GITHUB` in `bin/sdd`, added to `HOSTS`.
+`sdd host <verb> <args>` runs the verb in a checkout of the repo the PR belongs to, prints its result on stdout, and exits non-zero with the reason on stderr when it fails: 75 when the host stayed out of reach through a few minutes of retries, 1 when it refused. A new host is a class implementing the `Host` protocol, like `GitHubHost`, added to `HOSTS` beside it.
 
 | Verb | Arguments | Does, and prints |
 |---|---|---|

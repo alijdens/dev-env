@@ -23,7 +23,7 @@ Extract `ai-workflow/features/sdd/bin/sdd` into an importable stdlib Python pack
 - `sdd.cli.invoke(argv, cwd=None, vcs=None, host=None)` returns a `CompletedProcess`-like result `(returncode, stdout, stderr)`, catches `SystemExit` (normalizing `None`→`0`, `int`→`code`, `str`→stderr+`1`), `Unreachable`→`75`, and `Error`→`1`, and leaves `sys.argv`/`os.getcwd()` untouched.
 - `start_branch` (`bin/sdd:3353`) uses `retry_seconds()` (`SDD_RETRY_SECONDS`) instead of hardcoded `time.sleep(2)` so tests don't pay a 4-second wall-time floor.
 - `ai-workflow/features/sdd/tests/test_sdd.py` switches its `run()` helper to `sdd.cli.invoke([*map(str, args)], cwd=cwd)` (leaving `host=None` so existing PATH fake `gh` and `nogh` tests stay green), updates `test_round_names_the_installed_dispatch_rules` (`test_sdd.py:2970`) to copy `lib/sdd/` beside `bin/sdd`, and adds a thin real-subprocess smoke suite (`[sys.executable, str(TASKS), ...]`) covering entrypoint wiring, exit codes `0`/`1`/`2`/`75`, `orchestrate` delegation, and `.rendered/lib/sdd` isolation under ambient `PYTHONPATH`.
-- All tests in `test_sdd.py` and `test_orchestrate.py` pass, with `test_sdd.py` dropping from ~6–12 minutes to under ~20 seconds sequentially (~3–6s with `pytest -n 8`).
+- All tests in `test_sdd.py` and `test_orchestrate.py` pass.
 
 ## Notes
 
@@ -34,3 +34,4 @@ Extract `ai-workflow/features/sdd/bin/sdd` into an importable stdlib Python pack
 - `cmd_orchestrate` (`bin/sdd:3550`) calls `os.execv()` on sibling `bin/sdd-orchestrate`; when invoked via `invoke(["orchestrate", ...])`, either subprocess it or disallow in-process exec so tests cannot replace the pytest process.
 - Leave separating individual `cmd_*` functions into pure `sdd.ops` and the declarative `CommandSpec` registry for `sdd-ops-and-cli-controller` and `sdd-mutating-ops-and-cleanup`.
 - Cite `adr: 2026-12-17-features-ship-stdlib-libraries-beside-bin` and `adr: 2026-12-17-ports-and-dst-for-sdd-testing` in `bin/sdd` and `ports.py`.
+- 2026-12-17: the criterion "`test_sdd.py` dropping from ~6–12 minutes to under ~20 seconds sequentially (~3–6s with `pytest -n 8`)" moved to `sdd-swappable-test-suite`, whose under-15-seconds suite criterion covers it once `FakeVcs`/`FakeHost` replace real `git` (question `sdd-lib-timing-criterion`).
