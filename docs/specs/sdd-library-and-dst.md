@@ -64,7 +64,7 @@ ai-workflow/features/sdd/
     errors.py                  # Error, Unreachable, EXIT_UNREACHABLE
     ports.py                   # Vcs, Host, Store protocols + GitVcs, GitHubHost, FileStore
     project.py                 # Project, RevProject, Snapshot, Task, Question, Idea, Record, Graph
-    ops.py                     # pure domain functions (zero argparse/print/sys.exit/implicit cwd)
+    ops/                       # pure domain functions (zero argparse/print/sys.exit/implicit cwd), re-exported from sdd.ops
     cli.py                     # declarative CommandSpec registry, cached build_parser(), formatters, invoke()
     orchestrate.py             # Driver state machine calling sdd.ops over one Snapshot per refresh
     orchestrate_cli.py         # sdd-orchestrate CLI parsing and subcommands
@@ -121,11 +121,12 @@ class CommandSpec:
     fixed_kwargs: tuple[tuple[str, Any], ...] = ()  # e.g. adr/rule sharing record op
     allows_main: bool | Callable[[argparse.Namespace], bool] = False  # e.g. doc allows --main except `doc new`
     add_help: bool = True         # False for `orchestrate` pass-through
-    needs_host: bool = False
     exit_code: Callable[[Any], int] | None = None  # for non-exception exit 1 (validate, stale, doc check)
+    main_files: Callable[[Project], Any] | None = None  # `--main` without a worktree (blockers: RevProject)
+    main_flag: bool = False       # also takes `--main` after the command name (blockers)
 ```
 
-`build_parser()` builds and caches `ArgumentParser` once per process (with `default=argparse.SUPPRESS` on subparser `--main` overrides like `blockers --main` so root `--main` isn't clobbered); `dispatch()` validates `ArgSpec.param` + `fixed_kwargs` against `inspect.signature(spec.fn)`, normalizes sequence args into fresh lists, invokes `spec.fn(...)`, writes structured warnings to `err` (including when `--json` is set, e.g. `ready`), renders `--json` or `format_text`, and maps `Unreachable` → exit `75` and `Error` → exit `1`.
+`build_parser()` builds and caches `ArgumentParser` once per process (with `default=argparse.SUPPRESS` on subparser `--main` overrides like `blockers --main` so root `--main` isn't clobbered). `dispatch()` normalizes sequence args into fresh lists, passes the function's context parameters by name (`proj`, `snapshot`, `vcs`, `code_repo`, `host`, `data_dir`; the repo and the host are made on first use, so a command only reaches them on the paths that need them), invokes `spec.fn(...)`, writes the result's `warnings` to `err` (including when `--json` is set, e.g. `ready`), renders `--json` (the result's `json()` when it has one) or `format_text`, and maps `Unreachable` → exit `75` and `Error` → exit `1`. `test_cli.py` checks every `ArgSpec.param` + `fixed_kwargs` against `inspect.signature(spec.fn)`.
 
 ### Deterministic Simulation Testing (`test_orchestrate_dst.py`)
 

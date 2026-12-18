@@ -53,7 +53,7 @@ Follow-ups and shortcuts found along the way become tech-debt tasks. Ideas worth
 
 - `skills/sdd-*` — the skills above. They hold only triggers and skill-specific instructions and point to `docs/` (rendered as `docs/sdd/`) for the shared ones.
 - `docs/` — the agent-facing workflow docs. They reference core's docs (`../planning.md`, `../pull-requests.md`, ...), which are always installed. In an orchestrated run, `dispatch.md` is the contract between the driver and its agents and `role-*.md` what each agent reads first.
-- `bin/sdd` — the CLI the skills and docs drive: an entrypoint for the `sdd` package in `lib/sdd/` (`cli.py` the commands, `project.py` the task data, `ports.py` all git and `gh` calls).
+- `bin/sdd` — the CLI the skills and docs drive: an entrypoint for the `sdd` package in `lib/sdd/` (`ops/` what the commands do, `cli.py` their command line, `project.py` the task data, `ports.py` all git and `gh` calls).
 - `bin/sdd-orchestrate` — the driver of orchestrated runs (`sdd orchestrate`), with its progress page.
 - `plugins/claude-code/sdd-decisions` — a Claude Code band with the open questions and the decision holding up the most work ([README](plugins/claude-code/sdd-decisions/README.md)).
 - `tests/` — pytest suites for `sdd` (run in process through `sdd.cli.invoke`, with a few tests of the executable) and `bin/sdd-orchestrate`, against throwaway git repos and bare remotes.
