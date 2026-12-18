@@ -354,6 +354,13 @@ def escalations(proj):
                                                for slug, t in light if t.meta.get("escalated")]}
 
 
+def format_escalations(e):
+    """`escalations`' result as `sdd escalations` prints it, the summary first: the run's report quotes that line."""
+    n, escalated = e["light"], e["escalated"]
+    return [f"light: {n} done, {len(escalated)} escalated ({int(100 * len(escalated) / n + 0.5) if n else 0}%)",
+            *("\t".join([x["slug"], x["round"], x["title"]]) for x in escalated)]
+
+
 @dataclasses.dataclass(frozen=True)
 class Stale:
     local: bool

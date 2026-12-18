@@ -9,7 +9,7 @@ spec: [sdd-orchestrate]
 
 ## Goal
 
-A pick in `fill_slots`/`take` (`ai-workflow/features/sdd/bin/sdd-orchestrate`) creates the task's worktree, saves the task's record, starts its worker with `advance`, and saves again. Two short windows are left between those steps where a driver that dies leaves a restart in the wrong state:
+A pick in `fill_slots`/`take` (`ai-workflow/features/sdd/lib/sdd/orchestrate.py`) creates the task's worktree, saves the task's record, starts its worker with `advance`, and saves again. Two short windows are left between those steps where a driver that dies leaves a restart in the wrong state:
 
 1. **Between `git worktree add` and the first save.** A fresh pick's detached worktree at `origin/main` exists, but no record names it. The restart picks the task again, and `resume_point` reads the clean worktree as an earlier attempt on another branch, so the task waits for the user to remove a worktree no worker ever used.
 2. **Between the worker's start and the second save.** The record says the task has no agent. The restart's `advance` starts a second worker. The first one runs in its own session (`start_new_session`) and can still be working in the same worktree.

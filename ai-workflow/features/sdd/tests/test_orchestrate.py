@@ -4,10 +4,11 @@ The driver is tested in process: agents are a fake runner whose scripted behavio
 worker or reviewer would (commit, push, open a PR, post a marker comment) and end with a
 `key=value` handback; the hosting service is a fake `gh` that merges PRs into the remote, at once
 or once the test lets a requested merge land; the clock is fake, so stalls and
-refreshes need no real waiting. `sdd` itself runs for real.
+refreshes need no real waiting. `sdd` itself runs for real, in this process.
 """
-import importlib.machinery
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import select
@@ -20,18 +21,12 @@ from pathlib import Path
 import pytest
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
-SDD = BIN / "sdd"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-
-def load_driver():
-    loader = importlib.machinery.SourceFileLoader("sdd_orchestrate", str(BIN / "sdd-orchestrate"))
-    spec = importlib.util.spec_from_loader("sdd_orchestrate", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-so = load_driver()
+from sdd import orchestrate as so  # noqa: E402
+from sdd import orchestrate_cli as cli  # noqa: E402
+from sdd.cli import invoke  # noqa: E402
+from sdd.ports import FileStore, GitVcs, VcsError, run_states  # noqa: E402
 
 # A `gh` on PATH: the calls sdd's GitHub host makes, each recorded as the host verb it implements.
 FAKE_GH = """\
@@ -145,7 +140,7 @@ def git(*args, cwd):
 
 
 def sdd(*args, cwd):
-    r = subprocess.run([sys.executable, str(SDD), *map(str, args)], cwd=cwd, capture_output=True, text=True)
+    r = invoke(args, cwd=cwd)
     assert r.returncode == 0, r.stdout + r.stderr
     return r.stdout
 
@@ -221,6 +216,8 @@ class Runner:
     def roles(self):
         return [c.role for c in self.calls]
 
+    result = staticmethod(so.ClaudeRunner.result)
+
 
 class World:
     def __init__(self, tmp_path):
@@ -240,6 +237,7 @@ class World:
         git("add", "-A", cwd=self.repo)
         git("commit", "-q", "-m", "set up", cwd=self.repo)
         git("init", "-q", "--bare", "-b", "main", str(self.remote), cwd=tmp_path)
+        git("config", "receive.autoGc", "false", cwd=self.remote)  # the receiving side doesn't get the fixture's GIT_CONFIG_*
         git("remote", "add", "origin", str(self.remote), cwd=self.repo)
         git("push", "-q", "-u", "origin", "main", cwd=self.repo)
         git("clone", "-q", str(self.remote), str(self.planner), cwd=tmp_path)
@@ -366,7 +364,7 @@ class World:
         return d
 
     def make_driver(self, run="state"):
-        return so.Driver(str(self.repo), so.Store(str(self.tmp / run)), runner=self.runner, notifier=self.pings, clock=self.clock, sleep=self.sleep)
+        return so.Driver(str(self.repo), FileStore(str(self.tmp / run)), runner=self.runner, notifier=self.pings, clock=self.clock, sleep=self.sleep)
 
     def sleep(self, seconds):
         self.slept.append(seconds)
@@ -437,7 +435,37 @@ def world(tmp_path, monkeypatch):
     for who in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{who}_NAME", "Dev")
         monkeypatch.setenv(f"GIT_{who}_EMAIL", "dev@example.com")
+    # No `gc --auto` or `maintenance --auto` after each fetch and commit: a process more each, in repos too small to need them.
+    for i, (key, value) in enumerate((("gc.auto", "0"), ("maintenance.auto", "false"))):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setattr(subprocess, "run", gh_in_process(subprocess.run))
     return World(tmp_path)
+
+
+FAKE_GH_CODE = compile(FAKE_GH, "fake-gh", "exec")
+
+
+def gh_in_process(run):
+    """`run`, but for `gh`, which runs the fake on PATH in this process: a Python start per host call would be most of the suite's time."""
+    def runs(args, *a, **kw):
+        if not (isinstance(args, list) and args[:1] == ["gh"]):
+            return run(args, *a, **kw)
+        out, err, code, argv, path = io.StringIO(), io.StringIO(), 0, sys.argv, list(sys.path)
+        sys.argv = list(args)
+        sys.modules.pop("fakehost", None)  # it reads the test's paths when imported
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                exec(FAKE_GH_CODE, {"__name__": "__main__"})
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+            if isinstance(e.code, str):
+                err.write(e.code + "\n")
+        finally:
+            sys.argv, sys.path[:] = argv, path
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
+    return runs
 
 
 def test_a_task_goes_from_its_worker_through_review_to_merge_and_frees_its_dependent(world):
@@ -458,6 +486,33 @@ def test_a_task_goes_from_its_worker_through_review_to_merge_and_frees_its_depen
     assert d.run["finished"]["how"] == "done"
     report = Path(d.store.file("report.md")).read_text()
     assert "| a | #1 | low | merged: PR #1 merged at risk low |" in report
+
+
+def runs_sdd(args):
+    words = [str(a) for a in args] if isinstance(args, (list, tuple)) else str(args).split()
+    return any(os.path.basename(w) in ("sdd", "sdd-orchestrate") for w in words[:2])
+
+
+def test_a_run_from_pick_through_a_fix_to_merge_starts_no_sdd_process(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=[world.review("0/0/1/0", risk="medium"), world.review()], fix=world.fix())
+    started, run = [], subprocess.run
+
+    class Popen(subprocess.Popen):
+        def __init__(self, args, *a, **kw):
+            started.append(args)
+            assert not runs_sdd(args), args
+            super().__init__(args, *a, **kw)
+
+    def guarded_run(args, *a, **kw):
+        assert not runs_sdd(args), args
+        return run(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    monkeypatch.setattr(subprocess, "run", guarded_run)
+    d = world.drive(world.driver())
+    assert world.runner.roles() == ["worker", "review", "fix", "rereview"] and world.final(d) == {"a": "merged"}
+    assert any(args[:2] == ["git", "push"] for args in started)  # the guard saw the driver's processes
 
 
 def test_findings_go_to_a_fresh_fix_worker_and_then_a_re_review_of_the_fixes(world):
@@ -573,7 +628,7 @@ def test_a_marked_task_shows_your_review_at_the_end_from_its_pick_pings_only_at_
     assert [(f["slug"], f["user_review"]) for f in status["in_flight"]] == [("a", "check the layout")]
     assert [q["slug"] for q in status["queue"]] == ["b", "c"] and not any("user_review" in q for q in status["queue"])
     d.write_status()
-    so.print_status(d.store, False)
+    cli.print_status(d.store, False)
     out = capsys.readouterr().out
     assert "  a\tworker · your review at the end\t" in out and "  next: b\tnext free slot\n" in out
 
@@ -591,26 +646,26 @@ def test_a_held_marked_task_shows_your_review_at_the_end(world, capsys):
     d = world.driver()
     world.drive(d)
     assert d.run["tasks"]["a"]["held"] == "q"
-    so.print_status(d.store, False)
+    cli.print_status(d.store, False)
     assert "  a\theld on q · your review at the end\t#1\n" in capsys.readouterr().out
 
 
 def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with_none(world, monkeypatch, capsys):
     world.plan(("a", "--areas", "web/ui"), ("b", "--areas", "web/ui"), ("c", "--areas", "web/ui"))
     sdd("init", "--review-area", "web/ui", cwd=world.repo)
-    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.setattr(cli, "detach", lambda cmd, cwd, log: 4242)
     monkeypatch.chdir(world.repo)
     world.runner.behaviours["review"] = world.review(areas="web/ui")
 
     def run(slug, *flags):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", slug, "--detach", "--run", slug, "--merge", "all", "--ui-port", "0", *flags])
-        so.main()
-        d = so.Driver(str(world.repo), so.Store(str(world.repo / ".git/sdd-orchestrate" / slug)), runner=world.runner, notifier=world.pings,
+        cli.main()
+        d = so.Driver(str(world.repo), FileStore(str(world.repo / ".git/sdd-orchestrate" / slug)), runner=world.runner, notifier=world.pings,
                       clock=world.clock, sleep=world.sleep)
         d.resume()
         world.drive_and_stop(d)
         capsys.readouterr()
-        so.print_status(d.store, False)
+        cli.print_status(d.store, False)
         return d.settings["review_areas"], d.run["tasks"][slug]["final"]["state"], capsys.readouterr().out.splitlines()[0]
 
     assert run("a") == (["web/ui"], "user", "run a finished: stopped; merge=all, review=web/ui, concurrency 1")
@@ -621,15 +676,15 @@ def test_a_run_reviews_the_areas_of_its_flag_in_place_of_the_repos_and_none_with
     for bad in (["none", "ios"], ["web/ui/"], ["/web"], ["web//ui"], ["[x]"]):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--review-area", *bad])
         with pytest.raises(SystemExit, match="invalid review area"):
-            so.main()
+            cli.main()
 
 
 def start_detached(world, monkeypatch, *argv):
     """`sdd orchestrate start --detach` in the repo; the run's driver comes from `world.make_driver(RUN_R)`."""
-    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.setattr(cli, "detach", lambda cmd, cwd, log: 4242)
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--ui-port", "0", *argv])
-    so.main()
+    cli.main()
 
 
 RUN_R = "repo/.git/sdd-orchestrate/r"
@@ -696,7 +751,7 @@ def test_an_ended_run_over_every_task_covers_every_task_again_and_those_added_to
 def test_a_run_started_again_by_its_name_keeps_what_was_pending_on_a_pr_it_dropped(world, monkeypatch):
     world.plan(("a",))
     claim_on_main(world, "a")
-    store = so.Store(str(world.repo / ".git/sdd-orchestrate/r"))
+    store = FileStore(str(world.repo / ".git/sdd-orchestrate/r"))
     store.write("run.json", {"finished": 1, "settings": {"slugs": ["a"]}, "tasks": {"a": {"pr": 1, "holding": "q", "final": {"state": "dropped"}}}})
     for _ in range(2):  # started again without having taken the PR on, too
         start_detached(world, monkeypatch, "--run", "r")
@@ -839,7 +894,7 @@ def test_an_ended_run_started_again_by_its_name_over_other_tasks_still_takes_on_
     start_detached(world, monkeypatch, "b", "--run", "r")
     again = world.make_driver(RUN_R)
     assert again.run["allowed"] == ["b", "a"] and again.run["tasks"]["a"]["pr"] == 1
-    assert so.run_covers(str(world.repo), os.path.dirname(again.store.dir), "r", again.run, "a")
+    assert cli.run_covers(str(world.repo), again.store.sibling_runs(), "r", again.run, "a")
     again.resume()
     world.drive(again)
     assert world.final(again) == {"a": "merged", "b": "merged"}
@@ -995,8 +1050,7 @@ def test_an_ended_run_started_again_naming_neither_pr_its_stop_left_leaves_both_
     assert world.runner.roles()[2:] == [] and again.run["tasks"] == {}
     assert blocked_alerts(again) == [BLOCKED + "  c: prerequisite a is in-progress, claimed by run r (going, but its earlier start left it to you): "
                                      "this run leaves it to whoever has it"]
-    base = os.path.dirname(again.store.dir)
-    assert so.claim_verdict(base, "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None, True)
+    assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None, True)
 
 
 def test_a_pr_the_stop_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
@@ -1590,7 +1644,7 @@ def test_a_pushed_attempt_that_cant_be_fetched_isnt_taken_for_no_attempt(world):
     d = world.driver()
     pushed_branch(world, "c", "remote work")
     git("update-ref", "refs/remotes/origin/c/x", "HEAD", cwd=world.repo)  # refs/remotes/origin/c can't be written now
-    with pytest.raises(so.Failure, match="cannot lock ref"):
+    with pytest.raises(VcsError, match="cannot lock ref"):
         d.resume_point("c", act=False)
 
 
@@ -1881,7 +1935,7 @@ def test_a_look_whose_remote_cant_be_listed_fails_rather_than_finding_no_attempt
     world.plan(("c",))
     d = world.driver()
     world.cut_remote()
-    with pytest.raises(so.Failure, match="ls-remote"):
+    with pytest.raises(VcsError, match="ls-remote"):
         d.resume_point("c", act=False)
 
 
@@ -2615,7 +2669,7 @@ def test_a_lock_a_finished_run_here_left_is_taken_over_and_one_another_machines_
     held_by_an_ended_run(world)
     world.on_main(answer_q, "answer q")
     host = so.socket.gethostname()
-    so.Store(str(world.tmp / "far")).write("run.json", {"finished": {"how": "done"}, "tasks": {}})  # a run here of that name ended
+    FileStore(str(world.tmp / "far")).write("run.json", {"finished": {"how": "done"}, "tasks": {}})  # a run here of that name ended
     lock_from(world, "a", f"{host}:first" if holder == "a finished run here" else "elsewhere:far")
     d = world.driver("every")
     if holder == "a finished run here":
@@ -2858,7 +2912,7 @@ def test_a_task_a_run_took_over_is_left_by_that_run_though_the_run_it_took_it_fr
     assert again.run["tasks"]["a"]["final"]["state"] == "taken"
     later = os.path.getmtime(world.tmp / "two/run.json") + 1
     os.utime(world.tmp / "one/run.json", (later, later))
-    assert so.left_by_ended_run(str(world.tmp), "a", "three")[0] == "two"
+    assert so.left_by_ended_run(run_states(str(world.tmp)), "a", "three")[0] == "two"
 
 
 def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_restart_waits_to_take_on_included(tmp_path):
@@ -2869,11 +2923,11 @@ def test_the_run_having_a_task_is_the_one_with_the_newest_record_of_it_a_pr_a_re
 
     run("held-it", True, {"a": {"final": None, "held": "q1", "started": 10}})
     run("took-it-over", False, {"a": {"final": None, "held": "q2", "started": 15, "taken_at": 20}})
-    assert so.run_having(str(tmp_path), "a")[0] == "took-it-over"  # though held-it is going
+    assert so.run_having(run_states(str(tmp_path)), "a")[0] == "took-it-over"  # though held-it is going
     run("started-again", True, left={"a": {"final": None, "held": "q3", "started": 15, "taken_at": 30}}, take_on=["a"])
-    found = so.run_having(str(tmp_path), "a")
+    found = so.run_having(run_states(str(tmp_path)), "a")
     assert (found[0], found[2]["held"], found[3]) == ("started-again", "q3", True)
-    assert so.run_having(str(tmp_path), "a", but="started-again")[0] == "took-it-over"
+    assert so.run_having(run_states(str(tmp_path)), "a", but="started-again")[0] == "took-it-over"
 
 
 def test_a_pr_a_run_took_over_and_left_to_the_user_before_it_was_started_again_isnt_left_by_the_run_it_took_it_from(tmp_path):
@@ -2881,7 +2935,7 @@ def test_a_pr_a_run_took_over_and_left_to_the_user_before_it_was_started_again_i
                         "took-it-over": {"tasks": {}, "earlier": {"a": {"final": {"state": "user"}, "started": 15, "taken_at": 20}}}}.items():
         (tmp_path / name).mkdir()
         (tmp_path / name / "run.json").write_text(json.dumps({"pid": None, "finished": 1, **state}))
-    assert so.left_by_ended_run(str(tmp_path), "a", "every") is None
+    assert so.left_by_ended_run(run_states(str(tmp_path)), "a", "every") is None
 
 
 @pytest.mark.parametrize("meanwhile", ["none", "left it to the user", "holds it on a later question", "was started again and waits to take it on"])
@@ -2909,7 +2963,7 @@ def test_a_run_whose_held_pr_another_run_took_over_meanwhile_gives_it_up_once_it
         return
     final = d.run["tasks"]["a"]["final"]
     assert (final["state"], final["reason"]) == ("taken", "question q is answered, but run meanwhile took PR #1 over while it was held")
-    assert (so.run_having(str(world.tmp), "a") or [None])[0] == (None if meanwhile == "left it to the user" else "meanwhile")
+    assert (so.run_having(run_states(str(world.tmp)), "a") or [None])[0] == (None if meanwhile == "left it to the user" else "meanwhile")
 
 
 def test_an_answered_hold_and_a_rework_of_one_pr_go_to_one_run(world):
@@ -2985,14 +3039,14 @@ def test_a_lock_whose_delete_the_remote_refused_is_deleted_at_the_next_refresh(w
     world.plan(("a",), ("c",))
     world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",  # c keeps the run going
                                    review=world.review(risk="high"))
-    real, answers = so.git, [subprocess.CompletedProcess([], 1, "", "fatal: unable to access the remote")]
+    real, answers = GitVcs.push, ["fatal: unable to access the remote"]
 
-    def git_answering(cwd, *args, check=True):
-        if args[-1] == ":refs/sdd/owner/a" and answers:
-            return answers.pop(0)
-        return real(cwd, *args, check=check)
+    def push_answering(vcs, remote, refspec, lease=None, retry=True):
+        if refspec == ":refs/sdd/owner/a" and answers:
+            raise VcsError("git push failed", answers.pop(0), ["git", "push", remote, refspec])
+        return real(vcs, remote, refspec, lease=lease, retry=retry)
 
-    monkeypatch.setattr(so, "git", git_answering)
+    monkeypatch.setattr(GitVcs, "push", push_answering)
     d = world.driver(merge="none", concurrency=2)
     for _ in range(3):
         d.tick()
@@ -3005,7 +3059,7 @@ def test_a_lock_whose_delete_the_remote_refused_is_deleted_at_the_next_refresh(w
 
     # A lock the user freed by hand meanwhile, on a remote that refuses to delete a missing ref (this git doesn't).
     d.run["tasks"]["a"]["owner_ref"] = "refs/sdd/owner/a"
-    answers.append(subprocess.CompletedProcess([], 1, "", "error: unable to delete 'refs/sdd/owner/a': remote ref does not exist"))
+    answers.append("error: unable to delete 'refs/sdd/owner/a': remote ref does not exist")
     world.clock.t += so.REFRESH_SECONDS + 1
     d.tick()
     assert not answers and not d.run["tasks"]["a"]["owner_ref"]
@@ -3117,7 +3171,7 @@ def test_a_small_change_to_a_targets_plan_is_a_notice_and_the_run_goes_on(world)
 def test_a_target_another_run_has_is_left_to_it_while_that_run_goes_and_is_this_runs_to_take_on_while_its_driver_is_down(world):
     world.plan(("t",), ("u",))
     world.on_main(lambda p: os.rename(p / "docs/tasks/todo/t.md", p / "docs/tasks/in-progress/t.md"), "claim t")
-    other = so.Store(str(world.tmp / "other"))
+    other = FileStore(str(world.tmp / "other"))
     other.write("run.json", {"pid": None, "finished": None, "tasks": {"t": {"pr": 7, "final": None}}})
     world.runner.behaviours["worker"] = lambda call: "RUNNING"  # keeps the run going
     d = world.driver(targets=["t", "u"])
@@ -3159,7 +3213,7 @@ def blocked_alerts(d):
 def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_block_the_run_with_an_alert_listing_each_with_what_holds_it(world):
     world.plan(("a",), ("x",), ("b", "--after", "x"), ("c", "--after", "b"))
     claim_on_main(world, "x")
-    so.Store(str(world.tmp / "earlier")).write("run.json", {"pid": None, "finished": None, "tasks": {"x": {"pr": 7, "final": None}}})
+    FileStore(str(world.tmp / "earlier")).write("run.json", {"pid": None, "finished": None, "tasks": {"x": {"pr": 7, "final": None}}})
     d = world.until_blocked(world.driver(slugs=["a", "b", "c"], outside_ok=True))
     assert world.final(d) == {"a": "merged"} and not d.run["finished"]
     held = "prerequisite x belongs to run earlier (PR #7), whose driver isn't running: `sdd orchestrate start --detach --run earlier` resumes it"
@@ -3182,7 +3236,7 @@ def test_named_tasks_behind_a_prerequisite_an_earlier_run_holds_block_the_run_wi
      "is in-progress, claimed by run all-2 on laptop, which this machine can't check: this run leaves it to whoever has it"),
     # Left to the user by a run that then ended: what the run did with it outlives the run.
     (lambda world: (world.plan(("t",)), claim_on_main(world, "t", run=f"{so.socket.gethostname()}:all-4"),
-                    so.Store(str(world.tmp / "all-4")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+                    FileStore(str(world.tmp / "all-4")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
                         "t": {"pr": 5, "final": {"state": "user"}}}})),
      "is in-progress, claimed by run all-4 (ended, after it left it to you): this run leaves it to whoever has it"),
 ])
@@ -3251,18 +3305,18 @@ def test_claims_names_each_tasks_run_and_whether_anyone_works_on_it(world, monke
     lock_from(world, "lent", f"{here}:going")  # taken on by `going` from a run that claimed it and is gone: the lock wins
     world.host_does(lambda s: s["open"].update(live=[1], held=[2], gone=[3], done=[4]))
     base = world.repo / ".git/sdd-orchestrate"
-    so.Store(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "left": {"back": {"final": None}}, "take_on": ["back"],
+    FileStore(str(base / "going")).write("run.json", {"pid": os.getpid(), "finished": None, "left": {"back": {"final": None}}, "take_on": ["back"],
                                                      "tasks": {"live": {"final": None}, "lent": {"final": None}, "left": {"final": {"state": "user"}},
                                                                "asks": {"final": None, "held": "r"}}})
-    so.Store(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
+    FileStore(str(base / "ended")).write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {
         "held": {"final": None, "held": "q"}, "done": {"final": {"state": "user"}}}})
-    so.Store(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}, "stuck": {"final": None},
+    FileStore(str(base / "dead")).write("run.json", {"pid": None, "finished": None, "tasks": {"dead": {"final": None}, "stuck": {"final": None},
                                                                                          "quit": {"final": {"state": "user"}}}})
     monkeypatch.chdir(world.repo)
 
     def claims(*args):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "claims", *args])
-        so.main()
+        cli.main()
         return capsys.readouterr()
 
     rows = {r["slug"]: r for r in json.loads(claims("--json").out)}
@@ -3313,12 +3367,12 @@ def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch, tmp_
         raise Started
 
     monkeypatch.chdir(world.repo)
-    monkeypatch.setattr(so, "Driver", driver)
+    monkeypatch.setattr(cli, "Driver", driver)
     seen = tmp_path / "seen"
     agent = f"{sys.executable} -c 'import os, sys; open(sys.argv[1], \"w\").write(os.environ[\"SDD_RUN\"])' {seen}"
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--run", "all-4", "--agent-command", agent])
     with pytest.raises(Started):
-        so.main()
+        cli.main()
     runner = started["runner"]
     pid = runner.start("Follow role-worker.md.", str(tmp_path), str(tmp_path / "log"), session="s")
     assert runner.procs[pid].wait(timeout=30) == 0
@@ -3597,9 +3651,9 @@ def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_re
 
     def rework():
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "rework", "a", "-m", "Rename x", "-m", "Drop y"])
-        so.main()
+        cli.main()
 
-    busy = so.Store(str(world.repo / ".git/sdd-orchestrate/busy"))
+    busy = FileStore(str(world.repo / ".git/sdd-orchestrate/busy"))
     busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"a": {"pr": 1, "final": None}}})
     with pytest.raises(SystemExit, match="a is in flight in run busy: rework is for a PR no run is working on"):
         rework()
@@ -3611,12 +3665,12 @@ def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_re
     base = str(world.repo / ".git/sdd-orchestrate")
     for scope in ({"allowed": ["a"]}, {"targets": {"a": {}}}):
         busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}, **scope})
-        assert so.rework_taker(str(world.repo), base, "a", "1") == "run busy takes it on at its next refresh"
+        assert cli.rework_taker(str(world.repo), base, "a", "1") == "run busy takes it on at its next refresh"
     busy.write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}, "targets": {"removed": {}}})
-    assert so.rework_taker(str(world.repo), base, "a", "1").startswith("no going run covers a (busy doesn't)")
+    assert cli.rework_taker(str(world.repo), base, "a", "1").startswith("no going run covers a (busy doesn't)")
     far = world.driver("far", slugs=["a"])
     far.take_owner("a", "PR #1")
-    assert so.rework_taker(str(world.repo), base, "a", "1") == (
+    assert cli.rework_taker(str(world.repo), base, "a", "1") == (
         f"run far on {so.socket.gethostname()} is working on PR #1 and takes your review on; "
         "if that run is gone, `git push origin :refs/sdd/owner/a` frees it")
     git("push", "-q", "origin", ":refs/sdd/owner/a", cwd=world.repo)
@@ -3672,7 +3726,7 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     monkeypatch.chdir(world.repo)
     args = ["rework", "a", "-m", "Rename x"] if how == "rework" else ["add", "a", "--run", "r"]
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
-    so.main()
+    cli.main()
     world.clock.t += so.REFRESH_SECONDS + 1
     before = len(world.runner.calls)
     tick_until_merged(world, d, "a")
@@ -3779,8 +3833,8 @@ def test_a_run_from_before_runs_had_names_gets_the_commands_that_make_it_resumab
     (base / "agents").mkdir(parents=True)
     (base / "driver.log").write_text("")
     (base / "run.json").write_text(json.dumps({"pid": None, "finished": None, "settings": {"targets": ["t"]}}))
-    so.Store(str(base / "t")).write("run.json", {"pid": None, "finished": {"how": "done"}})
-    [(name, state)] = so.unfinished_states(str(base))
+    FileStore(str(base / "t")).write("run.json", {"pid": None, "finished": {"how": "done"}})
+    [(name, state)] = cli.unfinished_states(str(base))
     assert name is None
     assert so.resume_hint(str(base), name, state) == (
         f"its state is directly in {base}, from before runs had names: `cd {base} && mkdir t-2 && mv agents driver.log run.json t-2/`, "
@@ -3789,12 +3843,12 @@ def test_a_run_from_before_runs_had_names_gets_the_commands_that_make_it_resumab
 
 def test_a_new_run_names_the_unfinished_runs_whose_driver_is_down(world, monkeypatch, capsys):
     world.plan(("a",))
-    so.Store(str(world.repo / ".git/sdd-orchestrate/old")).write("run.json", {"pid": None, "finished": None, "tasks": {}})
-    so.Store(str(world.repo / ".git/sdd-orchestrate/live")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}})
-    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    FileStore(str(world.repo / ".git/sdd-orchestrate/old")).write("run.json", {"pid": None, "finished": None, "tasks": {}})
+    FileStore(str(world.repo / ".git/sdd-orchestrate/live")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {}})
+    monkeypatch.setattr(cli, "detach", lambda cmd, cwd, log: 4242)
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--ui-port", "0"])
-    so.main()
+    cli.main()
     err = capsys.readouterr().err
     assert ("run old didn't end and its driver isn't running: `sdd orchestrate start --detach --run old` resumes it; "
             "until then, a run that covers its tasks takes their PRs on") in err
@@ -4212,10 +4266,10 @@ def test_two_in_flight_prs_that_conflict_with_each_other_are_one_notice(world):
 def test_a_detached_start_sets_the_run_up_and_leaves_it_to_a_child_that_resumes_it(world, monkeypatch):
     world.plan(("a",))
     spawned = []
-    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: spawned.append((cmd, cwd)) or 4242)
+    monkeypatch.setattr(cli, "detach", lambda cmd, cwd, log: spawned.append((cmd, cwd)) or 4242)
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--merge", "low", "--ui-port", "0", "--agent-command", "fake-agent"])
-    so.main()
+    cli.main()
     run_state = json.loads((world.repo / ".git/sdd-orchestrate/all/run.json").read_text())
     assert (run_state["pid"], run_state["settings"]["merge"], run_state["allowed"]) == (None, "low", ["a"])
     assert run_state["tasks"] == {}  # the parent started no agent
@@ -4226,24 +4280,24 @@ def test_a_detached_start_sets_the_run_up_and_leaves_it_to_a_child_that_resumes_
 def test_a_run_takes_its_models_from_the_flags_then_the_repos_config_then_the_defaults(world, monkeypatch):
     world.plan(("a",))
     sdd("init", "--model-default", "claude-opus-5-5", "--model-light", "haiku", cwd=world.repo)
-    monkeypatch.setattr(so, "detach", lambda cmd, cwd, log: 4242)
+    monkeypatch.setattr(cli, "detach", lambda cmd, cwd, log: 4242)
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--model-light", "sonnet-5-5", "--ui-port", "0"])
-    so.main()
+    cli.main()
     run_state = json.loads((world.repo / ".git/sdd-orchestrate/all/run.json").read_text())
     assert run_state["settings"]["models"] == {"default": "claude-opus-5-5", "light": "sonnet-5-5", "stronger": so.DEFAULT_MODELS["stronger"]}
 
 
 def test_a_start_with_a_bad_input_fails_before_anything_detaches(world, monkeypatch):
-    monkeypatch.setattr(so, "detach", lambda *a: pytest.fail("detached"))
+    monkeypatch.setattr(cli, "detach", lambda *a: pytest.fail("detached"))
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "start", "--detach", "--target", "nope"])
     with pytest.raises(SystemExit, match="not tasks on main: nope"):
-        so.main()
+        cli.main()
 
 
 def test_wait_returns_on_the_first_blocking_notice_after_it_started_with_the_command_for_the_next_wait(tmp_path):
-    store = so.Store(str(tmp_path / "r"))
+    store = FileStore(str(tmp_path / "r"))
     store.write("run.json", {"pid": 42, "finished": None, "tasks": {"a": {"pr": 7}},
                              "notices": [{"at": 5, "text": "b: dropped: before the wait", "slug": "b", "blocking": True}]})
 
@@ -4258,7 +4312,7 @@ def test_wait_returns_on_the_first_blocking_notice_after_it_started_with_the_com
 
 
 def test_wait_tells_a_driver_that_died_from_a_run_that_ended(tmp_path):
-    store = so.Store(str(tmp_path / "r"))
+    store = FileStore(str(tmp_path / "r"))
     store.write("run.json", {"pid": 42, "finished": None, "notices": []})
     (tmp_path / "r" / "driver.log").write_text("tick\nTraceback (most recent call last):\nKeyError: 'pr'\n")
     code, lines = so.watch(store, 0, is_alive=lambda pid: False)
@@ -4277,24 +4331,44 @@ def test_wait_tells_a_driver_that_died_from_a_run_that_ended(tmp_path):
     assert code == so.WAIT_DRIVER_GONE and clock[0] == so.STARTING_SECONDS + 30
 
 
-def test_the_commands_reach_a_run_through_its_control_file(world):
+def test_the_commands_reach_a_run_through_its_control_file(world, monkeypatch, capsys):
+    monkeypatch.chdir(world.repo)
     world.plan(("a",))
     store_dir = world.repo / ".git" / "sdd-orchestrate" / "x"
-    store = so.Store(str(store_dir))
+    store = FileStore(str(store_dir))
     store.write("run.json", {"pid": None, "finished": None})
     store.write("status.json", {"settings": {"merge": "none", "concurrency": 1}, "finished": None, "stopping": False, "pid": None,
                                 "in_flight": [{"slug": "a", "step": "worker", "round": None, "pr": None, "paused": False}], "held": [], "queue": [],
                                 "done": [], "notices": [{"text": "a: started", "blocking": False}]})
 
     def orchestrate(*args):
-        r = subprocess.run([sys.executable, str(SDD), "orchestrate", *args], cwd=world.repo, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        assert r.returncode == 0, r.stderr
-        return r.stdout
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
+        cli.main()
+        return capsys.readouterr().out
 
     orchestrate("pause", "a")
     orchestrate("stop", "--now")
     assert store.control() == {"paused": ["a"], "stop": True, "stop_now": True}
     assert "a\tworker" in orchestrate("status") and "- a: started" in orchestrate("status")
+
+
+def entrypoint(script, *args, cwd, env=None):
+    return subprocess.run([sys.executable, str(script), *args], cwd=cwd, env={**os.environ, **(env or {})}, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
+def test_the_entrypoint_runs_the_library_beside_it_whatever_pythonpath_says(tmp_path):
+    r = entrypoint(BIN / "sdd-orchestrate", "start", "--help", cwd=tmp_path)
+    assert r.returncode == 0 and r.stdout.startswith("usage: sdd orchestrate start")
+    rendered = tmp_path / ".rendered"
+    shutil.copytree(BIN, rendered / "bin")
+    (rendered / "lib/sdd").mkdir(parents=True)
+    (rendered / "lib/sdd/__init__.py").write_text("")
+    (rendered / "lib/sdd/orchestrate_cli.py").write_text("def main():\n    print('installed')\n")
+    link = tmp_path / "sdd-orchestrate"
+    link.symlink_to(rendered / "bin/sdd-orchestrate")
+    for script in (rendered / "bin/sdd-orchestrate", link):
+        assert entrypoint(script, "status", cwd=tmp_path, env={"PYTHONPATH": str(BIN.parent / "lib")}).stdout == "installed\n"
 
 
 def add(d, *slugs):
@@ -4308,13 +4382,13 @@ def added_notices(d):
 
 def test_add_checks_the_slugs_against_main_and_reaches_a_going_run_through_its_control_file(world, monkeypatch, capsys):
     monkeypatch.chdir(world.repo)
-    store = so.Store(str(world.repo / ".git/sdd-orchestrate/r"))
+    store = FileStore(str(world.repo / ".git/sdd-orchestrate/r"))
     store.write("run.json", {"pid": None, "finished": None})
     world.plan(("a",), ("b",), ("c",))  # on main, not in the user's checkout
 
     def orchestrate(*args):
         monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", *args])
-        so.main()
+        cli.main()
 
     with pytest.raises(SystemExit, match="not tasks on main: nope"):
         orchestrate("add", "b", "nope")
@@ -4373,7 +4447,7 @@ def test_tasks_added_to_a_run_over_named_tasks_join_its_list_and_their_needs_don
 def test_an_add_leaves_out_tasks_done_in_the_run_or_another_going_run_has_but_takes_one_another_run_also_covers(world):
     world.plan(("h",), ("d",), ("a",), ("z",))
     claim_on_main(world, "h")
-    so.Store(str(world.tmp / "busy")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"h": {"pr": 7, "final": None}}})
+    FileStore(str(world.tmp / "busy")).write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"h": {"pr": 7, "final": None}}})
     world.on_main(lambda p: ((p / "docs/tasks/done/2026-01-01").mkdir(parents=True),
                              os.rename(p / "docs/tasks/todo/d.md", p / "docs/tasks/done/2026-01-01/d.md")), "d done")
     world.driver("other", slugs=["z"])  # going, over z
@@ -4484,7 +4558,7 @@ def test_a_run_over_every_task_lists_the_tasks_new_on_main_with_the_add_that_tak
     status = d.store.read("status.json")
     assert (status["new_on_main"], status["add_new_on_main"]) == (["m", "n"], "sdd orchestrate add --run state m n")
     assert "\n## New on main since the run started\n`sdd orchestrate add --run state m n` takes them in.\n\n- m\n- n\n" in so.report(status, [])
-    so.print_status(d.store, False)
+    cli.print_status(d.store, False)
     assert "  new on main: m, n (`sdd orchestrate add --run state m n` takes them in)\n" in capsys.readouterr().out
 
     add(d, "n")
@@ -4598,7 +4672,7 @@ def test_a_targets_own_needs_show_neither_in_the_skipped_section_nor_in_what_hol
 def going_run_has(world, slug):
     """Run all-3, going here, works on the task's PR #7."""
     claim_on_main(world, slug)
-    so.Store(str(world.repo / ".git/sdd-orchestrate/all-3")).write("run.json", {"pid": os.getpid(), "finished": None,
+    FileStore(str(world.repo / ".git/sdd-orchestrate/all-3")).write("run.json", {"pid": os.getpid(), "finished": None,
                                                                                "tasks": {slug: {"pr": 7, "final": None}}})
 
 
@@ -4710,7 +4784,7 @@ def test_a_start_refuses_a_task_whose_prerequisite_an_ended_run_left_without_a_s
 def orchestrate_add(world, monkeypatch, *args):
     monkeypatch.chdir(world.repo)
     monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "--run", "r", *args])
-    so.main()
+    cli.main()
 
 
 def test_an_add_refuses_a_task_waiting_on_prerequisites_outside_the_run_unless_they_are_added_too_or_allowed(world, monkeypatch):

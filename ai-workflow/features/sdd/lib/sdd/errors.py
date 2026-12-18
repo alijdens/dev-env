@@ -12,7 +12,7 @@ class Unreachable(Error):
     """The remote or the host stayed out of reach through every retry: worth running again later, not a failure of the request."""
 
 
-# What git and gh print when the network failed, not the request. Same as bin/sdd-orchestrate's.
+# What git and gh print when the network failed, not the request.
 NETWORK_RE = re.compile(r"(?i)could not resolve host|failed to connect|error connecting to|connection (refused|reset|timed out|closed)|"
                         r"network is unreachable|no route to host|temporary failure in name resolution|operation timed out|i/o timeout|"
                         r"tls handshake timeout|ssh: connect to host|kex_exchange_identification|HTTP 50[234]")

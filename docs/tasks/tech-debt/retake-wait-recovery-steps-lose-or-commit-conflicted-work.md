@@ -9,7 +9,7 @@ spec: [sdd-orchestrate]
 
 ## Goal
 
-When a reused worktree has uncommitted work and its branch is behind a newer pushed head, `resume_point` (`ai-workflow/features/sdd/bin/sdd-orchestrate`) makes the retake wait. Its notice tells the user to "stash it, `git merge --ff-only origin/<slug>` and pop it there, or set it aside". The next refresh treats the worktree as ready once it is clean or no longer behind, so a user part-way through those steps can lose work:
+When a reused worktree has uncommitted work and its branch is behind a newer pushed head, `resume_point` (`ai-workflow/features/sdd/lib/sdd/orchestrate.py`) makes the retake wait. Its notice tells the user to "stash it, `git merge --ff-only origin/<slug>` and pop it there, or set it aside". The next refresh treats the worktree as ready once it is clean or no longer behind, so a user part-way through those steps can lose work:
 
 1. **Stashed but not yet popped.** The worktree is clean, so the retake resumes and the stashed work is left out of it.
 2. **A pop that conflicts.** `commit_wip` runs `git add -A`, which marks unresolved paths as resolved, and commits the conflict markers as the WIP commit.

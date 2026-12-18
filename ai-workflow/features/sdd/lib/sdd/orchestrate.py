@@ -1,0 +1,3025 @@
+"""Runs ready tasks of the task workflow end to end with headless agents, without a model in the loop.
+
+The loop of `orchestrating.md` is rules over state that git and the hosting service already hold
+(task files, PR comment markers, `sdd round`), so a script runs it, and models run only for the
+work (worker, reviewer, fix worker) and for the steps that need judgement (a disputed finding, a
+failure the script can't classify). Each agent is a fresh headless session that reads its role
+file, so no context grows across the run.
+
+State: whatever git and the host hold is derived again on every refresh; `run.json`, in the run's
+directory under the git common dir, keeps only what nothing else does (the settings, the agents
+running, what a handback said that the next dispatch or the report needs). Killing the driver and
+starting it again loses nothing: agents whose process is gone are read from their logs, or count
+as a failed attempt. Several runs can share a repo: they coordinate only through what is pushed.
+
+The driver calls `sdd.ops` in process, over one snapshot of the data per refresh, and reaches git, the hosting service
+and its own state only through the `Vcs`, `Host` and `Store` ports, which a test hands it in-memory stand-ins for
+(adr: 2026-12-17-features-ship-stdlib-libraries-beside-bin, adr: 2026-12-17-ports-and-dst-for-sdd-testing).
+"""
+import contextlib
+import hashlib
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+from . import errors, ops
+from .errors import Error
+from .ops.common import latest_main
+from .ops.queries import format_escalations, questions_added_since
+from .ops.settings import PUSH_DROPPED, host_config
+from .ports import HOSTS, GitVcs, VcsError
+from .project import REMOTE, Project, RevProject
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REWORK_REFS = "refs/sdd/rework/"
+# Not under refs/sdd/resume/: a ref there per task can't be pushed while an older driver's refs/sdd/resume/<slug>/<question> exists.
+OWNER_REFS = "refs/sdd/owner/"
+ATTEMPT_REFS = "refs/sdd/attempts/"  # <slug>/<n>: an earlier attempt's head, kept before a retake resumes from it
+WIP_SUBJECT = "WIP: uncommitted work of the dropped attempt"
+REFRESH_SECONDS = 120
+POLL_SECONDS = 5
+STALL_SECONDS = 30 * 60
+BUSY_STALL_SECONDS = 2 * 60 * 60  # the same while a command the agent started runs: a check suite can queue behind others and print nothing for long
+BLOCKED_ALERT_SECONDS = 30 * 60  # a blocked run alerts again after this long with nothing moving
+ATTEMPTS = 2  # a step whose agent fails is tried once more, then the task is dropped
+MERGE_RETURN_CAP = 2  # merges the host turned back (a conflict, a failed check) before the PR goes to the user
+REPLAN_LIMIT = 3
+CONTROL_ON_REFRESH = ("targets", "continue", "add")  # what the commands ask that `Driver.apply_control` applies on a refresh
+FETCH_RETRY_SECONDS = (10, 30, 90)  # a network or GitHub blip passes within these; past them it's an outage
+UNREACHABLE_REDOS = 5  # an agent's step that stopped on the network runs again this often, after a fetch gets through, before it counts as failed
+RISKS = ("low", "medium", "high", "critical")
+MERGE_POLICIES = ("none", "low", "medium", "high", "all")
+# The key a role's report must start with to be usable (role files, "Handback").
+FIRST_KEY = {"worker": ("pr", "stopped", "taken", "unreachable"), "review": ("review", "stopped", "unreachable"),
+             "fix": ("checks", "stopped", "unreachable"), "final-fix": ("checks", "stopped", "unreachable"),
+             "judge": ("decision",), "triage": ("retry", "drop", "user")}
+NETWORK_RE = errors.NETWORK_RE  # what git and gh print when the network failed, not the request
+UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
+PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A finding that comes in the prompt\"), and add source=prompt to the decisions marker:"
+ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
+DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
+
+
+class Failure(Error):
+    """A command or `sdd` operation the run depends on failed: what triage gets. `cmd` is the command, as the command
+    line runs it (`sdd ready --for x`, `sdd host pr-state 1`)."""
+
+    def __init__(self, cmd, output):
+        super().__init__(f"`{' '.join(cmd)}` failed:\n{output.strip()}")
+        self.cmd, self.output = cmd, output
+
+
+class Unreachable(Failure, errors.Unreachable):
+    """The remote or the host is out of reach (a fetch failed through every retry, a command failed on the network):
+    no task's step is to blame, and the step runs again once a fetch gets through."""
+
+
+# A step that failed: an operation, a host verb (`Driver.call`) or git (`VcsError`). `errors.Unreachable` is caught ahead
+# of these wherever the remote being out of reach is told apart.
+FAILED = (Failure, VcsError)
+
+
+def failure_of(e):
+    """(command, output) of what failed in a step, for triage: a `Failure`, git's error, or an `sdd` error raised in process."""
+    if isinstance(e, Failure):
+        return e.cmd, e.output
+    if isinstance(e, VcsError):
+        return e.cmd, e.detail or str(e)
+    return ["sdd"], str(e)
+
+
+def output_of(e):
+    return e.output if isinstance(e, Failure) else e.detail if isinstance(e, VcsError) and e.detail else str(e)
+
+
+def last_line(e):
+    """The last line of what a failure said."""
+    return (output_of(e).strip().splitlines() or ["no output"])[-1]
+
+
+def quietly(fn, *args, default=None, failing=VcsError, **kwargs):
+    """`fn(*args, **kwargs)`, or `default` when it fails with `failing`: a git command whose failure only means "no", or
+    "not now"."""
+    try:
+        return fn(*args, **kwargs)
+    except failing:
+        return default
+
+
+def plain(result):
+    """An `sdd.ops` result as the command line's `--json` prints it: plain lists, dicts and strings, to keep in `run.json`
+    or `status.json` and compare as the driver always has."""
+    return json.loads(json.dumps(result.json() if hasattr(result, "json") else result))
+
+
+def main_files(proj):
+    """The tasks and questions as the remote main has it, fetched if within reach; local-mode data has no main: as it is."""
+    return proj if proj.mode == "local" else RevProject(proj, latest_main(proj.repo), dirs=("tasks", "questions"))
+
+
+def docs_dir():
+    # lib/sdd of the feature, or of the rendered install: the docs are next to lib/.
+    root = os.path.normpath(os.path.join(HERE, "..", ".."))
+    installed = os.path.join(root, "docs", "sdd")
+    return installed if os.path.isdir(installed) else os.path.join(root, "docs")
+
+
+def parse_report(text):
+    """The `key=value` lines of a handback, in order; anything else in the message is ignored, and so is a key
+    whose value is empty or `none`: agents fill in keys that don't apply."""
+    pairs = ((m.group(1), m.group(2).strip()) for m in re.finditer(r"^([a-z_]+)=(.*)$", text or "", re.M))
+    return [(k, v) for k, v in pairs if v and v.lower() != "none"]
+
+
+def values(report, key):
+    return [v for k, v in report if k == key]
+
+
+def first(report, key):
+    found = values(report, key)
+    return found[0] if found else None
+
+
+def did_its_step(role, report):
+    return bool({k for k, _ in report} & (set(FIRST_KEY[role]) - {"stopped", "unreachable"}))
+
+
+def risk_allowed(policy, risk):
+    if policy == "all":
+        return True
+    if policy == "none" or risk not in RISKS:
+        return False
+    return RISKS.index(risk) <= RISKS.index(policy)
+
+
+def user_reviews(areas, review_areas):
+    """The first (area, review area) where the area is the review area or under it: `web/ui` covers `web/ui/forms`,
+    not `web` or `web/uikit`."""
+    for area in areas:
+        for wanted in review_areas:
+            if area == wanted or area.startswith(wanted + "/"):
+                return area, wanted
+    return None
+
+
+class ClaudeRunner:
+    """Starts each agent as a headless `claude -p` with a session ID chosen up front, so a later
+    message can resume it and a restarted driver can find its log. `run`: the run's name, which each agent
+    gets as `SDD_RUN=<host>:<run>` so the claims it makes name the run."""
+
+    def __init__(self, command="claude", run=None):
+        self.command = shlex.split(command)
+        self.procs = {}
+        self.env = {**os.environ, "SDD_RUN": run_id(run)} if run else None
+
+    def start(self, prompt, cwd, log, model=None, session=None, resume=None):
+        cmd = [*self.command, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+        cmd += ["--resume", resume] if resume else ["--session-id", session]
+        if model:
+            cmd += ["--model", model]
+        out = open(log, "a")
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True, env=self.env)
+        out.close()
+        self.procs[p.pid] = p
+        return p.pid
+
+    def alive(self, pid):
+        if pid in self.procs:
+            return self.procs[pid].poll() is None
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def busy(self, pid):
+        """Whether a command the agent started still runs. Only its descendants outside its own process group count: the
+        CLI gives each command a group of its own, and keeps in the agent's the MCP servers, which run as long as it does."""
+        try:
+            out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+        except OSError:  # no `ps` here
+            return False
+        children = {}
+        for child, parent, group, stat in (line.split()[:4] for line in out.splitlines()):
+            children.setdefault(int(parent), []).append((int(child), int(group), stat))
+        todo = [pid]
+        while todo:
+            for child, group, stat in children.get(todo.pop(), []):
+                if group != pid and not stat.startswith("Z"):
+                    return True
+                todo.append(child)
+        return False
+
+    def stop(self, pid):
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGTERM)
+
+    @staticmethod
+    def result(log):
+        """The final message of a stream-json log, or None when the session ended without one."""
+        text = None
+        with contextlib.suppress(FileNotFoundError), open(log) as f:
+            for line in f:
+                with contextlib.suppress(ValueError):
+                    event = json.loads(line)
+                    if isinstance(event, dict) and event.get("type") == "result":
+                        text = event.get("result")
+        return text
+
+
+class Notifier:
+    """Desktop notifications and, with `SDD_NOTIFY_URL` set (an ntfy topic, say), a POST to it."""
+
+    def __init__(self, run_name=None):
+        self.title = f"sdd orchestrate {run_name}" if run_name else "sdd orchestrate"
+
+    def ping(self, text):
+        if shutil.which("notify-send"):
+            subprocess.run(["notify-send", self.title, text], stdin=subprocess.DEVNULL, capture_output=True)
+        url = os.environ.get("SDD_NOTIFY_URL")
+        if url:
+            with contextlib.suppress(OSError):
+                urllib.request.urlopen(urllib.request.Request(url, data=text.encode(), method="POST"), timeout=10)
+
+
+class Driver:
+    """`repo`: the user's checkout. `vcs` (git there), `host` (the repo's hosting service) and `store` (the run's state)
+    are the ports the driver reaches the world through, with `runner` for agents, `notifier`, `clock` and `sleep`; a
+    test hands it stand-ins for each (adr: 2026-12-17-ports-and-dst-for-sdd-testing)."""
+
+    def __init__(self, repo, store, runner=None, notifier=None, clock=time.time, sleep=time.sleep, vcs=None, host=None):
+        self.repo = repo
+        self.store = store
+        self.vcs = vcs or GitVcs(repo)
+        self.vcs_at = {}
+        self.branch = None  # the remote's default branch, once known
+        self.given_host = host  # else the one the repo's `sdd-host:` line names, made on first use
+        self._host = host
+        self.runner = runner or ClaudeRunner()
+        self.notifier = notifier or Notifier()
+        self.clock = clock
+        self.sleep = sleep
+        self.run = store.read("run.json")
+        self.docs = docs_dir()
+        self.name = store.name
+        parent, name = os.path.split(repo.rstrip(os.sep))
+        self.wt_root = os.path.join(parent, f"{name}-worktrees")
+        # Task worktrees are per task, which is in one run only; the orchestrator's is per run.
+        self.orch = os.path.join(self.wt_root, f"orchestrator-{self.name}")
+        self.last_refresh = None
+        self.proj = None  # the data in the orchestrator's worktree, opened once that worktree exists
+        self.rel = None  # `data_rel`, once known
+        self.snap = None  # main as the last refresh read it, which every query until the next one reads
+        self.raised = (None, [])  # (snapshot, `raised_questions` of it)
+        self.list = {}
+        self.questions = {}
+        self.closures = {}
+        self.holders = {}  # who holds a task's lock, as `take_owner` last found it
+        self.slot_waits = set()  # PRs the last `adopt` would have taken on but for a free slot
+        self.skips_said = {}  # why a task was last skipped, so a skip found again on each refresh is told once
+
+    # --- the ports ---------------------------------------------------------------------------
+
+    def at(self, path):
+        """Git and the files, seen from `path`: the orchestrator's worktree, a task's."""
+        if path not in self.vcs_at:
+            self.vcs_at[path] = self.vcs.for_path(path)  # kept: each asks git for its top level once
+        return self.vcs_at[path]
+
+    @property
+    def host(self):
+        """The repo's hosting service (hosting.md), for the PRs of the orchestrator's worktree."""
+        if self._host is None:
+            self._host = self.host_at(self.orch if self.vcs.is_dir(self.orch) else self.repo)
+        return self._host
+
+    def host_at(self, path):
+        """The hosting service the `sdd-host:` line of main, as the run's worktree has it, names, for the PRs of the
+        checkout at `path`: the data's repo, which may not be the code's."""
+        if self.given_host is not None:
+            return self.given_host
+        name, method, auto = self.call(["sdd", "config"], host_config, self.at(self.orch if self.vcs.is_dir(self.orch) else self.repo))
+        return HOSTS[name](path, method, auto)
+
+    def call(self, cmd, fn, *args, **kwargs):
+        """`fn(*args, **kwargs)`, an `sdd` operation or a host verb run in process. Its failure is a `Failure` naming `cmd`,
+        the command line that does the same, which is what triage reads; `Unreachable` when the remote or the host stayed
+        out of reach."""
+        try:
+            return fn(*args, **kwargs)
+        except Failure:
+            raise
+        except errors.Unreachable as e:
+            raise Unreachable(cmd, str(e)) from None
+        except Error as e:
+            raise Failure(cmd, str(e)) from None
+
+    def hosted(self, verb, *args):
+        """One operation on the hosting service, as `sdd host <verb>` does it."""
+        args = [str(a) for a in args]  # as the command line gives them
+        return self.call(["sdd", "host", verb, *args], getattr(self.host, verb.replace("-", "_")), *args)
+
+    def pr_find(self, slug):
+        """The numbers of the task branch's open PRs, as text."""
+        return [str(n) for n in self.hosted("pr-find", slug)]
+
+    def project(self):
+        if self.proj is None:
+            self.proj = self.call(["sdd", "root"], Project.open, self.at(self.orch))
+        return self.proj
+
+    def data(self):
+        """The snapshot every query reads: main as the last refresh read it."""
+        if self.snap is None:
+            self.snap = self.call(["sdd", "list"], self.project().snapshot)
+        return self.snap
+
+    def main_files(self):
+        return self.call(["sdd", "--main", "list"], main_files, self.project())
+
+    # --- setup -------------------------------------------------------------------------------
+
+    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None, earlier=None):
+        """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
+        a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
+        tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
+        its record of each (`left_unfinished`). `outside_ok`: the user allowed tasks waiting on prerequisites
+        outside the run (`refuse_outside_prereqs`). `let_go`: its records of those it dropped or left to the user (`let_go`).
+        `earlier`: the tasks that ended run let go (`earlier_starts`)."""
+        created = not self.vcs.is_dir(self.orch)
+        self.ensure_orchestrator_worktree()
+        main = self.at(self.orch).rev_parse(f"{REMOTE}/{self.default_branch()}")
+        self.run = {"started": {"at": self.clock(), "main": main}, "settings": settings, "main_seen": main, "pid": os.getpid(),
+                    "tasks": {}, "targets": {}, "allowed": None, "notices": [], "finished": None, "picked": 0, "let_go": let_go or {}}
+        self.load_data()
+        unknown = [s for s in settings["targets"] + settings["slugs"] + list(added) if s not in self.list]
+        try:
+            if unknown and not stored:
+                raise Error(f"not tasks on main: {', '.join(unknown)}")
+            if unknown:
+                print(f"run {self.name} drops what is no longer a task on main: {', '.join(unknown)}", file=sys.stderr)
+                named = settings["targets"] or settings["slugs"]
+                settings["targets"], settings["slugs"] = [s for s in settings["targets"] if s in self.list], [s for s in settings["slugs"] if s in self.list]
+                added = [s for s in added if s in self.list]
+                if named and not (settings["targets"] or settings["slugs"]):
+                    raise Error(f"none of run {self.name}'s tasks is on main any more: name the tasks or targets to start it with")
+            if settings["targets"]:
+                for target in settings["targets"]:
+                    self.run["targets"][target] = {"baseline": sorted(self.plan(target)), "seen": None, "paused": False, "reached": False}
+            elif settings["slugs"]:
+                self.run["allowed"] = list(settings["slugs"])
+            else:
+                every = [s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug")]
+                self.run["allowed"] = list(dict.fromkeys(every + list(added)))
+                if added:
+                    self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
+            left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"
+                    and (not t.get("left_to_user") or self.still_mine(s))}
+            if left:
+                # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
+                # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
+                self.run["left"], self.run["take_on"] = left, list(left)
+                if self.run["allowed"] is not None:  # so one released meanwhile is the run's to start
+                    self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
+            # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
+            self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
+            if not outside_ok:
+                self.refuse_outside_prereqs(settings["targets"] or settings["slugs"], "start")
+        except Error:
+            if created:  # a start that fails leaves nothing behind: the run it would have replaced stays as it was
+                self.vcs.worktree_remove(self.orch)
+            raise
+        self.store.write("control.json", {})  # the ended run's `stop` would keep this one from taking a PR on
+        self.adopt()
+        self.save()
+
+    def resume(self):
+        self.run["pid"] = os.getpid()
+        self.run.pop("picking", None)  # a pick the driver died in, before the task had a record: the pass picks again
+        try:
+            self.ensure_orchestrator_worktree()
+        except errors.Unreachable as e:
+            if not self.vcs.is_dir(self.orch):
+                raise
+            self.unreachable(e)
+        self.save()
+
+    def ensure_orchestrator_worktree(self):
+        self.fetch(self.repo)
+        if not self.vcs.is_dir(self.orch):
+            self.vcs.make_dir(self.wt_root)
+            self.vcs.worktree_add(self.orch, f"{REMOTE}/{self.default_branch()}")
+        self.at(self.orch).reset_hard(f"{REMOTE}/{self.default_branch()}")
+
+    def fetch(self, cwd):
+        for delay in (*FETCH_RETRY_SECONDS, None):
+            try:
+                self.at(cwd).fetch(REMOTE, retry=False)
+            except VcsError as e:
+                if delay is None:
+                    raise Unreachable(e.cmd, e.detail) from None
+                self.sleep(delay)
+                continue
+            self.reachable()
+            return
+
+    def unreachable(self, e):
+        """While the remote is out of reach the run starts nothing, since every agent needs it; the
+        next refresh tries again. Only the first failure pings. `e`: an `Unreachable`, the driver's or one `sdd` raised."""
+        if self.run.get("unreachable"):
+            return
+        self.run["unreachable"] = self.clock()
+        text = (f"{REMOTE} is out of reach ({(output_of(e).strip().splitlines() or ['no output'])[0]}): the run starts nothing "
+                f"until a refresh can fetch again")
+        print(f"sdd orchestrate: {text}", file=sys.stderr)
+        pinged = self.run.get("unreachable_pinged")
+        ping = pinged is None or self.clock() - pinged >= UNREACHABLE_PING_SECONDS
+        if ping:
+            self.run["unreachable_pinged"] = self.clock()
+        self.notice(text, blocking=ping)
+
+    def reachable(self):
+        since = (self.run or {}).get("unreachable")
+        if since:
+            self.run["unreachable"] = None
+            self.notice(f"{REMOTE} is reachable again after {round((self.clock() - since) / 60)} min: the run goes on")
+
+    def default_branch(self):
+        if self.branch is None:
+            head = self.vcs.symbolic_ref(f"refs/remotes/{REMOTE}/HEAD")
+            name = head.split("/", 1)[1] if head else next(
+                (n for n in ("main", "master") if self.vcs.rev_parse(f"refs/remotes/{REMOTE}/{n}", check=False)), None)
+            if not name:
+                raise Error(f"can't tell {REMOTE}'s default branch")
+            self.branch = name
+        return self.branch
+
+    def data_rel(self):
+        """The data root relative to the repo, or None when it lives elsewhere (a separate data repo, local mode). Read
+        from the orchestrator's worktree once, the first time a step needs it."""
+        if self.rel is None:
+            root, top = os.path.realpath(self.project().root), os.path.realpath(self.orch)
+            self.rel = (os.path.relpath(root, top),) if root.startswith(top + os.sep) else (None,)
+        return self.rel[0]
+
+    def covers(self, slug):
+        """Whether this run may take on a PR of the task that it didn't pick: the user set the run's merge
+        policy for its own tasks, not for those a live run has (adr: 2026-11-25-runs-share-a-repo-through-git)."""
+        if self.in_scope(slug) or slug in self.run.get("left", {}):
+            return True
+        # A run over every task covers too what a run here left in progress when it ended: no run has it any more.
+        return every_task(self.run) and bool(self.left_by(slug))
+
+    def in_scope(self, slug):
+        """Whether the task is in the scope the user gave the run: its targets' plans, or its task list."""
+        if self.run["targets"]:
+            for target in self.run["targets"]:
+                if target not in self.list:
+                    continue  # removed on main: `check_targets` pauses it, and `sdd ready --for` would fail
+                if slug in self.plan(target):  # a reached target's is empty
+                    return True
+            return False
+        return slug in (self.run["allowed"] or [])
+
+    def runs(self):
+        """(name, state) of each run of the repo here, this one as it last saved."""
+        return self.store.sibling_runs()
+
+    def left_by(self, slug):
+        mine = self.run.get("left", {}).get(slug)
+        if mine is None or slug in self.run["tasks"]:
+            return left_by_ended_run(self.runs(), slug, self.name)
+        # A run that took the PR over after this run's earlier start has the newer record, even while it is going: the
+        # question it held the PR on is the one the PR waits on.
+        found = run_having(self.runs(), slug, self.name)
+        if found and had_since(found[2]) > had_since(mine):
+            return found
+        # This run's own earlier start, which ended (only an ended run starts again), until this one takes the PR on. It is
+        # newer than a run it took the PR over from, which never learns of that and still lists the task as it held it.
+        return self.name, {"finished": True}, mine, False
+
+    def waits_on(self, slug, left=None):
+        """The open question the task's PR waits on: one that blocks the task, or the one the run that left it held it on."""
+        held = (left or self.left_by(slug) or (None, None, {}))[2].get("held")
+        if held and self.questions.get(held, {}).get("state") == "open":
+            return held
+        return next((q for q, info in self.questions.items() if info["state"] == "open" and slug in info["blocks"]), None)
+
+    def adopt(self):
+        """PRs of tasks in progress that this run covers and no run works on: held on a question now answered, left by a run
+        here that ended, or added by the user. Looked at on every refresh, so an answer that lands mid-run is seen. The run
+        that had the PR may still be going, so it is taken on only through the task's lock (adr: 2026-11-25-runs-share-a-repo-through-git)."""
+        answered = {s for q in self.questions.values() if q["state"] == "answered" for s in q["blocks"]}
+        take_on = self.run.get("take_on", [])
+        self.slot_waits = set()
+        for slug, info in self.list.items():
+            t = self.run["tasks"].get(slug)
+            if info["state"] != "in-progress" or (t and (not t["final"] or slug not in take_on)):
+                continue
+            if not (slug in answered or slug in take_on or self.left_by(slug)) or not self.covers(slug):
+                continue
+            found = run_having(self.runs(), slug, self.name)
+            if found and found[3] and not found[2].get("held"):
+                continue  # a run going here works on it, and holds its lock
+            got = self.adopt_one(slug)
+            if got == ("waits", "for a free slot") or got[0] == "later":
+                self.slot_waits.add(slug)
+
+    def adopt_one(self, slug, say=True):
+        """Takes the open PR of a task in progress on, unless an open question still holds it. Returns what became of it:
+        ("taken", PR), ("waits", why: an open question, no free slot, a worktree in the way), ("not", why: no single open
+        PR, its lock is another run's), or ("later", None) when the remote couldn't tell. `say=False`: no notice of why not, which the caller gives."""
+        left = self.left_by(slug)
+        q = self.waits_on(slug, left)
+        if q:
+            return "waits", f"on question {q}: its PR is taken on once it's answered"
+        if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"]:
+            return "waits", "for a free slot"
+        held = left[2].get("held") if left else None
+        answered = [held] if held and self.questions.get(held, {}).get("state") == "answered" else [
+            q for q, info in self.questions.items() if info["state"] == "answered" and slug in info["blocks"]]
+        ended = left and ("which ended" if left[1].get("finished") else "which is going" if left[3] else "whose driver isn't running")
+        why = (f"held on {', '.join(answered)}, now answered" if answered else
+               f"left in progress by run {left[0] or '(unnamed)'}, {ended}" if left else "added to the run by you")
+        try:
+            prs = self.pr_find(slug)
+        except Error:
+            return "later", None
+        if len(prs) != 1:
+            return "not", self.cant_take(slug, no_single_pr(prs), say=say)
+        taken = self.take_owner(slug, why)
+        if taken is None:
+            return "later", None
+        if not taken:
+            return "not", self.cant_take(slug, f"{describe_holder(self.holders[slug])} holds the lock of PR #{prs[0]}", say=say)
+        task = self.take_on_pr(slug, int(prs[0]), why)
+        if not task:
+            return "waits", f"on its worktree: {self.run['cant_take'][slug]}"
+        task["inbox"] += [self.answer_line(q) for q in answered]
+        if slug in self.run.get("take_on", []):
+            self.run["take_on"].remove(slug)
+        self.notice(f"{slug}: PR #{task['pr']} was {why}: resuming it", slug=slug)
+        return "taken", task["pr"]
+
+    def cant_take(self, slug, why, blocking=False, say=True):
+        """Says once why the run can't take a task's PR on; each pass tries again."""
+        if self.run.setdefault("cant_take", {}).get(slug) != why:
+            self.run["cant_take"][slug] = why
+            if say:
+                self.notice(f"{slug}: this run can't take its PR on: {why}", slug=slug, blocking=blocking)
+        return why
+
+    def take_reworks(self):
+        """PRs the user sent back with a review of their own (`sdd orchestrate rework`). The request is a
+        ref any run may see, so the PR is taken on only through the task's lock; the run that takes it
+        deletes the request, and one no run covers stays for a run that does."""
+        for ref, slug, rnd in self.sent_back():
+            t = self.run["tasks"].get(slug)
+            if t and not t["final"]:
+                # In flight here already: its next step follows the PR's markers, the user's review included.
+                self.push(f":{ref}")
+                continue
+            if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"] or not self.covers(slug):
+                continue
+            prs = quietly(self.pr_find, slug, default=[], failing=Error)
+            if len(prs) != 1 or not self.take_owner(slug, f"your round {rnd} review"):
+                continue
+            if self.take_on_pr(slug, int(prs[0]), f"sent back with your round {rnd} review"):
+                self.push(f":{ref}")
+                self.notice(f"{slug}: your round {rnd} review is on PR #{prs[0]}: a fix worker takes it on", slug=slug)
+
+    def sent_back(self):
+        """The rework requests on the remote, each as (ref, slug, round)."""
+        refs = [ref for _, ref in quietly(self.at(self.orch).ls_remote, REMOTE, f"{REWORK_REFS}*", retry=False, default=[])]
+        return [(ref, *ref[len(REWORK_REFS):].rsplit("/", 1)) for ref in refs]
+
+    def push(self, refspec, path=None, lease=None):
+        """Pushes `refspec` from `path` (the orchestrator's worktree when not given), once: a push the remote turned back,
+        or couldn't be reached for, is for the caller to see, as git's error; None when it landed."""
+        try:
+            self.at(path or self.orch).push(REMOTE, refspec, lease=lease, retry=False)
+        except VcsError as e:
+            return e
+        return None
+
+    def take_on_pr(self, slug, pr, why):
+        """Takes an open PR on in this run, after its lock (`take_owner`) is this run's; None, with a notice, when the
+        task's worktree can't be had."""
+        quietly(self.vcs.fetch, REMOTE, slug, retry=False)
+        wt, problem = self.worktree_to_take(slug)
+        if problem:
+            self.push(f":{self.owner_ref(slug)}")
+            self.cant_take(slug, problem, blocking=True)
+            return None
+        old = self.run["tasks"].get(slug)
+        task = self.new_task(slug, wt)
+        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
+        if old:
+            # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where it was.
+            since = old.get("held_since") or (old["final"] or {}).get("at")
+            task.update(started=old["started"], agents=old.get("agents", []),
+                        user_seconds=old.get("user_seconds", 0) + (self.clock() - since if since else 0))
+        task.update(self.unapplied(slug, pr, old))
+        self.run.get("cant_take", {}).pop(slug, None)
+        if self.run["allowed"] is not None and slug not in self.run["allowed"]:
+            self.run["allowed"].append(slug)  # in progress at the start, so not in the list: released later, it is the run's to start
+        return task
+
+    def unapplied(self, slug, pr, old=None):
+        """What no agent got to apply to the PR, for the task's new record: nothing on the PR says it, which could then be
+        approved without it. From the newest record a run on this machine has of the task, this run's `old` one included."""
+        others = [state for name, state in self.runs() if name != self.name]
+        records = [old] if old else []
+        records += [state[k][slug] for state in [self.run, *others] for k in ("left", "let_go") if (state.get(k) or {}).get(slug)]
+        records += [state["tasks"][slug] for state in others if (state.get("tasks") or {}).get(slug)]
+        # A run that gave the task up as taken knows less of it than the one that took it.
+        t = max(records, key=lambda t: ((t.get("final") or {}).get("state") != "taken", had_since(t)), default={})
+        if t.get("pr") not in (None, pr):
+            return {}  # an earlier attempt's PR
+        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")}
+        agent = t.get("agent")
+        if agent:
+            # It may have outlived its driver and done its step; whether a `noop=` ends the round is `noop_refused`'s to say.
+            report = parse_report(self.runner.result(agent["log"]))
+            agent = None if did_its_step(agent["role"], report) and first(report, "noop") is None else agent
+        for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
+            self.hand_back(lines, step or {})
+        return {**lines, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"), "changed_on_main": dict(t.get("changed_on_main") or {})}
+
+    def worktree_to_take(self, slug):
+        """Where to take the task's PR on, as (path, None), or (None, why) when something in the way is the user's. A
+        worktree a run left at the task's path (an ended one, say) is reused when it is clean and on the branch at the PR's
+        head, else removed; one with work that isn't pushed, or the branch checked out anywhere else, waits for the user."""
+        wt, branch = self.worktree(slug), f"refs/heads/{slug}"
+        head = self.vcs.rev_parse(f"refs/remotes/{REMOTE}/{slug}", check=False) or ""
+        for path, checked_out in self.worktrees():
+            here = os.path.realpath(path) == os.path.realpath(wt)
+            if not here and checked_out != branch:
+                continue
+            if not self.vcs.is_dir(path):
+                self.vcs.worktree_prune()
+                continue
+            if not here:
+                return None, f"its branch is checked out in {path}: the run takes it on once that checkout is on another branch or removed"
+            status = quietly(self.at(path).status_porcelain)
+            unpushed = quietly(self.at(path).log, "HEAD", not_on_remote=REMOTE, limit=1)
+            if status is None or status.strip() or unpushed:
+                return None, (f"the worktree {path} has work that isn't pushed: save what you need from it, then "
+                              f"`git worktree remove --force {path}` lets the run take it on")
+            if checked_out == branch and self.at(path).rev_parse("HEAD") == head:
+                return path, None
+            try:
+                self.vcs.worktree_remove(path, force=False)
+            except VcsError as e:
+                return None, f"the worktree {path} couldn't be removed: {last_line(e)}"
+        # A dropped attempt's clean worktree is removed, but its branch keeps what it never pushed (`keep_work`'s WIP commit,
+        # say), which the reset below would lose.
+        if quietly(self.vcs.log, branch, not_on_remote=REMOTE, limit=1):
+            return None, (f"the local branch {slug} has commits that aren't pushed: `git push {REMOTE} {slug}` puts them on the PR, "
+                          f"`git branch -D {slug}` drops them, and either lets the run take it on")
+        self.vcs.make_dir(self.wt_root)
+        try:
+            self.vcs.worktree_add(wt, f"{REMOTE}/{slug}", branch=slug)
+        except VcsError as e:
+            return None, f"its worktree {wt} couldn't be created: {last_line(e)}"
+        return wt, None
+
+    def worktrees(self):
+        """(path, checked-out ref or None) of each worktree of the repo."""
+        return self.vcs.worktree_list()
+
+    @staticmethod
+    def owner_ref(slug):
+        return f"{OWNER_REFS}{slug}"
+
+    @property
+    def me(self):
+        return run_id(self.name)
+
+    def take_owner(self, slug, why):
+        """The lock of the task's open PR, held by the run working on it: a commit unique to this run
+        pushed without force to a ref named after the task, so of two runs taking the PR on, for
+        whatever reason, only the first push lands. True when this run has it, False when another
+        one does (named in `holders`), None when the remote couldn't tell (the next pass tries again).
+        A lock a gone run of this machine left is taken over: a task whose run is dead belongs to no run."""
+        ref = self.owner_ref(slug)
+        orch = self.at(self.orch)
+        commit = orch.commit_tree(orch.mktree(), f"{self.me} takes {slug} on: {why} ({uuid.uuid4().hex[:8]})")
+        if self.push(f"{commit}:{ref}") is None:
+            return True
+        holder, sha = self.lock_holder(ref)
+        if holder is None:
+            return None
+        self.holders[slug] = holder
+        if holder == self.me:
+            return True  # taken by this run already, before a restart lost that it had
+        if not self.lock_left(holder, slug):
+            return False
+        return True if self.push(f"{commit}:{ref}", lease=(ref, sha)) is None else None
+
+    def lock_holder(self, ref):
+        """(`<host>:<run>` that holds the lock, its commit), or (None, None) when the remote couldn't tell. Read by its
+        commit, never through FETCH_HEAD: an `add` in the user's terminal reads locks in this worktree while the driver does."""
+        orch = self.at(self.orch)
+        sha = [sha for sha, _ in quietly(orch.ls_remote, REMOTE, ref, retry=False, default=[])][:1]
+        if not sha or quietly(orch.fetch, REMOTE, ref, retry=False, fetch_head=False, default=False) is False:
+            return None, None
+        subject = quietly(orch.log, sha[0], "%s", limit=1)
+        return ((subject or [""])[0].split(" ", 1)[0], sha[0]) if subject is not None else (None, None)
+
+    def out_of_reach(self, slug):
+        """Why `adopt_one` couldn't take the task's PR on, read without taking its lock: no single open PR, or a lock
+        `take_owner` wouldn't get. None when it could, and when the remote couldn't tell."""
+        try:
+            prs = self.pr_find(slug)
+        except Error:
+            return None
+        if len(prs) != 1:
+            return no_single_pr(prs)
+        holder = self.lock_holder(self.owner_ref(slug))[0]
+        if not holder or holder == self.me or self.lock_left(holder, slug):
+            return None
+        return f"{describe_holder(holder)} holds the lock of PR #{prs[0]}"
+
+    def still_mine(self, slug):
+        """Whether a task this run's earlier start left to the user is still this run's: main's claim names it, and its lock
+        is this run's or nobody's. A PR someone took on since, or a task claimed anew, isn't the run's to take back."""
+        return claim_run(self.list[slug].get("claimed")) == self.me and self.lock_holder(self.owner_ref(slug))[0] in (None, self.me)
+
+    def lock_left(self, holder, slug):
+        """Whether the lock's holder is a run of this machine that is gone: ended, or with neither its driver nor the
+        task's agent running. A run whose state isn't found may be another clone's, so it isn't taken for gone."""
+        host_name, _, name = holder.rpartition(":")
+        if host_name != socket.gethostname() or not RUN_NAME_RE.match(name):
+            return False
+        state = dict(self.runs()).get(name)
+        if state is None:
+            return False
+        agent = ((state.get("tasks") or {}).get(slug) or {}).get("agent") or {}
+        return bool(state.get("finished")) or not (alive(state.get("pid")) or alive(agent.get("pid")))
+
+    def check_locks(self):
+        """A task this run works on whose lock another run took over while this run's driver wasn't running (`lock_left`)
+        is that run's now: it ends here as taken, its worktree left to that run."""
+        mine = {t["owner_ref"]: slug for slug, t in self.tasks(active=True) if t.get("owner_ref")}
+        if not mine:
+            return
+        listed = quietly(self.at(self.orch).ls_remote, REMOTE, f"{OWNER_REFS}*", retry=False)
+        if listed is None:
+            return
+        remote = {ref: sha for sha, ref in listed}
+        for ref, slug in mine.items():
+            t = self.run["tasks"][slug]
+            if not remote.get(ref) or remote[ref] == t.get("owner_sha"):
+                continue
+            holder, sha = self.lock_holder(ref)
+            if holder == self.me:
+                t["owner_sha"] = sha
+            elif holder:
+                t["owner_ref"] = None  # the other run's to free
+                self.finalize(slug, "taken", f"{describe_holder(holder)} took PR #{t['pr']} on while this run's driver wasn't running",
+                              keep_worktree=True)
+                self.notice(f"{slug}: {self.run['tasks'][slug]['final']['reason']}", slug=slug)
+
+    def release_owner(self, t):
+        # `resume_ref`: the lock of a driver from before per-task locks, for a task in flight across the upgrade.
+        # A delete that didn't land keeps the field, and `refresh` tries again: a lock left behind blocks the PR.
+        for key in ("owner_ref", "resume_ref"):
+            if t.get(key):
+                failed = self.push(f":{t[key]}")
+                if failed is None or "remote ref does not exist" in failed.detail:
+                    t[key] = None
+
+    # --- state -------------------------------------------------------------------------------
+
+    def save(self):
+        self.store.write("run.json", self.run)
+
+    def notice(self, text, slug=None, blocking=False, ping=None):
+        self.run["notices"].append({"at": self.clock(), "text": text, "slug": slug, "blocking": blocking})
+        del self.run["notices"][:-200]
+        if blocking if ping is None else ping:
+            self.notifier.ping(text)
+
+    def new_task(self, slug, wt):
+        task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
+                "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
+                "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
+                "held_since": None, "user_seconds": 0, "changed_on_main": {},
+                "after": sorted(self.list[slug]["after"]) if slug in self.list else None}
+        self.run["tasks"][slug] = task
+        return task
+
+    def worktree(self, slug):
+        return os.path.join(self.wt_root, slug)
+
+    def tasks(self, *, active=None):
+        for slug, t in self.run["tasks"].items():
+            if t["final"]:
+                continue
+            if active is True and t["held"]:
+                continue
+            yield slug, t
+
+    def in_flight(self):
+        return [slug for slug, _ in self.tasks(active=True)]
+
+    def load_data(self):
+        """Reads main as the orchestrator's worktree has it, once: the tasks, questions, plans and blockers the driver
+        looks at until the next refresh all come from this snapshot."""
+        self.snap = None
+        snap = self.data()
+        self.list = {t["slug"]: t for t in plain(self.call(["sdd", "list"], ops.list_tasks, snap.files))}
+        self.questions = {q["slug"]: q for q in plain(self.call(["sdd", "questions", "--all"], ops.questions, snap.files, include_all=True))}
+
+    def ready(self, target=None):
+        """What `sdd ready [--for target] --json` prints, from the snapshot."""
+        return plain(self.call(["sdd", "ready", *(["--for", target] if target else [])], ops.ready, self.data(), target))
+
+    def closure(self, target):
+        return sorted(self.ready(target).get("closure") or [])
+
+    def plan(self, slug):
+        """`closure`, kept until the next refresh."""
+        if slug not in self.closures:
+            self.closures[slug] = set(self.closure(slug))
+        return self.closures[slug]
+
+    # --- the loop ----------------------------------------------------------------------------
+
+    def tick(self):
+        """One pass: refresh what main says when due, read agents that ended, move every task one
+        step, fill free slots. Returns True once the run is over."""
+        control = self.store.control()
+        if any(k in control for k in CONTROL_ON_REFRESH):
+            self.last_refresh = None  # applied against main as it is now, so a task planned a moment ago is found
+        if control.get("stop_now") and not self.run.get("stopping_now"):
+            self.run["stopping_now"] = True
+            for slug, t in self.tasks():
+                if t["agent"]:
+                    self.runner.stop(t["agent"]["pid"])
+        now = self.clock()
+        if self.last_refresh is None or now - self.last_refresh >= REFRESH_SECONDS:
+            try:
+                self.refresh()
+                self.last_refresh = now
+            except errors.Unreachable as e:
+                self.unreachable(e)
+        for slug, t in list(self.tasks()):
+            self.guard(slug, self.reap, slug, t)
+        for slug, t in list(self.tasks()):
+            if t.get("merging"):
+                self.guard(slug, self.check_merge, slug, t)
+        if not self.stopping() and not self.run.get("unreachable"):
+            for slug, t in list(self.tasks()):
+                if not t["agent"] and slug not in control.get("paused", []):
+                    self.guard(slug, self.advance, slug, t)
+            for slug, t in list(self.tasks()):
+                if t["queued"] and not t.get("merging"):
+                    self.guard(slug, self.request_merge, slug, t)
+            self.fill_slots()
+        self.write_status()
+        self.save()
+        if self.finish_if_done():
+            return True
+        # A stopping run takes no `add`, and a stopped one says nothing of what never started.
+        if not self.stopping() and self.announce_needs():
+            self.write_status()
+        self.save()
+        return False
+
+    def stopping(self):
+        control = self.store.control()
+        return bool(control.get("stop") or control.get("stop_now"))
+
+    def apply_control(self):
+        """Scope changes the commands asked for, against main as the refresh just read it, a pending `targets` before
+        a pending `add`; they are taken off `control.json` once applied."""
+        taken = {}
+
+        def take(c):
+            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []), added=c.pop("add", []))
+
+        self.store.update_control(take)
+        if taken["targets"] is None and not taken["resumed"] and not taken["added"]:
+            return
+        self.closures = {}
+        if taken["targets"] is not None:
+            old, new = self.run["targets"], {}
+            for target in taken["targets"]:
+                try:
+                    new[target] = old.get(target) or {"baseline": self.closure(target), "seen": None, "paused": False, "reached": False}
+                except Failure:
+                    self.notice(f"target {target} isn't a task on main: left out")
+            self.run["targets"], self.settings["targets"] = new, list(new)
+            if new:
+                self.run["allowed"] = None
+            self.notice(f"targets now: {', '.join(new) or 'none'}")
+        for target in taken["resumed"]:
+            info = self.run["targets"].get(target)
+            if not info:
+                self.notice(f"continue {target}: not a target of this run")
+                continue
+            try:
+                info.update(baseline=self.closure(target), paused=False, seen=None)
+                self.notice(f"target {target} continues from its plan as it now stands")
+            except Failure:
+                self.notice(f"continue {target}: it isn't a task on main")
+        if taken["added"]:
+            self.add(taken["added"])
+
+    def add(self, slugs):
+        """Tasks the user added (`sdd orchestrate add`), taken in as the run's start command would have: as targets
+        after its own, or into its task list. Only the user's command grows a run (adr: 2026-11-28-a-deterministic-driver-runs-orchestration)."""
+        if self.stopping():
+            self.notice(f"not added, the run is stopping: {', '.join(slugs)}")
+            return
+        added, refused, waiting = [], [], []
+        for slug in slugs:
+            why = self.not_addable(slug)
+            if why:
+                refused.append(f"{slug} {why}")
+                continue
+            listed = slug in (self.run["allowed"] or []) and not self.skips_for_needs(slug)  # taking its PR on lists it too
+            if self.list[slug]["state"] == "in-progress":
+                # Its open PR is taken on through the task's lock: now, or once what holds it is gone.
+                kind, text = self.adopt_one(slug, say=False)
+                if kind == "not":
+                    refused.append(f"{slug}: this run can't take its PR on: {text}")
+                    continue
+                if kind != "taken":
+                    self.run.setdefault("take_on", []).append(slug)
+                    waiting.append(f"{slug} {text or 'for the remote to say who holds its lock'}")
+            elif slug in self.run["tasks"]:
+                self.run["tasks"][slug]["retake"] = "added by you"
+            if self.run["targets"]:
+                if slug not in self.run["targets"]:
+                    self.run["targets"][slug] = {"baseline": self.closure(slug), "seen": None, "paused": False, "reached": False}
+                    self.settings["targets"].append(slug)
+            elif not listed:
+                self.run["allowed"] = list(dict.fromkeys((self.run["allowed"] or []) + [slug]))
+                self.run.setdefault("added", []).append(slug)  # as if named at start: its `needs` don't skip it
+            added.append(slug)
+        kind = (" as targets" if len(added) > 1 else " as a target") if self.run["targets"] else ""
+        lines = [f"added {', '.join(added)}{kind}"] if added else []
+        if waiting:
+            lines.append(f"waiting: {'; '.join(waiting)}")
+        if refused:
+            lines.append(f"not added: {'; '.join(refused)}")
+        new = [s for s in added if s not in self.run["tasks"]]  # the budget already counted the others
+        if new and self.over_budget():
+            lines.append(f"the run's budget is spent: {'the added tasks' if new == added else ', '.join(new)} won't start")
+        self.notice(". ".join(lines[:1] + [line[0].upper() + line[1:] for line in lines[1:]]))
+
+    def not_addable(self, slug):
+        task = self.list.get(slug)
+        if not task:
+            return "isn't a task on main"
+        if task["state"] == "done":
+            return "is done already"
+        t = self.run["tasks"].get(slug)
+        if task["state"] == "in-progress":
+            # Covering it isn't having it: an add takes its PR on, unless this run or one going here works on it.
+            if (t and not t["final"]) or slug in self.run.get("take_on", []):
+                return "is in the run already"
+            found = run_having(self.runs(), slug, self.name)
+            return self.held_outside(slug, task)["text"] if found and found[3] else None
+        if t and t["final"] and t["final"]["state"] != "merged":
+            return None  # let go, and nobody has it: the add has the run take it again
+        # Not `covers`: a task an ended run here left is the run's to take on, yet only an add puts it in the run's scope.
+        # One the run skips for its `needs` is in scope without being taken: an add names it.
+        if t or slug in self.run["targets"] or (self.in_scope(slug) and not self.skips_for_needs(slug)):
+            return "is in the run already"
+        return None
+
+    def skips_for_needs(self, slug):
+        return bool(self.list.get(slug, {}).get("needs")) and slug not in self.named()
+
+    def holder(self, slug):
+        """The run here other than this one that has the task (`run_having`), else the ended run that left it (`left_by`)."""
+        # A PR this run's earlier start left goes by the newer of its record and another run's, as adopting it does.
+        mine = slug in self.run.get("left", {}) and slug not in self.run["tasks"]
+        return self.left_by(slug) if mine else run_having(self.runs(), slug, self.name) or self.left_by(slug)
+
+    def left_to_others(self, slug):
+        """What `held_outside` says of a task in progress the run leaves to whoever has it: a run going here, or none here
+        (a session's claim, another machine's run). None for one the run takes on: a PR the user sent back (`take_reworks`),
+        or what a run here left, or holds on a question while this one is to take it on, unless its PR is out of reach."""
+        t = self.run["tasks"].get(slug)
+        if t and not t["final"]:
+            return None
+        take_on = slug in self.run.get("take_on", [])
+        found, cant = self.holder(slug), None
+        # Being in `take_on` isn't enough: a run started again lists there all it left, whoever has it now. From a run
+        # going here, `adopt` takes only what that run holds on a question.
+        if found and (not found[3] or (take_on and found[2].get("held"))):
+            cant = self.out_of_reach(slug)
+            if not cant:
+                return None
+        elif not found and (take_on or slug in [s for _, s, _ in self.sent_back()]):
+            return None
+        return self.held_outside(slug, self.list[slug], cant=cant)["text"]
+
+    def refuse_outside_prereqs(self, given, verb):
+        """Fails when a given task waits on a prerequisite the run won't work on: out of its scope, skipped for its
+        `needs`, or in progress and not the run's to take on (`left_to_others`). The run would wait on it, blocked until
+        someone else does it; taking scope it can't finish on its own is the user's call, made with --allow-outside-prereqs
+        (rule: 2026-10-31-the-user-owns-the-decisions). `verb`: the command, start or add."""
+        name = "name it too" if verb == "start" else "add it too"
+        blocks = []
+        prereqs = {slug: sorted(self.plan(slug) - {slug}) for slug in given}
+        # Once per prerequisite, however many given tasks wait on it: it asks the remote.
+        left = {p: self.left_to_others(p) for p in sorted(set().union(*prereqs.values())) if self.list[p]["state"] == "in-progress"}
+        for slug in given:
+            rows = []
+            for p in prereqs[slug]:
+                task = self.list[p]
+                # Naming or targeting it doesn't take it from whoever has it.
+                if left.get(p):
+                    rows.append(f"{p}: {left[p]} (wait for it, or pass --allow-outside-prereqs)")
+                    continue
+                needs = task["needs"] if task["state"] != "in-progress" and self.skips_for_needs(p) else []
+                skipped = f"skipped for its needs ({', '.join(needs)})"
+                if not self.covers(p):
+                    # Targeting the task puts its plan in scope, yet `needs` would still skip this one.
+                    target = "" if needs or verb != "start" or self.run["targets"] else f", or use --target {slug}"
+                    rows.append(f"{p}: {task['state']}, not in the run{', and ' + skipped if needs else ''} ({name}{target})")
+                elif needs:
+                    rows.append(f"{p}: {skipped} ({name})")
+            if rows:
+                blocks.append(f"{slug} waits on prerequisites outside the run:\n" + "\n".join(f"  {r}" for r in rows))
+        if blocks:
+            raise Error("\n".join(blocks) + f"\nor pass --allow-outside-prereqs to {verb} anyway: the run waits for them")
+
+    def guard(self, slug, fn, *args):
+        """Runs one step of a task; a command, git or an `sdd` operation failing in it goes to triage instead of stopping
+        the run, and the remote out of reach to `unreachable`."""
+        try:
+            fn(*args)
+        except errors.Unreachable as e:
+            self.unreachable(e)  # the step runs again once the remote is back
+        except Error as e:
+            if isinstance(e, VcsError) and NETWORK_RE.search(e.detail):
+                self.unreachable(e)
+                return
+            cmd, output = failure_of(e)
+            t = self.run["tasks"][slug]
+            key = f"triage:{fn.__name__}"
+            t["attempts"][key] = t["attempts"].get(key, 0) + 1
+            if t["attempts"][key] > 1:
+                self.drop(slug, f"{fn.__name__} failed again after triage: {str(e).splitlines()[0]}")
+                return
+            name = f"{slug}-failure-{len(t['attempts'])}.log"
+            self.store.write_text(f"agents/{name}", f"$ {' '.join(cmd)}\n{output}")
+            log = self.store.agent_log_path(name)
+            self.dispatch(slug, "triage", self.triage_prompt(slug, fn.__name__, cmd, log),
+                          cwd=t["worktree"] if self.vcs.is_dir(t["worktree"]) else self.orch)
+
+    def refresh(self):
+        old = self.run["main_seen"]
+        self.closures = {}
+        self.fetch(self.orch)
+        orch = self.at(self.orch)
+        new = orch.rev_parse(f"{REMOTE}/{self.default_branch()}")
+        changed = []
+        rel = self.data_rel()
+        if new != old and rel:
+            # Modified only: a claim adds the task's file to in-progress, which isn't a change to the task.
+            changed = orch.diff_names(old, new, f"{rel}/tasks/in-progress/", f"{rel}/specs/", modified=True)
+        orch.reset_hard(new)
+        self.run["main_seen"] = new
+        self.load_data()
+        self.apply_control()
+        obstructed = self.run.get("obstructed", {})
+        for slug, old in list(obstructed.items()):
+            if self.held_elsewhere(slug):
+                del obstructed[slug]  # no longer the user's to clear: the pick skips it
+                continue
+            try:
+                why = self.resume_point(slug, act=False)[1]
+            except errors.Unreachable:
+                raise
+            except FAILED as e:
+                why = f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
+            if not why:
+                del obstructed[slug]
+            elif why != old:
+                self.obstruct(slug, why)
+        elsewhere = self.run.get("elsewhere", {})
+        for slug in list(elsewhere):
+            if not self.run_elsewhere(slug):
+                del elsewhere[slug]  # let go before a claim: the pick takes it, a claim since then skips it
+        self.check_locks()
+        for slug, t in list(self.tasks()):
+            self.check_task_on_main(slug, t, changed, rel, new)
+        for slug, t in self.run["tasks"].items():
+            if t["final"] or t["held"]:
+                self.release_owner(t)
+            if t.get("dropped_on") and self.list.get(slug, {}).get("state") == "in-progress":
+                t["dropped_on"].update(claimed=True, unseen=False)  # also a claim that landed after the run let it go: ready again means released
+            if (t["final"] or {}).get("state") == "taken" and not self.lost_again(t):
+                # That claim may never land, so once the task is ready the pick looks for it, as for any task. Not twice in a
+                # row: a worker that keeps reporting a claim nobody has would start again on every refresh.
+                t["retake"] = "the claim it was lost to is gone"
+        if not self.stopping():
+            self.resume_answered_holds(advance=False)  # ahead of reworks and adoptions: the pass's `advance` starts them
+        self.take_reworks()
+        self.adopt()
+        self.check_targets()
+        self.run.pop("skipped", None)  # last: a refresh the remote cuts off leaves them skipped, as nothing is picked after it
+
+    def check_task_on_main(self, slug, t, changed, rel, main):
+        info = self.list.get(slug)
+        if info and info["state"] == "in-progress":
+            t["seen_in_progress"] = True
+        if t["seen_in_progress"] and (not info or info["state"] != "in-progress") and not t["queued"]:
+            self.drop(slug, "the task was moved out of in-progress or removed on main by someone else")
+            return
+        if not info:
+            return
+        unmet = [p for p in info["after"] if self.list.get(p, {}).get("state") != "done"]
+        if unmet and t["seen_in_progress"]:
+            self.drop(slug, f"it gained unfinished prerequisites on main ({', '.join(unmet)}): that is re-planning")
+            return
+        mine = {f"{rel}/tasks/in-progress/{slug}.md"} | {f"{rel}/specs/{s}.md" for s in info["spec"]}
+        # Whether the branch has a change is known only once the worker has pushed it: `forward_changes` decides at dispatch.
+        changes = t.setdefault("changed_on_main", {})
+        for path in mine & set(changed):
+            changes[path] = (quietly(self.at(self.orch).log, main, "%H", limit=1, path=path) or [""])[0]
+
+    def answered_hold(self, t):
+        q = t["held"]
+        return q if q and self.questions.get(q, {}).get("state") == "answered" else None
+
+    def resume_held(self, slug, t, q):
+        """Takes back on a PR this run held on question `q`, now answered, unless another run took it over meanwhile."""
+        # A run here that took the PR over while it was held has it now, though the lock is free again (held, left to the user).
+        other = newest_record(self.runs(), slug, self.name)
+        if other and had_since(other[2]) > had_since(t):
+            who = f"run {other[0]}" if other[0] else "an unnamed run"
+            self.finalize(slug, "taken", f"question {q} is answered, but {who} took PR #{t['pr']} over while it was held", keep_worktree=True)
+            return
+        taken = self.take_owner(slug, f"held on {q}, now answered")
+        if taken is None:
+            return
+        if not taken:
+            # Its worktree stays: the run that took the PR on may be on this machine, working in it.
+            self.finalize(slug, "taken", f"question {q} is answered, and another run took PR #{t['pr']} on", keep_worktree=True)
+            return
+        t["held"], t["owner_ref"] = None, self.owner_ref(slug)
+        if t.get("held_since"):
+            t["user_seconds"] = t.get("user_seconds", 0) + self.clock() - t["held_since"]
+            t["held_since"] = None
+        t["inbox"].append(self.answer_line(q))
+        self.notice(f"{slug}: question {q} is answered; a fix worker takes the PR on", slug=slug)
+
+    def answer_line(self, q):
+        return f"held question {q} is answered on main: its Answer section (`sdd show {q}` names the file) is the decision to apply"
+
+    def forward_changes(self, slug, t):
+        """Sends a fix worker the changes on main to the task's file and specs that the PR's head doesn't have: a change
+        merged before the branch started is in it already, and a fix round for it finds nothing to do (2026-12-07).
+        By commit, not by content: a task may change a spec it links. Once sent, a change is an inbox line."""
+        changes = t.get("changed_on_main")
+        if not changes:
+            return
+        t["changed_on_main"] = {}
+        # A worker's push updates the ref here without a fetch; when git can't tell (no branch, no commit), the change is sent.
+        missing = sorted(path for path, commit in changes.items() if not self.at(self.orch).merge_base_is_ancestor(commit, f"{REMOTE}/{slug}"))
+        if missing:
+            t["inbox"].append(f"task changed on main ({', '.join(missing)}): fetch and implement against it")
+            self.notice(f"{slug}: its task or spec changed on main; a fix worker gets the change", slug=slug)
+
+    def check_targets(self):
+        named = self.named()
+        for target, info in self.run["targets"].items():
+            if info["reached"]:
+                continue
+            task = self.list.get(target)
+            if task and task["state"] == "done":
+                info["reached"] = True
+                self.notice(f"target {target} reached")
+                continue
+            if not task:
+                if not info["paused"]:
+                    info["paused"] = "isn't a task on main any more (removed or renamed): `sdd orchestrate targets` sets the run's targets"
+                    self.notice(f"target {target} {info['paused']}", blocking=True)
+                continue
+            if task["state"] not in ("todo", "tech-debt", "bug") and target not in self.run["tasks"]:
+                outside = self.held_outside(target, task)
+                if outside != info.get("outside"):
+                    info["outside"] = outside
+                    self.notice(f"target {target} {outside['text']}", blocking=outside["blocking"])
+                continue
+            info["outside"] = None
+            r = self.ready(target)
+            closure = sorted(r.get("closure") or [])
+            # At any depth, ready or not: `candidates` lists only ready tasks, and a task two targets share under the first.
+            needs = {s: [w.split(" ", 1)[1] for w in why if w.startswith("needs ")] for s, why in (r.get("stuck") or {}).items()
+                     if s not in named and self.list.get(s, {}).get("state") in ("todo", "tech-debt", "bug")}
+            info["needs"] = [[s, n] for s, n in sorted(needs.items()) if n] or None
+            done = {s for s, t in self.list.items() if t["state"] == "done"}
+            added = sorted(set(closure) - set(info["baseline"]))
+            removed = sorted(set(info["baseline"]) - set(closure) - done - set(self.run["tasks"]))
+            if (added, removed) != tuple(info["seen"] or ([], [])):
+                info["seen"] = [added, removed]
+                if added or removed:
+                    self.notice(f"target {target}'s plan changed since the start: added {', '.join(added) or 'none'}; removed {', '.join(removed) or 'none'}")
+            if len(added) > self.settings["replan_limit"] and not info["paused"]:
+                info["paused"] = f"grew by {len(added)} tasks since the start: paused until `sdd orchestrate continue --run {self.name} {target}`"
+                self.notice(f"target {target} {info['paused']}", blocking=True)
+
+    def announce_needs(self):
+        """Tells the user of each target held up by tasks skipped for their `needs`, as `check_targets` found them, once per
+        set of them, with the `add` that names them. Called once the pass knows the run goes on, since `refresh` comes
+        before the end check. Returns whether it told of any."""
+        held = {}
+        for target, info in self.run["targets"].items():
+            if not info.get("needs"):
+                info["needs_named"] = None
+            elif not (info["paused"] or info["reached"] or info.get("outside")) and info["needs"] != info.get("needs_named"):
+                held[target] = info["needs_named"] = info["needs"]
+        for target, needs in held.items():
+            slugs = [s for s, _ in needs]
+            what = "; ".join(f"{s} needs {', '.join(n)}" for s, n in needs)
+            them = "them" if len(slugs) > 1 else "it"
+            how = f"`sdd orchestrate add {' '.join(slugs)} --run {self.name}` names {them}, so the run takes {them}"
+            self.notice(f"target {target} is held up by tasks skipped for their needs ({what}): {how}", blocking=True)
+        return bool(held)
+
+    def held_outside(self, slug, task, ending=False, cant=None):
+        """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
+        user can get it going again. `ending`: for the report of this run's end. `cant`: why this run couldn't take
+        on what a run here left (`out_of_reach`), from a caller that checked."""
+        base = os.path.dirname(self.store.dir)
+        found = self.holder(slug)
+        if not found:
+            # The run the lock or the claim names, said only as far as this machine can know it: a run with no state here
+            # may be going in another clone.
+            holder = self.lock_holder(self.owner_ref(slug))[0] or claim_run(task.get("claimed"))
+            verdict, why, _, _ = claim_verdict(self.runs(), slug, holder)
+            host_name, _, name = (holder or "").rpartition(":")
+            by = (f"claimed by run {name} on {host_name}, which this machine can't check" if verdict == "unknown" else
+                  f"claimed by run {name}, which has {NO_STATE}" if why == NO_STATE else
+                  f"claimed by run {name} ({why})" if holder else None)
+            if by:
+                return {"text": f"is {task['state']}, {by}: this run leaves it to whoever has it", "blocking": False}
+            claimed = f", claimed {task['claimed']}" if task.get("claimed") else ""
+            return {"text": f"is {task['state']} outside any run on this machine{claimed}: this run leaves it to whoever has it", "blocking": False}
+        name, state, t, going = found
+        who = "this run's earlier start" if name == self.name else f"run {name}" if name else "an unnamed run"
+        where = who + (f" (PR #{t['pr']})" if t.get("pr") else "")
+        if going:
+            return {"text": f"belongs to {where}, which is going: this run leaves it to that one", "blocking": False}
+        ended = "which ended" if state.get("finished") else "whose driver isn't running"
+        if cant:
+            # Whatever else it waits on: covering it, or an answer to its question, wouldn't get this run the PR.
+            return {"text": f"was left in progress by {where}, {ended}: this run can't take its PR on: {cant}", "blocking": True}
+        covered = self.covers(slug)
+        if not covered and not state.get("finished"):
+            return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(base, name, state)}", "blocking": True}
+        # A task whose run is dead belongs to no run: the next run that covers it takes its PR on.
+        q = self.waits_on(slug, found)
+        when = f" once question {q} is answered" if q else ""
+        cant = self.run.get("cant_take", {}).get(slug)
+        if not covered:
+            how = f"`sdd orchestrate start --detach {slug}` takes its PR on{when}"
+        elif ending:
+            # What holds the PR comes first: a restart takes it on only once that is out of the way.
+            restart = f"`sdd orchestrate start --detach --run {self.name}` takes its PR on"
+            how = (f"question {q} waits for your answer; once it's answered, {restart}" if q else
+                   f"this run couldn't take its PR on: {cant}; once that's cleared, {restart}" if cant else restart)
+        elif cant and not q:
+            how = f"this run can't take its PR on: {cant}"
+        else:
+            how = f"this run takes its PR on{when}"
+        return {"text": f"was left in progress by {where}, {ended}: {how}", "blocking": not how.startswith("this run takes")}
+
+    @property
+    def settings(self):
+        return self.run["settings"]
+
+    # --- agents ------------------------------------------------------------------------------
+
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None):
+        """`prompt_only` is the branch's head when the round has only findings that came in the prompt: what a
+        `noop=` report is checked against."""
+        t = self.run["tasks"][slug]
+        session = resume or str(uuid.uuid4())
+        key = f"{role}:{rnd}" if rnd is not None else role
+        nth = t["attempts"].get(key, 0) + t["attempts"].get(f"unreachable:{key}", 0) + 1
+        # Its own: an agent cut short would be taken for one that did its step by a report already there.
+        while self.store.agent_log_size(log := self.store.agent_log_path(f"{slug}-{key.replace(':', '-')}-{nth}.jsonl")) is not None:
+            nth += 1
+        # Decided at every start, a step run again included, so these lines aren't part of the prompt a redo repeats.
+        probe_base = self.probe_base(slug, t) if role == "review" else None
+        failed = t.get("failed", {}).get(key)
+        lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
+        pid = self.runner.start(prompt + lines, cwd, log, model=model, session=None if resume else session, resume=resume)
+        t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
+                      "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
+                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only}
+        t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
+                                           "started": self.clock(), "ended": None})
+
+    def second_attempt(self, t, role, failed):
+        """The line that tells a step's second agent why the first one ended and, where the step writes there, what it left in the worktree."""
+        line = f"\nThis is the 2nd attempt at this step: the first one {failed}."
+        if role not in ("worker", "fix", "final-fix"):
+            return line
+        base = f"{REMOTE}/{self.default_branch()}"
+        wt = self.at(t["worktree"])
+        commits = quietly(wt.log, "HEAD", "%h %s", exclude=(base,), default=[])
+        files = quietly(wt.status_porcelain, untracked="all", default="").splitlines()
+        return (f"{line} The worktree holds its work, to continue from: uncommitted files: {len(files)}, "
+                f"commits since {base}: {'; '.join(commits) or 'none'}.")
+
+    def probe_base(self, slug, t):
+        """The commit a review may probe in place on: the task's worktree holds exactly the PR's head, so the probes
+        test what is under review, and whatever is changed in it once the review ends is the reviewer's to undo."""
+        wt = self.at(t["worktree"])
+        head = wt.rev_parse("HEAD", check=False)
+        status = quietly(wt.status_porcelain)
+        clean = status is not None and not status.strip()
+        return head if head and clean and head == wt.rev_parse(f"{REMOTE}/{slug}", check=False) else None
+
+    def agent_ended(self, slug, t):
+        if t.get("agents") and t["agents"][-1]["ended"] is None:
+            t["agents"][-1]["ended"] = self.clock()
+        if t["agent"] and t["agent"].get("probe_base") and self.vcs.is_dir(t["worktree"]):
+            self.undo_probes(slug, t, t["agent"])
+        t["agent"] = None
+
+    def undo_probes(self, slug, t, agent):
+        """A reviewer restores each mutant itself, but one stopped mid-probe can't, and a mutant left behind would go
+        into the next fix worker's commit: unnoticed where it survived, since the tests pass without that guard."""
+        wt = self.at(t["worktree"])
+        if wt.rev_parse("HEAD", check=False) != agent["probe_base"]:
+            self.notice(f"{slug}: the round {agent['round']} review left {t['worktree']} on another commit than the one it reviewed "
+                        f"({agent['probe_base'][:12]}), which a review never does: nothing was restored there", slug=slug)
+            return
+        # Untracked files stay: a mutant is an edit to a tracked file, and what a test run leaves isn't the driver's to delete.
+        left = quietly(wt.status_porcelain, untracked="no", default="").splitlines()
+        if left:
+            quietly(wt.reset_hard)
+            t["report"].append(f"note=the round {agent['round']} review left {len(left)} changed file(s) in the worktree: restored")
+
+    def signature(self, t, log):
+        parts = [str(self.store.agent_log_size(log) or 0)]
+        if self.vcs.is_dir(t["worktree"]):
+            wt = self.at(t["worktree"])
+            parts.append(wt.rev_parse("HEAD", check=False) or "")
+            parts.append(quietly(wt.status_porcelain, default=""))
+        return hashlib.sha1("\0".join(parts).encode()).hexdigest()
+
+    def stalled(self, t, agent):
+        """Why a live agent is taken as stalled, or None while it isn't."""
+        now, sig = self.clock(), self.signature(t, agent["log"])
+        if sig != agent["signature"]:
+            agent["signature"], agent["last_change"] = sig, now
+        elif self.runner.busy(agent["pid"]):
+            agent["last_busy"] = now
+            if now - agent["last_change"] > BUSY_STALL_SECONDS:
+                return f"no change in its worktree or output for {BUSY_STALL_SECONDS // 3600} hours, with a command it started still running"
+        elif now - max(agent["last_change"], agent.get("last_busy", 0)) > STALL_SECONDS:
+            return f"no change in its worktree or output, and no command running, for {STALL_SECONDS // 60} minutes"
+        return None
+
+    def reap(self, slug, t):
+        agent = t["agent"]
+        if not agent:
+            return
+        if self.run.get("stopping_now"):
+            self.agent_ended(slug, t)
+            self.hand_back(t, agent)
+            t["report"].append(f"stopped={agent['role']} stopped with the run")
+            return
+        if self.runner.alive(agent["pid"]):
+            why = self.stalled(t, agent)
+            if why:
+                self.runner.stop(agent["pid"])
+                self.agent_ended(slug, t)
+                self.failed_attempt(slug, t, agent, f"stalled: {why}")
+            return
+        self.agent_ended(slug, t)
+        report = parse_report(self.runner.result(agent["log"]))
+        keys = {k for k, _ in report}
+        if not keys & set(FIRST_KEY[agent["role"]]):
+            self.failed_attempt(slug, t, agent, "ended without a usable report")
+            return
+        if not did_its_step(agent["role"], report):
+            stopped = first(report, "stopped") or ""
+            why = first(report, "unreachable") or (stopped if NETWORK_RE.search(stopped) else None)
+            if why:
+                self.agent_unreachable(slug, t, agent, why)
+                return
+        t.get("failed", {}).pop(agent["key"], None)  # a later step with the same key (a judge's, next round) is no second attempt
+        getattr(self, "handle_" + agent["role"].replace("-", "_"))(slug, t, agent, report)
+
+    def agent_unreachable(self, slug, t, agent, why):
+        """An agent stopped because the remote or the host was out of reach: the same step, with the same prompt,
+        runs again once a fetch gets through, without counting as a failed attempt."""
+        key = f"unreachable:{agent['key']}"
+        t["attempts"][key] = t["attempts"].get(key, 0) + 1
+        if t["attempts"][key] > UNREACHABLE_REDOS:
+            self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
+            return
+        t["redo"] = {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only")}
+        self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
+        self.unreachable(Unreachable([agent["role"]], why))
+        self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
+
+    @staticmethod
+    def hand_back(t, agent):
+        """Puts back the lines `carry` took for an agent that didn't do its step, so the next attempt gets them too."""
+        for k, lines in (agent.get("carried") or {}).items():
+            t[k] = lines + t[k]
+
+    def failed_attempt(self, slug, t, agent, why):
+        self.hand_back(t, agent)
+        key = agent["key"]
+        t["attempts"][key] = t["attempts"].get(key, 0) + 1
+        self.notice(f"{slug}: the {agent['role']} agent {why}", slug=slug)
+        if agent["role"] == "triage":
+            if not self.hold_if_landed(slug, t):
+                self.drop(slug, f"triage {why}")
+        elif t["attempts"][key] >= ATTEMPTS:
+            self.drop(slug, f"the {agent['role']} agent {why}, twice")
+        else:
+            t.setdefault("failed", {})[key] = why
+
+    def keep_for_report(self, t, report):
+        t["report"] += [f"{k}={v}" for k, v in report if k in ("rejected", "proposed", "failed", "note", "escalated", "resumed")]
+
+    def handle_worker(self, slug, t, agent, report):
+        self.keep_for_report(t, report)
+        taken = first(report, "taken")
+        if taken is not None and not first(report, "pr"):
+            self.finalize(slug, "taken", f"claimed by another run or session: {taken}")
+            self.notice(f"{slug}: claimed by another run or session first", slug=slug)
+            return
+        stopped = first(report, "stopped")
+        if stopped and not first(report, "pr"):
+            self.drop(slug, f"worker stopped: {stopped}")
+            return
+        pr = first(report, "pr") or ""
+        # Workers add to the URL at times ("…/pull/12 (head abc123)"): the number ends its first word.
+        number = re.search(r"(\d+)/?$", pr.split()[0]) if pr.split() else None
+        if not number:
+            self.drop(slug, f"the worker's report names no PR number: pr={pr}")
+            return
+        t["pr"] = int(number.group(1))
+        t["checks"] = first(report, "checks")
+        t["session"] = agent["session"]
+        self.after_work(slug, t, report)
+
+    def after_work(self, slug, t, report):
+        for new in values(report, "split"):
+            if self.run["allowed"] is not None:
+                self.run["allowed"].append(new)
+            self.notice(f"{slug}: split, the rest is task {new}", slug=slug)
+        for url in values(report, "planning"):
+            number = re.search(r"(\d+)\D*$", url)
+            outcome = "not merged: no PR number"
+            if number:
+                try:
+                    self.hosted("pr-merge", number.group(1))
+                    outcome = "handed to the host to merge"
+                except Error as e:
+                    outcome = f"not merged: {last_line(e)}"
+            self.notice(f"{slug}: planning PR {url} {outcome}", slug=slug)
+        held = first(report, "held")
+        if held and self.blocks_task(slug, t, held):
+            self.hold(slug, t, held)
+        elif held:
+            # Only an answer to a question that blocks the task resumes a held PR, so a hold on anything else would
+            # strand it; a question that blocks another task rides in the PR to main, where it holds that task.
+            t["report"].append(f"not_held={held}: the agent reported a hold that names no open question blocking {slug}")
+            self.notice(f"{slug}: reported held={held}, which names no open question blocking it: PR #{t['pr']} goes on", slug=slug)
+
+    def blocks_task(self, slug, t, q):
+        """Whether `q` is an open question that blocks the task, on the PR branch (just asked there) or on main."""
+        branch = []
+        with contextlib.suppress(Error):
+            branch = plain(ops.questions(Project.open(self.at(t["worktree"])), include_all=True))
+        return any(x["slug"] == q and x["state"] == "open" and slug in x["blocks"] for x in [*branch, *self.questions.values()])
+
+    def handle_review(self, slug, t, agent, report):
+        if first(report, "stopped") and not first(report, "review"):
+            self.failed_attempt(slug, t, agent, f"stopped: {first(report, 'stopped')}")
+            return
+        t["report"] += [f"note={v}" for v in values(report, "note")]
+        t["for_fix"] += [f"hold={v}" for v in values(report, "hold")]
+        for line in values(report, "other_task"):
+            other = line.split(":", 1)[0].strip()
+            target = self.run["tasks"].get(other)
+            if target and not target["final"]:
+                target["inbox"].append(f"from {slug}'s review (comment {first(report, 'review')}): {line}")
+            else:
+                t["report"].append(f"other_task={line}")
+
+    def handle_fix(self, slug, t, agent, report):
+        self.keep_for_report(t, report)
+        if first(report, "stopped") and not first(report, "checks"):
+            self.failed_attempt(slug, t, agent, f"stopped: {first(report, 'stopped')}")
+            return
+        noop = first(report, "noop")
+        if noop is not None:
+            refused = self.noop_refused(slug, t, agent)
+            if refused:
+                self.failed_attempt(slug, t, agent, f"reported noop={noop}, but {refused}")
+                return
+            # What the round carried is done with: the agent decided it needs no change.
+            t["report"].append(f"noop={noop}")
+            self.notice(f"{slug}: the fix agent found the findings in its prompt need no change: {noop}", slug=slug)
+            return
+        t["checks"] = first(report, "checks")
+        t["session"] = agent["session"]
+        t["disputed"] = values(report, "disputed")
+        self.after_work(slug, t, report)
+
+    def noop_refused(self, slug, t, agent):
+        """Why a fix agent's `noop=` doesn't end its round, or None when it does."""
+        start = agent.get("prompt_only")
+        if not start:
+            return "the round wasn't one of findings that came in the prompt alone"
+        carried = (agent.get("carried") or {}).get("for_fix", [])
+        # A hold must hold the PR, and a judge decided its finding needs a fix.
+        if any(line.startswith("hold=") or (line.startswith("decision=") and re.search(r":\s*fix\s*:", line)) for line in carried):
+            return "the round carried a hold or a judge's fix decision"
+        heads = {self.at(t["worktree"]).rev_parse(ref, check=False) or "" for ref in ("HEAD", f"{REMOTE}/{slug}")}
+        if heads != {start}:
+            return f"the branch's head moved from {start[:12]}"
+        return None
+
+    handle_final_fix = handle_fix
+
+    def handle_judge(self, slug, t, agent, report):
+        review = t.get("disputed_review")
+        # Reviews number their findings alike, and the next agent may have a newer one to answer.
+        decisions = [d + (f" (on review comment {review})" if review else "") for d in values(report, "decision")]
+        t["for_review"] += [f"decision={d}" for d in decisions]
+        t["for_fix"] += [f"decision={d}" for d in decisions if re.search(r":\s*fix\s*:", d)]
+        t["disputed"] = []
+
+    def handle_triage(self, slug, t, agent, report):
+        if self.hold_if_landed(slug, t):
+            return
+        if first(report, "drop") is not None:
+            self.drop(slug, f"triage: {first(report, 'drop')}")
+        elif first(report, "user") is not None:
+            self.hand_to_user(slug, f"triage: {first(report, 'user')}")
+
+    # --- moving a task on --------------------------------------------------------------------
+
+    def advance(self, slug, t):
+        if t["held"] or t["queued"]:
+            return
+        if t.get("holding"):
+            self.hold(slug, t, t["holding"])
+            return
+        if t["pr"] and not t.get("owner_ref"):
+            # From its PR on, the task's lock keeps another run from taking the PR on while this one works on it.
+            if "owner_tried" in t and t["owner_tried"] == self.last_refresh:
+                return
+            taken = self.take_owner(slug, f"PR #{t['pr']}")
+            if taken is None:
+                return
+            if not taken:
+                # Not a gone run of this machine's (`take_owner` takes their locks over): a run on another machine may be
+                # working on the PR, or be gone there; only the user can tell, so the task waits for them, trying again at each refresh.
+                t["owner_tried"] = self.last_refresh
+                if not t.get("owner_blocked"):
+                    t["owner_blocked"] = True
+                    holder = self.holders.get(slug)
+                    ref = self.owner_ref(slug)
+                    self.notice(f"{slug}: {holder or 'another run'} holds the lock of PR #{t['pr']}, so this run waits; "
+                                f"if that run is gone, `git push {REMOTE} :{ref}` frees it", slug=slug, blocking=True)
+                return
+            t["owner_ref"] = self.owner_ref(slug)
+            t.pop("owner_tried", None)
+            t.pop("owner_blocked", None)
+        redo = t.pop("redo", None)
+        if redo:
+            self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"],
+                          carried=redo.get("carried"), prompt_only=redo.get("prompt_only"))
+            return
+        cwd = t["worktree"]
+        if not t["pr"]:
+            claimed = " The task is already claimed by this run: don't claim it again." if t["seen_in_progress"] else ""
+            light = self.list.get(slug, {}).get("worker") == "light"
+            model = self.model("light" if light else "default")
+            resume = "".join(f"\n{line}" for line in t.get("resume") or [])
+            self.dispatch(slug, "worker", f"Follow {self.docs}/role-worker.md. Task {slug}, worktree {cwd}.{claimed}{resume}", cwd, model=model)
+            return
+        self.forward_changes(slug, t)
+        r = plain(self.call(["sdd", "round", slug, "--pr", str(t["pr"])], ops.review_round, self.data().files, self.at(self.orch), self.host,
+                            slug, pr=int(t["pr"])))
+        reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
+        if t["disputed"]:
+            self.dispatch(slug, "judge", self.judge_prompt(slug, t, t.get("disputed_review") or (reviews[-1] if reviews else "?"),
+                                                           decisions[-1] if decisions else "?"), cwd, model=self.model("default"))
+            return
+        # The review a fix of this pass answers, and so disputes: the user may post another before the judge decides (`rework`).
+        t["disputed_review"] = reviews[-1] if reviews else None
+        nxt = r["next"]
+        # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
+        # waits to be applied (a hold, a judge's fix) lets the PR be approved.
+        if (t["inbox"] and nxt not in ("fix", "final-fix")) or (t["for_fix"] and nxt == "approve"):
+            carried = self.carry(t, "inbox", "for_fix")
+            lines = carried["inbox"] + carried["for_fix"]
+            if not r.get("reviews"):
+                lines.append("The PR has no review yet: post no decisions comment, the first review covers this fix.")
+            prompt = (f"Follow {self.docs}/role-fix.md (\"A finding that comes in the prompt\"). Task {slug}, worktree {cwd}, PR {t['pr']}, "
+                      f"round: {r['round']}, reviews: {r.get('reviews', '')}" + (f", decisions: {r['decisions']}" if r.get("decisions") else "") +
+                      ".\n" + "\n".join(lines))
+            head = self.at(cwd).rev_parse(f"{REMOTE}/{slug}", check=False)
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried,
+                          prompt_only=head or None)
+            return
+        extra, carried = "", {}
+        if nxt in ("fix", "final-fix") and (t["inbox"] or t["for_fix"]):
+            carried = self.carry(t, "inbox", "for_fix")
+            extra = "".join(f"\n{line}" for line in carried["for_fix"])
+            if r.get("decisions") and any(line.startswith("decision=") for line in carried["for_fix"]):
+                extra = f"\ndecisions: {r['decisions']}" + extra
+            if carried["inbox"]:
+                extra += f"\n{PROMPT_FINDINGS}\n" + "\n".join(carried["inbox"])
+        if nxt == "review":
+            role = ROLE_FILE["review" if r["round"] == 1 else "rereview"]
+            prompt = f"Follow {self.docs}/{role}. Task {slug}, PR {t['pr']}, round: {r['round']}, checks: {t['checks'] or 'unknown'}"
+            prompt += "".join(f", {k}: {r[k]}" for k in ("reviews", "decisions", "range") if r.get(k)) + "."
+            carried = self.carry(t, "for_review")
+            prompt += "".join(f"\n{line}" for line in carried["for_review"])
+            self.dispatch(slug, "review", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
+        elif nxt == "fix":
+            prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}"
+            prompt += (f", escalate: {r['escalate']}" if r.get("escalate") else "") + "." + extra
+            self.dispatch(slug, "fix", prompt, cwd, model=self.model(r.get("model", "default")), rnd=r["round"], carried=carried)
+        elif nxt == "final-fix":
+            message = f"Final fix: follow {self.docs}/role-fix.md, \"The final fix\". PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}.{extra}"
+            if t["session"] and not t["attempts"].get(f"final-fix:{r['round']}"):
+                self.dispatch(slug, "final-fix", message, cwd, resume=t["session"], rnd=r["round"], carried=carried)
+            else:
+                prompt = f"Follow {self.docs}/role-fix.md. Task {slug}, worktree {cwd}, PR {t['pr']}, round: {r['round']}, reviews: {r.get('reviews', '')}.\n{message}"
+                self.dispatch(slug, "final-fix", prompt, cwd, model=self.model("default"), rnd=r["round"], carried=carried)
+        elif nxt == "approve":
+            self.approve(slug, t, r)
+        elif nxt == "stop":
+            self.hand_to_user(slug, f"{r['round']} rounds with findings still open")
+
+    @staticmethod
+    def carry(t, *keys):
+        """Takes the task's lines under `keys` for one agent's prompt; `failed_attempt` hands them back."""
+        carried = {k: t[k] for k in keys}
+        for k in keys:
+            t[k] = []
+        return carried
+
+    def model(self, name):
+        return self.settings["models"].get(name, self.settings["models"].get("default"))
+
+    def judge_prompt(self, slug, t, review, decisions):
+        return (f"You decide the disputed findings of an orchestrated run's PR {t['pr']} (task {slug}). Read the review they are of (comment {review}) and "
+                f"the worker's decisions (comment {decisions}) with `sdd host comment-get {t['pr']} <id>`, and the task "
+                f"with `sdd brief {slug}`. The worker rejected these findings again after the re-review re-raised them:\n" + "\n".join(t["disputed"]) +
+                "\nFor each, decide whether it stands (the next fix worker applies it) or is dropped (the next re-review doesn't raise it again), "
+                "by whether the finding or the reason holds, never by which costs less. A rejection as out of scope of a real problem holds only "
+                "when the decision names a task that records it (`sdd show <slug>` finds it): without one, decide fix, with recording that task "
+                "as the fix. Change nothing. Reply with only one line per finding: "
+                "decision=<finding>: fix|drop: <reason in one line>")
+
+    def triage_prompt(self, slug, step, cmd, log):
+        return (f"A step of an orchestrated run failed and the driver can't tell why. Task {slug}, step {step}, command `{' '.join(cmd)}`; "
+                f"its output is in {log}. Look at the repository's state if you need to, change nothing, and reply with only one line: "
+                "retry=<why it is transient> (running the step again will work), drop=<reason> (the task can't go on in this run), or "
+                "user=<what the user must do or decide>.")
+
+    def approve(self, slug, t, r):
+        if r.get("unreviewed"):
+            line = f"final_fix=round {r['round']}, review comment {r['reviews'].split()[-1]}, commits {r['unreviewed']}: landed without a re-review"
+            if line not in t["report"]:
+                t["report"].append(line)
+        if not t["approved"]:
+            quietly(self.hosted, "pr-ready", t["pr"], failing=Error)
+            if self.settings["approve"]:
+                try:
+                    self.hosted("pr-approve", t["pr"])
+                except Error as e:
+                    t["report"].append(f"failed=approve: {last_line(e)}")
+            t["approved"] = True
+        t["approved_head"] = r.get("commit")
+        risk = t["risk"] = r.get("risk")
+        review_areas = self.settings.get("review_areas") or []
+        # The plan's marker, not a run setting: no merge policy or run flag drops it (rule: 2026-12-09-user-review-only-where-needed).
+        marked = self.list.get(slug, {}).get("user_review")
+        asked = [f"you review this task: {marked}"] if marked else []
+        if not risk_allowed(self.settings["merge"], risk):
+            self.hand_to_user(slug, "; ".join([f"approved; risk {risk or 'unrated'} is above merge={self.settings['merge']}", *asked]))
+            return
+        if asked:
+            self.hand_to_user(slug, f"approved; {asked[0]}")
+            return
+        # A PR's areas are its task's and the ones its reviews say the diff touches; a review that names none leaves it unknown.
+        mine = user_reviews(self.list.get(slug, {}).get("areas", []) + r.get("areas", []), review_areas)
+        if mine:
+            self.hand_to_user(slug, f"approved; touches {mine[0]}, which you review ({mine[1]})")
+        elif review_areas and "areas" not in r:
+            self.hand_to_user(slug, f"approved; the review named no areas, and you review {' '.join(review_areas)}")
+        else:
+            t["queued"] = True
+
+    # --- merging -----------------------------------------------------------------------------
+
+    def request_merge(self, slug, t):
+        """Asks the host to merge the approved head. What has to pass first, the merge method and
+        whether PRs land at once or through a queue are the repo's (hosting.md); the driver reads
+        what came of it from the PR's state."""
+        self.fetch(t["worktree"])
+        wt = self.at(t["worktree"])
+        head = wt.rev_parse(f"{REMOTE}/{slug}")
+        approved = t.get("approved_head")
+        if approved and wt.rev_parse(f"{approved}^{{commit}}", check=False) != head:
+            # The host merges the head it is given, so a commit pushed past the reviewed or decided one would land unseen.
+            self.hand_to_user(slug, f"the branch moved past the approved commit {approved[:12]} to {head[:12]}: no review covers the rest")
+            return
+        try:
+            self.hosted("pr-merge", t["pr"], head)
+        except errors.Unreachable:
+            raise
+        except Error as e:
+            state = self.hosted("pr-state", t["pr"]).strip()
+            if state.split()[:1] in (["conflict"], ["behind"], ["failed"]):
+                self.merge_returned(slug, t, state)
+            else:
+                self.hand_to_user(slug, f"the host refused the merge: {last_line(e)}")
+            return
+        t["merging"] = head
+        self.check_merge(slug, t)
+
+    def check_merge(self, slug, t):
+        state = self.hosted("pr-state", t["pr"]).strip()
+        kind = state.split()[0] if state else ""
+        if kind == "merged":
+            self.merged(slug, t)
+        elif kind == "closed":
+            self.hand_to_user(slug, f"PR #{t['pr']} was closed without merging")
+        elif kind in ("conflict", "behind", "failed"):
+            try:
+                self.hosted("pr-cancel-merge", t["pr"])  # a fix pushed meanwhile mustn't land unreviewed
+            except errors.Unreachable:
+                raise
+            except Error:
+                pass
+            self.merge_returned(slug, t, state)
+        elif kind not in ("open", "waiting"):
+            raise Failure(["sdd", "host", "pr-state", str(t["pr"])], f"not a PR state: {state or 'no output'}")
+
+    def merge_returned(self, slug, t, state):
+        """The host can't land the PR as it is: the next fix worker makes it landable, and a review follows."""
+        t["merging"], t["queued"] = None, False
+        t["merge_returns"] = t.get("merge_returns", 0) + 1
+        if t["merge_returns"] > MERGE_RETURN_CAP:
+            self.hand_to_user(slug, f"the host turned the merge back {t['merge_returns']} times, last: {state}")
+            return
+        kind, _, detail = state.partition(" ")
+        main = f"{REMOTE}/{self.default_branch()}"
+        if kind == "conflict":
+            files = self.conflicting_files(slug)
+            t["inbox"].append(f"merge {main} into the branch: it conflicts in {', '.join(files) or 'some files'}")
+        elif kind == "behind":
+            t["inbox"].append(f"merge {main} into the branch: the repo lands only branches up to date with it")
+        else:
+            t["inbox"].append(f"a check the repo requires failed ({detail or 'unnamed'}): read its output on the PR and fix the cause")
+        self.notice(f"{slug}: the host turned the merge of PR #{t['pr']} back ({state}); a fix worker takes it", slug=slug)
+
+    def conflicting_files(self, slug):
+        self.fetch(self.orch)
+        return self.at(self.orch).merge_tree(f"{REMOTE}/{self.default_branch()}", f"{REMOTE}/{slug}")[1]
+
+    def merged(self, slug, t):
+        if self.data_rel() is None:
+            proj = self.project()
+            self.call(["sdd", "done", slug, "--merge"], ops.done, proj, self.at(self.orch), self.host_at(proj.repo.path), slug, merge=True)
+        self.finalize(slug, "merged", f"PR #{t['pr']} merged at risk {t.get('risk')}")
+        self.run["picked_merged"] = self.run.get("picked_merged", 0) + 1
+        self.last_refresh = None  # dependents may be ready now
+
+    # --- ending a task -----------------------------------------------------------------------
+
+    def hold(self, slug, t, q):
+        """The PR waits on a question only the user answers: the question goes to main so the
+        decisions band shows it, and the slot is freed."""
+        again = t.get("holding") == q
+        t["holding"] = q  # until it is held: a step that fails on the way runs the hold again, never the PR on without it
+        rel = self.data_rel()
+        if rel:
+            self.ship_question(slug, t, q, rel, again)
+        t["holding"] = None
+        t["held"], t["held_since"] = q, self.clock()
+        # Nobody works on the PR while it's held: whichever run takes it on once it's answered takes the lock.
+        self.release_owner(t)
+        self.notice(f"{slug}: PR #{t['pr']} is held on question {q}; answer it to let the run go on", slug=slug, blocking=True)
+
+    def ship_question(self, slug, t, q, rel, again):
+        """Puts the PR's question on main, unless it is there. `again`: an earlier try failed on the way."""
+        path = os.path.join(rel, "questions", "open", f"{q}.md")
+        src, dst = os.path.join(t["worktree"], path), os.path.join(self.orch, path)
+        orch = self.at(self.orch)
+        if not orch.exists(src) or self.question_landed(t, q, rel):
+            return
+        branch = f"ship/hold-{slug}-{q}"
+        if again:
+            quietly(orch.delete_remote_branch, REMOTE, branch)  # what the earlier try left would refuse this one's push
+        orch.copy_file(src, dst)
+        try:
+            proj = self.project()
+            self.call(["sdd", "ship", "--branch", branch, "--merge"], ops.ship, proj, orch, self.host_at(proj.repo.path),
+                      f"Hold {slug}: {self.question_title(src) or q}", f"PR #{t['pr']} ({slug}) waits on this question.",
+                      branch=branch, merge=True)
+        except Failure:
+            # The copy would go out with another task's question, or outlive its answer on main.
+            orch.reset_hard()
+            orch.clean(f"{rel}/questions")
+            self.fetch(self.orch)
+            if not self.question_landed(t, q, rel):
+                raise
+            self.last_refresh = None  # only a step after the merge failed: the question is on main, and the next pass reads it
+
+    def question_landed(self, t, q, rel):
+        """Whether the main last fetched has the question as the PR asks it, or answered already."""
+        orch, main = self.at(self.orch), f"{REMOTE}/{self.default_branch()}"
+        try:
+            on_main = orch.read_file(f"{rel}/questions/open/{q}.md", rev=main)
+        except FileNotFoundError:
+            return orch.cat_file_exists(f"{main}:{rel}/questions/answered/{q}.md")
+        src = os.path.join(t["worktree"], rel, "questions", "open", f"{q}.md")
+        return not orch.exists(src) or orch.read_file(src) == on_main
+
+    def hold_if_landed(self, slug, t):
+        """Holds a task whose hold failed on the way when its question reached main after all, whatever triage made of the
+        failure. Returns whether it did."""
+        q = t.get("holding")
+        rel = self.data_rel() if q else None
+        if not rel:
+            return False
+        self.fetch(self.orch)
+        if not self.question_landed(t, q, rel):
+            return False
+        self.hold(slug, t, q)
+        self.last_refresh = None
+        return True
+
+    def question_title(self, path):
+        m = re.search(r'^title:\s*"?(.*?)"?\s*$', self.vcs.read_file(path), re.M)
+        return m.group(1) if m else None
+
+    # Both leave the task claimed on main, often with an open PR, until the user decides: so both ping.
+    def hand_to_user(self, slug, reason):
+        self.finalize(slug, "user", reason)
+        self.notice(f"{slug}: left to you: {reason}", slug=slug, blocking=True)
+
+    def drop(self, slug, reason):
+        self.finalize(slug, "dropped", reason, keep_worktree=True)
+        t = self.run["tasks"][slug]
+        snap = t["dropped_on"] or {}
+        claimed = snap.get("claimed")
+        again = self.retake_line(slug, t) if claimed is False and snap["after"] is not None else None  # None: not a task on main
+        pr = t["pr"] or (self.open_pr(slug) if claimed else None)
+        self.keep_work(slug, t, reason, pr)
+        kept = t.get("kept")
+        if pr and claimed is not False:
+            # Not a release: the fresh start it leads to wants the PR closed, and its reviews and work are lost.
+            hint = (f"; once what stopped it is settled, `sdd orchestrate rework {slug} -m \"<finding>\"` sends PR #{pr} back with what to fix, "
+                    f"or `sdd orchestrate add {slug} --run {self.name}` takes it on as it stands while this run is going")
+        elif kept:
+            hint = f"; {self.kept_line(slug, kept)}; " + (
+                f"`sdd release {slug}` re-plans it, and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's"
+                if claimed else f"{again}, resuming from the branch" if again else "a run that takes it again resumes from the branch")
+        else:
+            hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
+                    if claimed else f"; {again}" if again else "")
+        self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
+
+    def open_pr(self, slug):
+        """The task's open PR, for one whose worker never reported it; None without exactly one."""
+        prs = quietly(self.pr_find, slug, default=[], failing=Error)
+        return int(prs[0]) if len(prs) == 1 else None
+
+    def may_have_pr(self, slug):
+        """Whether the task's branch has an open PR, or the host can't say: a PR its worker never reported, at a drop or a
+        stop. Unsure, the branch isn't pushed."""
+        return bool(quietly(self.pr_find, slug, default=[None], failing=Error))
+
+    def keep_work(self, slug, t, reason, pr=None):
+        """Keeps what a dropped or stopped attempt did in git, where a retake resumes from it (`resume_point`): uncommitted
+        changes as a WIP commit on the task's branch, the branch kept here and pushed as the run's setting says, the worktree
+        removed. Most drops aren't the task's fault (main broken, the machine overloaded), and starting over loses the work.
+        The branch of an open PR (`pr`, else the task's, else one the host finds or can't rule out) isn't pushed: what goes
+        on the PR is the user's to settle before the run takes it on again (`worktree_to_take`)."""
+        t["kept"] = None
+        pr = pr or t["pr"]
+        wt = t["worktree"]
+        try:
+            wip = False
+            if self.vcs.is_dir(wt):
+                at = self.at(wt)
+                if at.status_porcelain().strip():
+                    if not self.onto_branch(wt, slug):
+                        t["report"].append(f"worktree={wt} kept: it has uncommitted changes, and the branch {slug} couldn't be checked out there")
+                        return
+                    self.commit_wip(wt, reason)
+                    wip = True
+                elif quietly(at.log, "HEAD", exclude=(f"{REMOTE}/{self.default_branch()}",), limit=1):
+                    if not self.onto_branch(wt, slug):  # commits on a detached HEAD, which removing the worktree would orphan
+                        t["report"].append(f"kept={self.archive(slug, at.rev_parse('HEAD'))}: commits left off the branch {slug}")
+                try:
+                    self.vcs.worktree_remove(wt, force=False)
+                except VcsError as e:
+                    t["report"].append(f"worktree={wt} kept: {last_line(e)}")
+            head = self.vcs.rev_parse(f"refs/heads/{slug}", check=False)
+            commits = self.ahead_of_main(head)
+            if not commits:
+                self.vcs.branch_delete(slug)  # nothing on it that main doesn't have
+                return
+            pushed = None if pr or self.may_have_pr(slug) else self.push_kept(slug, commits)
+            t["kept"] = {"branch": slug, "head": head, "commits": len(commits), "wip": wip or commits[0][1].startswith(WIP_SUBJECT),
+                         "pushed": pushed, "pr": pr}
+            t["report"].append(f"kept={self.kept_line(slug, t['kept'])}")
+        except Error as e:
+            t["report"].append(f"failed=keep the dropped attempt's work: {str(e).splitlines()[0]}")
+
+    def onto_branch(self, wt, slug):
+        """Whether the worktree is on the task's branch, after moving a detached HEAD onto it: onto a new branch, or one
+        the HEAD has all of (`sdd start --branch` made it, then the HEAD was detached)."""
+        at = self.at(wt)
+        current = at.symbolic_ref("HEAD")
+        if current:
+            return current == slug
+        tip = self.vcs.rev_parse(f"refs/heads/{slug}", check=False)
+        if tip and not at.merge_base_is_ancestor(tip, "HEAD"):
+            return False
+        return quietly(at.switch_create, slug, force=True, default=False) is None
+
+    def commit_wip(self, wt, reason):
+        why = (reason.strip().splitlines() or ["no reason"])[0]
+        why = why if len(why) <= 150 else why[:149] + "…"
+        # Hooks (lint, tests) are for finished work: this commit only keeps what was left.
+        self.at(wt).commit_all(f"{WIP_SUBJECT} ({why})", ".", verify=False)
+
+    def ahead_of_main(self, head):
+        """(sha, subject) of each commit of `head` that main doesn't have, newest first."""
+        if not head:
+            return []
+        lines = quietly(self.vcs.log, head, fmt="%H %s", exclude=(f"{REMOTE}/{self.default_branch()}",), default=[])
+        return [tuple(line.split(" ", 1)) if " " in line else (line, "") for line in lines]
+
+    def pushable(self, commits, remote=None):
+        """The newest of `commits` (`ahead_of_main`'s) the run's `push_dropped` lets leave the machine, or None: the WIP ones
+        on top only with `all`, since uncommitted work may hold what was never meant to leave it (a secret not ignored), and
+        any already in `remote`, the branch's pushed head."""
+        policy = self.settings.get("push_dropped", PUSH_DROPPED[0])
+        wip_on_top = sum(1 for _ in itertools.takewhile(lambda c: c[1].startswith(WIP_SUBJECT), commits))
+        for i, (sha, _) in enumerate(commits):
+            if policy == "all" or (policy == "committed" and i >= wip_on_top) or (remote and self.is_ancestor(sha, remote)):
+                return sha
+        return None
+
+    def push_kept(self, slug, commits):
+        """Pushes the kept branch up to what `pushable` allows. Returns the commit pushed, or None."""
+        sha = self.pushable(commits)
+        if not sha:
+            return None
+        return None if self.push(f"{sha}:refs/heads/{slug}", self.repo) else sha
+
+    @staticmethod
+    def kept_line(slug, kept):
+        n = kept["commits"]
+        where = ("pushed" if kept["pushed"] == kept["head"] else f"pushed up to {kept['pushed'][:12]}, the WIP commit local only" if kept["pushed"]
+                 else "local only")
+        return f"work kept on branch {slug} ({n} commit{'' if n == 1 else 's'}{', WIP' if kept['wip'] else ''}; {where})"
+
+    def main_snapshot(self, slug):
+        """The task as main has it when the run lets it go (dropped, left to the user, or another's): the run takes it again
+        only once someone changed it there (released it, or changed its prerequisites since the pick) or added it, so a drop
+        nobody acted on stays final."""
+        rel = self.data_rel()
+        info = self.list.get(slug)
+        unseen = False
+        if rel:
+            claimed, sha = self.claimed_on_main(slug, rel)
+        else:
+            tasks = plain(ops.list_tasks(self.main_files()))
+            claimed, sha = any(x["slug"] == slug and x["state"] == "in-progress" for x in tasks), None
+            unseen = claimed and (info or {}).get("state") != "in-progress"
+        # `after` is None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
+        return {"main": sha, "claimed": claimed, "unseen": unseen, "after": sorted(info["after"]) if info else None}
+
+    def predates(self, snap):
+        """Whether the run's view of main is older than `snap` (`main_snapshot`): a claim made since the last refresh isn't
+        in it yet."""
+        if snap["main"]:
+            return not self.at(self.orch).merge_base_is_ancestor(snap["main"], self.run["main_seen"])
+        return bool(snap.get("unseen"))
+
+    def resume_point(self, slug, act=True):
+        """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
+        head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
+        the task waits for the user: a worktree at its path on another branch, or one that can't be removed, a directory
+        there that isn't a worktree, the branch checked out elsewhere, work left uncommitted there behind a newer pushed
+        head, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume.
+        Only with `act` (a pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another
+        run's worker may be at work there."""
+        wt, ref, main = self.worktree(slug), f"refs/heads/{slug}", f"{REMOTE}/{self.default_branch()}"
+        reuse, remote = False, self.remote_head(slug)
+        for path, checked_out in list(self.worktrees()):
+            here = os.path.realpath(path) == os.path.realpath(wt)
+            if not here and checked_out != ref:
+                continue
+            if not self.vcs.is_dir(path):
+                self.vcs.worktree_prune()
+                continue
+            if not here:
+                return None, f"its branch {slug} is checked out in {path}: the run takes it once that checkout is on another branch or removed"
+            if checked_out != ref:
+                on = checked_out.removeprefix("refs/heads/") if checked_out else "a detached HEAD"
+                return None, (f"the worktree of an earlier attempt at {wt} is on {on}, not on {slug}: save what you need from it, "
+                              f"then `git worktree remove --force {wt}`")
+            if self.at(wt).status_porcelain().strip():
+                # Committed behind a newer pushed head, the work would read as diverged from it; how it goes on that head
+                # is the user's call, and the refresh's look, which changes nothing, has to see the same wait.
+                if remote and self.vcs.rev_parse(ref) != remote and self.is_ancestor(ref, remote):
+                    return None, (f"the work left uncommitted in {wt} is behind {remote[:12]}, the newer head of {slug} on "
+                                  f"{REMOTE}: stash it, `git merge --ff-only {REMOTE}/{slug}` and pop it there, or set it aside")
+                if act:
+                    self.commit_wip(wt, "left uncommitted in its worktree, found at the retake")
+            reuse = True
+        if not reuse and self.vcs.lexists(wt):
+            return None, f"{wt} is in the way, and isn't a worktree of the repo: save what you need from it, then remove it"
+        local = self.vcs.rev_parse(ref, check=False)
+        if local and not self.ahead_of_main(local):
+            if act:
+                if reuse:
+                    try:
+                        self.vcs.worktree_remove(wt, force=False)
+                    except VcsError as e:
+                        return None, f"the worktree at {wt} couldn't be removed: {last_line(e)}"
+                self.vcs.branch_delete(slug)
+            reuse, local = False, None
+        if remote and not self.ahead_of_main(remote):
+            remote = None
+        if local and remote and local != remote:
+            if self.is_ancestor(local, remote):
+                local = None
+            elif self.is_ancestor(remote, local):
+                remote = None
+            else:
+                return None, (f"its branch {slug} diverged: {local[:12]} here, {remote[:12]} on {REMOTE}: make {slug} the head to resume "
+                              f"in both places (`git push --force {REMOTE} {slug}`, or `git branch -f {slug} {REMOTE}/{slug}`)")
+        head = local or remote
+        return ({"head": head, "reuse": reuse}, None) if head else (None, None)
+
+    def remote_head(self, slug):
+        """The head of the task's branch on the remote, fetched, or None when it isn't pushed."""
+        # A branch that isn't there lists nothing: a failure isn't "not pushed", which would start the pick from main.
+        heads = self.vcs.ls_remote(REMOTE, f"refs/heads/{slug}")
+        if not heads:
+            return None
+        # Unfetched, the head isn't here to compare with main, and the pushed attempt would read as nothing to resume.
+        self.vcs.fetch(REMOTE, f"+refs/heads/{slug}:refs/remotes/{REMOTE}/{slug}")
+        return heads[0][0]
+
+    def is_ancestor(self, a, b):
+        return self.vcs.merge_base_is_ancestor(a, b)
+
+    def archive(self, slug, head):
+        """Keeps an earlier attempt's head as refs/sdd/attempts/<slug>/<n> before a retake works on its branch: whatever the
+        retake does, starting over included, the earlier work stays. When the branch is pushed, so is the archive, up to what
+        `pushable` lets leave the machine: a WIP commit nobody reviewed yet stays here as the drop left it."""
+        pattern = f"{ATTEMPT_REFS}{slug}/"
+        refs = self.vcs.for_each_ref(pattern)
+        kept = [name for name, sha in refs if sha == head]  # a retake that failed is tried again on each refresh: one archive does
+        names = [name for name, _ in refs]
+        pushed = [sha for sha, _ in quietly(self.vcs.ls_remote, REMOTE, f"refs/heads/{slug}", retry=False, default=[])]
+        if pushed:
+            names += [name for _, name in quietly(self.vcs.ls_remote, REMOTE, f"{pattern}*", retry=False, default=[])]
+        n = max((int(x[len(pattern):]) for x in names if x[len(pattern):].isdigit()), default=0) + 1
+        ref = kept[-1] if kept else f"{pattern}{n}"
+        self.vcs.update_ref(ref, head)
+        shared = self.pushable(self.ahead_of_main(head), pushed[0]) if pushed else None
+        if shared:
+            self.push(f"{shared}:{ref}", self.repo)
+        return ref
+
+    def resume_on(self, slug, point):
+        """The task's worktree on its branch at the head to resume, after archiving that head. Returns the archive ref."""
+        wt, head = self.worktree(slug), point["head"]
+        archived = self.archive(slug, head)
+        if point["reuse"]:
+            at = self.at(wt)
+            if at.rev_parse("HEAD") != head:
+                at.merge_ff_only(head)
+        else:
+            self.vcs.branch_force(slug, head)
+            self.vcs.make_dir(self.wt_root)
+            self.vcs.worktree_add(wt, branch=slug)
+        return archived
+
+    def resume_lines(self, slug, head, archived, old):
+        """What the worker resuming an earlier attempt is told: the branch and its commits, why that attempt ended, what
+        changed on main since, and its PR (role-worker.md, "Resuming an earlier attempt")."""
+        main = f"{REMOTE}/{self.default_branch()}"
+        commits = self.ahead_of_main(head)
+        lines = [f"It resumes an earlier attempt (role-worker.md, \"Resuming an earlier attempt\"): the worktree is on branch {slug} at "
+                 f"{head[:12]}, kept as {archived} too; its {len(commits)} commit(s) not on {main} (`git log {main}..{head[:12]}`):"]
+        lines += [f"  {sha[:12]} {subject}" for sha, subject in commits[:20]]
+        if len(commits) > 20:
+            lines.append(f"  … and {len(commits) - 20} more")
+        if any(subject.startswith(WIP_SUBJECT) for _, subject in commits):
+            lines.append("A WIP commit holds what that attempt left uncommitted: review it like the rest, it was never checked. Unless "
+                         f"{REMOTE} has it already, take out of it what mustn't leave the machine before you push: pushed, it stays in the "
+                         "branch's history, even once a later commit deletes it.")
+        old = old or {}
+        final = old.get("final") or {}
+        if final.get("reason"):
+            lines.append(f"That attempt ended ({final.get('state')}): {final['reason']}")
+        lines += [line for line in old.get("report", []) if line.startswith("failed=")]
+        changed = self.changed_since_drop(slug, old)
+        if changed:
+            lines.append(f"Changed on main since then: {changed}.")
+        pr = (old.get("kept") or {}).get("pr") or old.get("pr")
+        state, failed = [], None
+        if pr:
+            try:
+                state = self.hosted("pr-state", pr).split()[:1]
+            except Error as e:
+                failed = e
+        if failed:
+            lines.append(f"It had PR #{pr}, whose state couldn't be read ({last_line(failed)}): `sdd host pr-state {pr}` tells. Still open, "
+                         "push to it and report it as pr=, without opening another; closed without merging, open a new one.")
+        elif state == ["closed"]:
+            lines.append(f"Its PR #{pr} was closed without merging: open a new one; the old one keeps the reviews it had.")
+        elif state and state[0] not in ("merged", "closed"):
+            lines.append(f"Its PR #{pr} is still open on the branch: push to it and report it as pr=, without opening another.")
+        lines.append(f"Merge {main} into the branch (never rebase), then keep, adapt or restart the work against the brief, and report "
+                     "resumed=kept|adapted|restarted: <why>.")
+        return lines
+
+    def changed_since_drop(self, slug, old):
+        """Which of the task file (but for its claim) and its specs main changed since the earlier attempt's drop, and the
+        command that shows how; None when nothing did, or the drop's main isn't known."""
+        since, rel = (old.get("dropped_on") or {}).get("main"), self.data_rel()
+        now = self.run["main_seen"]
+        if not since or not rel or since == now:
+            return None
+
+        orch = self.at(self.orch)
+
+        def task_text(rev):
+            files = quietly(orch.list_files, f"{rel}/tasks/", rev=rev, default=[])
+            path = next((f for f in files if os.path.basename(f) == f"{slug}.md"), None)
+            text = quietly(orch.read_file, path, rev=rev, default="", failing=FileNotFoundError) if path else ""
+            return [line for line in text.splitlines() if not line.startswith("claimed:")]
+
+        changed = ["the task file"] if task_text(since) != task_text(now) else []
+        for spec in self.list.get(slug, {}).get("spec", []):
+            path = f"{rel}/specs/{spec}.md"
+            if not quietly(orch.diff_quiet, since, now, path, default=True):
+                changed.append(path)
+        if not changed:
+            return None
+        return f"{', '.join(changed)} (`git diff {since[:12]} {REMOTE}/{self.default_branch()} -- {rel}/tasks {rel}/specs` shows how)"
+
+    @staticmethod
+    def lost_again(t):
+        """Whether the run had already lost the task to someone's claim when it last took it."""
+        return (t.get("earlier") or [{}])[-1].get("state") == "taken"
+
+    def retake_line(self, slug, t, once="it is ready"):
+        """How a task the run let go, and main has unclaimed, goes on in this run."""
+        with contextlib.suppress(Failure):
+            if self.retakeable(slug, t) and self.in_scope(slug) and not self.skips_for_needs(slug):
+                return f"this run takes it again once {once}, if it is still going"
+        return f"`sdd orchestrate add {slug} --run {self.name}` has this run take it again"
+
+    def retakeable(self, slug, t):
+        if t.get("retake"):
+            return True
+        snap = t.get("dropped_on")
+        if not snap:
+            return False
+        if self.predates(snap):
+            return False
+        # Those at the pick: a release that re-plans it while in flight is on main by the drop. A record from before they were
+        # kept has only the drop's.
+        before = t.get("after", snap["after"])
+        # Ready now, so a task claimed at the drop has been released since.
+        return snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", [])))
+
+    def finalize(self, slug, state, reason, keep_worktree=False):
+        t = self.run["tasks"][slug]
+        if t["agent"]:
+            self.runner.stop(t["agent"]["pid"])
+            self.hand_back(t, t["agent"])
+            self.agent_ended(slug, t)
+        t["final"] ={"state": state, "reason": reason, "at": self.clock()}
+        t["queued"], t["dropped_on"] = False, None
+        if state != "merged":
+            try:
+                t["dropped_on"] = self.main_snapshot(slug)
+            except Error:
+                pass  # a drop runs from guard's failure handler too, where a failure here would stop the driver; without a snapshot the task isn't taken again
+        self.release_owner(t)
+        if self.vcs.is_dir(t["worktree"]) and not keep_worktree:
+            try:
+                self.vcs.worktree_remove(t["worktree"], force=False)
+            except VcsError:
+                t["report"].append(f"worktree={t['worktree']} kept: it has uncommitted changes")
+            else:
+                if state == "merged":
+                    self.vcs.branch_delete(slug)
+
+    # --- picking -----------------------------------------------------------------------------
+
+    def fill_slots(self):
+        self.take_on_waiting()
+        while len(self.in_flight()) < self.settings["concurrency"]:
+            slug = self.pick()
+            if not slug:
+                return
+            if self.claimed_elsewhere(slug):
+                self.skip(slug, "claimed by another run or session")
+                continue
+            # The pick is saved before this run looks at the runs here, and each of them does the same: of two runs picking
+            # the task at once, the later look sees the other's pick, so they never both touch its worktree. Both may give
+            # it up; the refresh looks again (adr: 2026-11-25-runs-share-a-repo-through-git).
+            self.run["picking"] = slug
+            self.save()
+            try:
+                if not self.take(slug):
+                    return
+            finally:
+                self.run.pop("picking", None)
+
+    def take(self, slug):
+        """The pick `fill_slots` saved: the task's worktree, its record and its worker. False when the remote is out of reach."""
+        held = self.run_elsewhere(slug)
+        if held:
+            self.run.setdefault("elsewhere", {})[slug] = held
+            self.notice(f"{slug}: not taken, {held}", slug=slug)
+            return True
+        wt, old = self.worktree(slug), self.run["tasks"].get(slug)
+        try:
+            try:
+                point, why = self.resume_point(slug)
+            except errors.Unreachable:
+                raise
+            except FAILED as e:
+                # As the refresh's look, which tries again at each refresh: a ref locked by another fetch passes.
+                point, why = None, f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
+            if why:
+                self.obstruct(slug, why)
+                return True
+            if point:
+                archived = self.resume_on(slug, point)
+                # An earlier attempt of another run here, when this run has none.
+                earlier = old or (newest_record(self.runs(), slug, self.name) or (None, None, None))[2]
+                resume = self.resume_lines(slug, point["head"], archived, earlier)
+        except errors.Unreachable as e:
+            self.unreachable(e)
+            return False
+        except FAILED as e:
+            self.skip(slug, f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}", blocking=True)
+            return True
+        if not point:
+            self.vcs.make_dir(self.wt_root)
+            try:
+                self.vcs.worktree_add(wt, f"{REMOTE}/{self.default_branch()}")
+            except VcsError as e:
+                self.skip(slug, f"its worktree {wt} couldn't be created: {e.detail}")
+                return True
+        task = self.new_task(slug, wt)
+        if point:
+            task["resume"] = resume
+        resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
+        if old:
+            # Let go and taken again: the time in between was on the user, and a retake isn't a new pick.
+            task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
+                        user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
+            self.notice(f"{slug}: {old.get('retake') or 're-planned on main and ready again'}: the run takes it again{resuming}", slug=slug)
+        else:
+            self.run["picked"] += 1
+            if point:
+                self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
+        # Saved as soon as the worktree is there and again once the worker is: a driver dying between them finds the task
+        # on restart and starts its worker, rather than a worktree in the way of a new pick, or a second worker.
+        self.run.pop("picking")
+        self.save()
+        self.guard(slug, self.advance, slug, task)
+        self.save()
+        return True
+
+    def free_slot(self):
+        return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
+
+    def resume_answered_holds(self, advance):
+        """This run's own holds on a question now answered take the free slots before anything else the run takes on."""
+        paused = self.store.control().get("paused", [])
+        for slug, t in list(self.tasks()):
+            q = self.answered_hold(t)
+            if q and self.free_slot():
+                self.resume_held(slug, t, q)
+                if advance and not t["held"] and not t["final"] and slug not in paused:
+                    self.guard(slug, self.advance, slug, t)
+
+    def take_on_waiting(self):
+        """PRs the run waits to take on take the free slots before any new pick, whatever freed them (a merge, a hold, a
+        drop): this run's own holds on a question now answered, then those `adopt` found waiting only for a slot (held,
+        left by an ended run, or added). Left to the refresh, they waited behind new picks until nothing was left to pick,
+        as every freed slot was refilled in the pass that freed it."""
+        paused = self.store.control().get("paused", [])
+        try:
+            self.resume_answered_holds(advance=True)
+            for slug in sorted(self.slot_waits):
+                if not self.free_slot():
+                    return
+                got = self.adopt_one(slug)
+                # "later": the remote couldn't tell; it stays, so the run neither forgets it nor ends before it is taken on.
+                if got != ("waits", "for a free slot") and got[0] != "later":
+                    self.slot_waits.discard(slug)
+                if got[0] == "taken" and slug not in paused:
+                    self.guard(slug, self.advance, slug, self.run["tasks"][slug])
+        except errors.Unreachable as e:
+            self.unreachable(e)
+
+    def obstruct(self, slug, why):
+        # Not skipped for good: each refresh looks again, and the run takes the task once the user cleared it.
+        self.run.setdefault("obstructed", {})[slug] = why
+        self.notice(f"{slug}: waits for you: {why}; this run takes it then, if it is still going", slug=slug, blocking=True)
+
+    def skip(self, slug, why, blocking=False):
+        """Leaves the task out until the next refresh, when `fill_slots` tries it again."""
+        self.run.setdefault("skipped", {})[slug] = why
+        if self.skips_said.get(slug) != why:
+            self.skips_said[slug] = why
+            self.notice(f"{slug}: skipped, {why}", slug=slug, blocking=blocking)
+
+    def over_budget(self):
+        budget = self.settings.get("budget")
+        if not budget:
+            return False
+        if budget.get("tasks") is not None:
+            return self.run["picked"] >= budget["tasks"]
+        return self.clock() - self.run["started"]["at"] >= budget["seconds"]
+
+    def held_elsewhere(self, slug):
+        """Who else has the task, or None: another run going here that works on it (`run_elsewhere`), or a claim pushed
+        since the last refresh."""
+        return self.run_elsewhere(slug) or ("claimed by another run or session" if self.claimed_elsewhere(slug) else None)
+
+    def run_elsewhere(self, slug):
+        """Which other run going here works on the task, or None: the one with its newest record (`run_having`), or one
+        picking it, whose record comes only once the task's worktree is ready. Before its worker claims, only that run's
+        state says so."""
+        runs = self.runs()
+        found = run_having(runs, slug, self.name)
+        if found and found[3]:
+            return f"worked on by run {found[0]}"
+        picking = [name for name, state in runs if name != self.name and state.get("picking") == slug and is_going(state)]
+        return f"worked on by run {picking[0]}" if picking else None
+
+    def claimed_elsewhere(self, slug):
+        """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
+        It narrows the window in which two runs pick the same task; the claim itself is the lock."""
+        rel = self.data_rel()
+        if rel is None:
+            return False
+        if quietly(self.at(self.orch).ls_remote, REMOTE, f"refs/heads/claim/{slug}", retry=False):
+            return True
+        return self.claimed_on_main(slug, rel)[0]
+
+    def claimed_on_main(self, slug, rel):
+        """Whether the remote's main has the task in progress, and that main's commit; the run's own view of main
+        is as old as its last refresh."""
+        main, orch = self.default_branch(), self.at(self.orch)
+        quietly(orch.fetch, REMOTE, main, retry=False)
+        sha = orch.rev_parse(f"{REMOTE}/{main}")
+        return orch.cat_file_exists(f"{sha}:{rel}/tasks/in-progress/{slug}.md"), sha
+
+    def named(self):
+        """The tasks the user named: given at the start, as targets wherever from, or added. Naming a task is the user
+        saying they'll provide what it needs, so its `needs` don't skip it."""
+        return set(self.settings["slugs"]) | set(self.settings["targets"]) | set(self.run.get("added", []))
+
+    def candidates(self):
+        """(slug, why it can't start or None), in pick order."""
+        named = self.named()
+        rows = []
+        if self.run["targets"]:
+            for target, info in self.run["targets"].items():
+                if info["paused"] or info["reached"] or info.get("outside"):
+                    continue
+                rows += [(r, target) for r in self.ready(target)["ready"]]
+        else:
+            allowed = set(self.run["allowed"] or [])
+            rows = [(r, None) for r in self.ready()["ready"] if r["slug"] in allowed]
+        # Sharing a spec doesn't hold a task back: the plan orders overlapping tasks with `after:`.
+        seen = set()
+        for r, target in rows:
+            slug = r["slug"]
+            if slug in seen:
+                continue
+            seen.add(slug)
+            old = self.run["tasks"].get(slug)
+            if (old and not self.retakeable(slug, old)) or slug in self.run.get("skipped", {}):
+                continue
+            if slug in self.run.get("obstructed", {}):
+                yield slug, target, f"waits for you: {self.run['obstructed'][slug]}"
+                continue
+            if slug in self.run.get("elsewhere", {}):
+                yield slug, target, self.run["elsewhere"][slug]
+                continue
+            if r["needs"] and slug not in named:
+                yield slug, target, f"needs {', '.join(r['needs'])}"
+                continue
+            yield slug, target, None
+
+    def pick(self):
+        if self.stopping():
+            return None
+        over = self.over_budget()
+        for slug, _, why in self.candidates():
+            # A retake goes on with a task the budget already counted.
+            if why is None and (not over or slug in self.run["tasks"]):
+                return slug
+        return None
+
+    # --- status, report, end -----------------------------------------------------------------
+
+    def raised_questions(self):
+        """The open questions added on main since the run started, read once per snapshot: the status is written at
+        every pass."""
+        snap = None
+        with contextlib.suppress(Error):
+            snap = self.data()
+            if self.raised[0] is not snap:
+                added = questions_added_since(self.project(), self.run["started"]["main"])
+                self.raised = (snap, [q for q in plain(ops.questions(snap.files)) if q["slug"] in added])
+        return self.raised[1] if snap is not None and self.raised[0] is snap else []
+
+    def conflicts(self):
+        """Pairs of pushed in-flight branches git can't merge cleanly with each other."""
+        pairs = []
+        heads, orch = {}, self.at(self.orch)
+        for slug, t in self.tasks():
+            head = orch.rev_parse(f"refs/remotes/{REMOTE}/{slug}", check=False) if t["pr"] else None
+            if head:
+                heads[slug] = head
+        names = sorted(heads)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                tree, files = orch.merge_tree(heads[a], heads[b])
+                if files:
+                    pairs.append({"a": a, "b": b, "files": files})
+        return pairs
+
+    def status(self):
+        control = self.store.control()
+        queue = []
+        named = self.named()
+        with contextlib.suppress(Error):
+            for slug, target, why in self.candidates():
+                queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": why or "next free slot"})
+            for target, info in self.run["targets"].items():
+                if info["reached"]:
+                    continue
+                r = self.ready(target)
+                listed = {q["slug"] for q in queue} | {x["slug"] for x in r["ready"]} | set(self.run["tasks"])
+                for slug in r.get("closure", []):
+                    if slug in listed:
+                        continue
+                    # A named task runs whatever it needs, so its `needs` hold nothing up.
+                    stuck = [w for w in r["stuck"].get(slug, []) if not (slug in named and w.startswith("needs "))]
+                    why = stuck or [f"prerequisite {p}" for p in self.list.get(slug, {}).get("after", [])
+                                    if self.list.get(p, {}).get("state") != "done"]
+                    queue.append({"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "target": target, "waits": "; ".join(why)})
+        new_on_main = []
+        if self.run["allowed"] is not None and not self.settings["slugs"]:
+            new_on_main = sorted(s for s, t in self.list.items() if t["state"] in ("todo", "tech-debt", "bug") and s not in self.run["allowed"])
+        # A finished run takes nothing in: the command is for one still going.
+        add_new = f"sdd orchestrate add --run {self.name} {' '.join(new_on_main)}" if new_on_main and not self.run["finished"] else None
+        conflicts = []
+        with contextlib.suppress(Error):
+            conflicts = self.conflicts()
+        known = {(c["a"], c["b"]) for c in self.run.get("conflicts", [])}
+        for c in conflicts:
+            if (c["a"], c["b"]) not in known:
+                self.notice(f"{c['a']} and {c['b']} conflict in {', '.join(c['files']) or 'some files'}: the one that lands second comes back from the host for a fix")
+        self.run["conflicts"] = conflicts
+        blockers = {"blockers": []}
+        with contextlib.suppress(Error):
+            blockers = plain(ops.blockers(self.data()))
+        flight, held, done = [], [], []
+        for slug, t in self.run["tasks"].items():
+            row = {"slug": slug, "title": self.list.get(slug, {}).get("title", ""), "user_review": self.list.get(slug, {}).get("user_review", ""),
+                   "pr": t["pr"], "risk": t.get("risk"), "report": t["report"],
+                   "picked": t["started"], "time": self.timing(t), "agents": t.get("agents", []), "earlier": t.get("earlier", [])}
+            if t["final"]:
+                done.append({**row, **t["final"]})
+            elif t["held"]:
+                held.append({**row, "question": t["held"]})
+            else:
+                agent = t["agent"] or {}
+                step = agent.get("role") or ("merging" if t.get("merging") else "to merge" if t["queued"] else "waiting")
+                flight.append({**row, "step": step, "round": agent.get("round"), "since": agent.get("started", t["started"]), "model": agent.get("model"),
+                               "paused": slug in control.get("paused", [])})
+        return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
+                "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
+                "conflicts": conflicts, "new_on_main": new_on_main, "add_new_on_main": add_new, "blocking_questions": blockers["blockers"], "raised_questions": self.raised_questions(),
+                "never_started": self.run.get("never_started") or {}, "blocked": self.run.get("blocked"), "notices": self.run["notices"][-50:]}
+
+    def timing(self, t):
+        """Seconds since the run picked the task up: its agents' by role, those it waited on the user (held, or left to them
+        before a rework), and the rest waiting (checks, merge, a free slot, the remote). `now` names the one still growing."""
+        end = t["final"]["at"] if t["final"] else self.clock()
+        agents = {}
+        for a in t.get("agents", []):
+            agents[a["role"]] = agents.get(a["role"], 0) + (a["ended"] or end) - a["started"]
+        user = t.get("user_seconds", 0) + (end - t["held_since"] if t.get("held_since") else 0)
+        total = end - t["started"]
+        now = None if t["final"] else t["agent"]["role"] if t["agent"] else "user" if t["held"] else "waiting"
+        return {"total": total, "agents": agents, "user": user, "waiting": max(0, total - sum(agents.values()) - user), "now": now}
+
+    def graph(self, queue, flight, held, done):
+        """The run's tasks and what they wait on, for the progress page: one node per task, an edge from each
+        prerequisite to the task that needs it."""
+        nodes = {}
+        for kind, items in (("done", done), ("flight", flight), ("held", held), ("queue", queue)):
+            for i in items:
+                state = i.get("state") if kind == "done" else i.get("step") if kind == "flight" else "held" if kind == "held" else i["waits"]
+                nodes[i["slug"]] = {"slug": i["slug"], "title": i["title"], "kind": kind, "state": state}
+        for slug in self.run["allowed"] or []:  # the queue lists only what could start now; the rest of the run waits behind it
+            info = self.list.get(slug)
+            if slug in nodes or not info or info["state"] not in ("todo", "tech-debt", "bug"):
+                continue
+            unmet = [p for p in info["after"] if self.list.get(p, {}).get("state") != "done"]
+            nodes[slug] = {"slug": slug, "title": info.get("title", ""), "kind": "queue", "state": "; ".join(f"prerequisite {p}" for p in unmet) or "waiting"}
+        edges = [[p, slug] for slug in nodes for p in self.list.get(slug, {}).get("after", []) if p in nodes]
+        return {"nodes": list(nodes.values()), "edges": edges}
+
+    def write_status(self):
+        self.store.write("status.json", self.status())
+
+    def finish_if_done(self):
+        """Ends the run once every task in it is done or the user stops it; one that nothing of its own can move before that
+        stays, whatever holds its tasks, and alerts (`alert_blocked`)."""
+        if any(t["agent"] for _, t in self.tasks()):
+            return self.moving()
+        movable = [s for s, t in self.tasks() if not t["held"]]
+        if self.stopping():
+            for slug in movable:
+                t = self.run["tasks"][slug]
+                if t.get("merging"):
+                    # Its head is pushed, and the host may delete the branch once merged: pushing it again would bring it back.
+                    self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}")
+                    continue
+                reason = "the run stopped before this task's next step"
+                self.finalize(slug, "user", reason, keep_worktree=True)
+                self.keep_work(slug, t, reason)
+            return self.end("stopped")
+        if self.last_refresh is None:
+            return False  # a merge just made more ready, which only the next refresh sees
+        answered = [s for s, t in self.tasks() if t["held"] and self.questions.get(t["held"], {}).get("state") == "answered"]
+        if answered:
+            self.last_refresh = None  # `take_on_waiting` couldn't take them on: it tries again after a refresh
+            return self.moving()
+        if movable or self.pick():
+            return self.moving()
+        if self.slot_waits:
+            # The slots are free now, and a slot freed without a merge (a hold, a drop) doesn't refresh by itself.
+            self.last_refresh = None
+            return self.moving()
+        holds = self.blocked_on()
+        if holds:
+            self.alert_blocked(holds)
+            return False
+        return self.end("done")
+
+    def unstarted(self, scope, ending=False, released=()):
+        """What holds each task of `scope` the run hasn't started (or gave up as another's) and that isn't done: {slug:
+        reasons}. `ending`: for the report of this run's end, which lists the tasks skipped for their `needs` in a section of
+        its own, and a prerequisite of `scope` someone else has in progress on its own line; before the end, that prerequisite
+        holds the task as one outside the run does. `released`: tasks the run let go that main has unclaimed, added to the
+        result with what holds them now, if anything."""
+        waits = {slug: why for slug, _, why in self.candidates()}
+        mine = {s for s, t in self.run["tasks"].items() if ending or (t["final"] or {}).get("state") != "taken"}
+        unstarted = [s for s in dict.fromkeys(scope) if s not in mine and self.list.get(s, {}).get("state") != "done"]
+        never, named = {}, self.named()
+        for s in [*unstarted, *released]:
+            if ending and (waits.get(s) or "").startswith("needs "):
+                continue
+            info = self.list.get(s)
+            if not info:
+                never[s] = ["it isn't a task on main any more"]
+                continue
+            if info["state"] == "in-progress":
+                never[s] = [f"it {self.held_outside(s, info, ending=ending)['text']}"]
+                continue
+            reasons = []
+            with contextlib.suppress(Error):
+                stuck = self.ready(s)["stuck"].get(s, [])
+                # A task the user named or added runs whatever it needs (`candidates`), so its `needs` held nothing up.
+                reasons += [r for r in stuck if not (s in named and r.startswith("needs "))]
+            for p in info["after"]:
+                pre, t = self.list.get(p), self.run["tasks"].get(p)
+                if not pre or pre["state"] == "done":
+                    continue  # an unknown one is in `stuck`
+                if p in unstarted and (ending or pre["state"] != "in-progress"):
+                    if (waits.get(p) or "").startswith("needs "):
+                        reasons.append(f"prerequisite {p} is skipped: it {waits[p]}")
+                    else:
+                        reasons.append(f"waits on {p}, which never started" + ("" if s in released else " either"))
+                elif t and t["held"]:
+                    reasons.append(f"prerequisite {p} is held on question {t['held']}")
+                elif t and t["final"] and t["final"]["state"] != "taken":
+                    words = {"user": "is left to you", "dropped": "was dropped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
+                    reasons.append(f"prerequisite {p} {words} in this run")
+                elif pre["state"] == "in-progress":
+                    reasons.append(f"prerequisite {p} {self.held_outside(p, pre, ending=ending)['text']}")
+                else:
+                    reasons.append(f"prerequisite {p} isn't in this run")
+            if s in self.run.get("obstructed", {}):
+                reasons.append(f"waits for you: {self.run['obstructed'][s]}")
+            if s in self.run.get("skipped", {}):
+                reasons.append(f"skipped: {self.run['skipped'][s]}")
+            if s in self.run.get("elsewhere", {}):
+                reasons.append(self.run["elsewhere"][s])
+            if not reasons and s in self.run["tasks"] and s not in released:
+                t = self.run["tasks"][s]  # taken, by a claim main doesn't have yet
+                reasons.append(t["final"]["reason"] + (f"; {self.retake_line(s, t)}" if self.lost_again(t) else ""))
+            if not reasons and s not in released:
+                reasons.append("the run's budget was spent before it started" if self.over_budget() else "the run ended before it started")
+            never[s] = reasons
+        return never
+
+    def blocked_on(self):
+        """What holds each task of the run that isn't done, once nothing of its own can move: {slug: reasons}. Empty once
+        they all are, and the run ends. A listed task removed on main is none of them: there is nothing left to do."""
+        holds, released, scope = {}, [], list(self.run["allowed"] or [])
+        for slug, t in self.run["tasks"].items():
+            state = (t["final"] or {}).get("state")
+            if self.list.get(slug, {}).get("state") in (None, "done") or state in ("merged", "taken"):
+                continue
+            pr = f"its PR #{t['pr']}" if t["pr"] else "it"
+            holds[slug] = [f"{pr} is held on question {t['held']}" if not state else
+                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"]
+            snap = t.get("dropped_on")
+            if state and self.list[slug]["state"] != "in-progress" and not (snap and snap["claimed"] and self.predates(snap)):
+                released.append(slug)
+        for target, info in self.run["targets"].items():
+            if info["reached"]:
+                continue
+            if info["paused"]:
+                holds.setdefault(target, []).append(f"the target {info['paused']}")
+            else:
+                scope += sorted(self.plan(target))
+        # With the PRs it waits to take on, which its list may not have: an ended run's, say.
+        scope += [s for s, info in self.list.items() if info["state"] == "in-progress" and self.covers(s)]
+        why = self.unstarted(scope, released=released)
+        for slug in released:
+            waiting_on = [target for target, info in self.run["targets"].items()
+                          if not info["reached"] and target in self.list and slug in self.plan(target)]
+            if waiting_on and all(self.run["targets"][target]["paused"] for target in waiting_on):
+                # Nothing of a paused target's plan is picked, whatever else holds it. A target's own pause is in `holds`.
+                holds[slug] += [f"target {target}, which waits on it, is paused" for target in waiting_on if target != slug]
+            else:
+                holds[slug] += why[slug]
+            holds[slug].append(self.retake_line(slug, self.run["tasks"][slug], "that clears" if len(holds[slug]) > 1 else "it is ready"))
+        return holds | {s: r for s, r in why.items() if s in self.list and s not in holds}
+
+    def alert_blocked(self, holds):
+        """A run that nothing of its own can move stays, as its tasks may start once what holds them moves, and tells the
+        session watching it through a blocking notice: once it is blocked, and again after every BLOCKED_ALERT_SECONDS
+        with nothing moving, so a task that will never start doesn't keep it going unseen."""
+        now, blocked = self.clock(), self.run.get("blocked")
+        if blocked and now - blocked["alerted"] < BLOCKED_ALERT_SECONDS:
+            blocked["holds"] = holds
+            return
+        since = blocked["since"] if blocked else now
+        head = (f"still blocked, nothing moved for {round((now - since) / 60)} min" if blocked else
+                "blocked: none of its tasks can start or move; the run waits for what holds them and says so again "
+                f"after {BLOCKED_ALERT_SECONDS // 60} min with nothing moving")
+        self.notice(head + ":\n" + "\n".join(f"  {s}: {'; '.join(r)}" for s, r in holds.items()), blocking=True)
+        self.run["blocked"] = {"since": since, "alerted": now, "holds": holds}
+        self.write_status()  # the pass wrote it before it knew
+
+    def moving(self):
+        if self.run.get("blocked"):
+            self.run["blocked"] = None
+            self.write_status()  # the pass wrote it before it knew
+        return False
+
+    def end(self, how):
+        self.run["blocked"] = None
+        if self.list:  # empty when a resumed run stops before it could read main
+            # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The
+            # PRs it waited to take on are in it too.
+            with contextlib.suppress(Error):
+                self.run["never_started"] = self.unstarted((self.run["allowed"] or []) + [s for s in self.run.get("take_on", [])
+                                                                                        if s not in self.run["targets"]], ending=True)
+        self.run["finished"] = {"at": self.clock(), "how": how}
+        escalations = []
+        with contextlib.suppress(Error):
+            escalations = format_escalations(ops.escalations(self.data().files))
+        status = self.status()
+        self.store.write_text("report.md", report(status, escalations[:1]))
+        self.store.write("status.json", status)
+        self.save()
+        self.vcs.worktree_remove(self.orch)
+        never = len(status["never_started"])
+        self.notifier.ping(f"run {how}: {sum(1 for d in status['done'] if d['state'] == 'merged')} merged, {len(status['held'])} held"
+                           + (f", {never} never started" if never else ""))
+        return True
+
+    def loop(self):
+        while True:
+            if self.tick():
+                return
+            deadline = self.clock() + REFRESH_SECONDS
+            stamp = self.store.mtime("control.json")
+            while self.clock() < deadline:
+                self.sleep(POLL_SECONDS)
+                ended = [t for _, t in self.tasks() if t["agent"] and not self.runner.alive(t["agent"]["pid"])]
+                if ended or self.store.mtime("control.json") != stamp:
+                    break
+
+
+def report(status, escalations):
+    lines = ["# Orchestrated run", ""]
+    lines += ["| Task | PR | Risk | State | Notes |", "|---|---|---|---|---|"]
+    for d in status["done"]:
+        lines.append(f"| {d['slug']} | {d['pr'] and '#' + str(d['pr']) or ''} | {d['risk'] or ''} | {d['state']}: {d['reason']} | {'; '.join(d['report'])} |")
+    for h in status["held"]:
+        lines.append(f"| {h['slug']} | #{h['pr']} | {h['risk'] or ''} | held on {h['question']} | {'; '.join(h['report'])} |")
+    for f in status["in_flight"]:
+        lines.append(f"| {f['slug']} | {f['pr'] and '#' + str(f['pr']) or ''} | {f['risk'] or ''} | in flight: {f['step']} | {'; '.join(f['report'])} |")
+    proposed = [line for d in status["done"] if d["state"] == "merged" for line in d["report"] if line.startswith("proposed=")]
+    if proposed:
+        lines += ["", "## Decisions awaiting acceptance", *[f"- {p.split('=', 1)[1]}" for p in proposed]]
+    yours = [d for d in status["done"] if d["state"] == "user" and d.get("user_review")]
+    if yours:
+        lines += ["", "## Left for your review", *[f"- {d['slug']}: {d['user_review']}" for d in yours]]
+    skipped = [q for q in status["queue"] if q["waits"].startswith("needs")]
+    if skipped:
+        lines += ["", "## Skipped for their needs", *[f"- {q['slug']}: {q['waits']}" for q in skipped]]
+    if status.get("never_started"):
+        lines += ["", "## Never started", *[f"- {s}: {'; '.join(reasons)}" for s, reasons in status["never_started"].items()]]
+    if status.get("new_on_main"):
+        lines += ["", "## New on main since the run started"]
+        if status.get("add_new_on_main"):
+            lines += [f"`{status['add_new_on_main']}` takes them in.", ""]
+        lines += [f"- {s}" for s in status["new_on_main"]]
+    for target, info in status["targets"].items():
+        state = ("reached" if info["reached"] else f"paused, it {info['paused']}" if isinstance(info["paused"], str) else "paused" if info["paused"]
+                 else f"not reached, it {info['outside']['text']}" if info.get("outside") else "not reached")
+        holding = [f"{q['slug']} ({q['waits']})" for q in status["queue"] if q["target"] == target and q["waits"] != "next free slot"]
+        lines += ["", f"Target {target}: {state}." + (f" Held up by: {'; '.join(holding)}." if holding and not info["reached"] else "")]
+    if escalations:
+        lines += ["", f"Escalations: {escalations[0]}"]
+    if status["blocking_questions"]:
+        lines += ["", "## Questions holding up work"]
+        lines += [f"- {b['slug']}: {b['title']} (blocks {', '.join(b['blocks'])}; {b['downstream']} tasks behind)" for b in status["blocking_questions"]]
+    if status["raised_questions"]:
+        lines += ["", "## Questions raised during the run"]
+        lines += [f"- {q['slug']}: {q['title']} (blocks {', '.join(q['blocks']) or 'nothing'})" for q in status["raised_questions"]]
+    return "\n".join(lines) + "\n"
+
+RUN_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def is_going(state):
+    return not state.get("finished") and alive(state.get("pid"))
+
+
+def run_having(runs, slug, but=None):
+    """The run on this machine, other than `but`, with the newest record of the task (`had_since`): (name, state, its task,
+    whether it is going); None when none has it or that run let it go (merged, left to the user). A run that took a PR
+    over is newer than the run it took it from, which never learns of that and still lists the task as it held it, even
+    while it is going. A run started again keeps a PR it left in `left` until it takes it on. A run that gave the task up
+    as taken by another doesn't count: its state may be saved after the one that took it. `runs`: `Store.sibling_runs`'."""
+    newest = newest_record(runs, slug, but)
+    return newest if newest and not newest[2].get("final") else None
+
+
+def newest_record(runs, slug, but=None):
+    """`run_having`'s pick, also when that run let the task go."""
+    found = []
+    for i, (name, state) in enumerate(runs):
+        if name == but and name is not None:
+            continue
+        t = (state.get("tasks") or {}).get(slug)
+        if not t and slug in (state.get("take_on") or []):
+            t = (state.get("left") or {}).get(slug)
+        if not t:
+            t = (state.get("earlier") or {}).get(slug)  # let go by the run's earlier start, as its state had it before the restart
+        if not t or (t.get("final") or {}).get("state") == "taken":
+            continue
+        going = is_going(state) and not t.get("final")
+        found.append(((had_since(t), going, i), (name, state, t, going)))
+    return max(found, key=lambda f: f[0])[1] if found else None
+
+
+def resume_hint(base, name, state):
+    if name:
+        return f"`sdd orchestrate start --detach --run {name}` resumes it"
+    settings = state.get("settings") or {}
+    new = free_name(base, (settings.get("targets") or settings.get("slugs") or ["all"])[0])
+    files = " ".join(sorted(n for n in os.listdir(base) if n == "agents" or os.path.isfile(os.path.join(base, n))))
+    return (f"its state is directly in {base}, from before runs had names: `cd {base} && mkdir {new} && mv {files} {new}/`, "
+            f"then `sdd orchestrate start --detach --run {new}` resumes it")
+
+
+
+def free_name(base, stem):
+    taken = set(os.listdir(base)) if os.path.isdir(base) else set()
+    name, n = stem, 2
+    while name in taken:
+        name, n = f"{stem}-{n}", n + 1
+    return name
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def no_single_pr(prs):
+    return f"it has several open PRs (#{', #'.join(prs)})" if prs else "it has no open PR"
+
+
+def describe_holder(holder):
+    """A lock's `<host>:<run>` as words."""
+    host_name, _, run_name = holder.rpartition(":")
+    return f"run {run_name} on {host_name}" if run_name else "another run"
+
+
+def run_id(name):
+    """How a lock and a claim name a run: `<host>:<run>`."""
+    return f"{socket.gethostname()}:{name}"
+
+
+def claim_run(claimed):
+    """The `<host>:<run>` a task's `claimed:` stamp names (`sdd start` run by a run's agent), or None."""
+    m = re.search(r" run=(\S+)$", claimed or "")
+    return m.group(1) if m else None
+
+
+
+NO_STATE = "no state on this machine"
+FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "dropped it", "taken": "gave it up to another run"}
+
+
+def claim_verdict(runs, slug, holder):
+    """Whether anyone works on a task in progress that the run `holder` (`<host>:<run>`, None for no run) has, from that run's
+    state on this machine (`runs`, `Store.sibling_runs`'): (verdict, why, the question that run holds the task on). A report for whoever reads it: who takes
+    a task on is still decided by its lock and its claim (adr: 2026-11-25-runs-share-a-repo-through-git). A fourth value says
+    the run left the task to the user."""
+    if not holder:
+        return "outside a run", "claimed outside a run", None, False
+    host_name, _, name = holder.rpartition(":")
+    if host_name != socket.gethostname():
+        return "unknown", "can't check from here", None, False
+    state = dict(runs).get(name) if RUN_NAME_RE.match(name) else None
+    t =((state or {}).get("tasks") or {}).get(slug)
+    left = slug in ((state or {}).get("left") or {}) or slug in ((state or {}).get("take_on") or [])
+    # The run started again since: its earlier start's record says what became of the task.
+    earlier = None if t is not None or left else ((state or {}).get("earlier") or {}).get(slug)
+    if t is None and not left and earlier is None:
+        return "orphaned", NO_STATE, None, False
+    record = earlier if earlier is not None else t or {}
+    held = record.get("held")
+    final = record.get("final")
+    did = FINAL_WORDS.get(final.get("state"), "let it go") if final else None
+    yours = bool(final) and final.get("state") == "user"
+    who = "its earlier start " if earlier else ""
+    # What the run did with the task outlives the run: a PR it left to the user waits on them after it ended too.
+    after = f", after {who or 'it '}{did}" if did else ""
+    if state.get("finished"):
+        return "orphaned", "ended" + after, held, yours
+    if not alive(state.get("pid")):
+        return "orphaned", "driver not running" + after, held, yours
+    if t is None and earlier is None:
+        return "orphaned", "going, and takes its PR on once nothing holds it", None, False
+    if did:
+        return "orphaned", f"going, but {who}{did}", None, yours
+    if held:
+        return "orphaned", f"going, but holds it on question {held}", held, False
+    return "running", "running", None, False
+
+
+def left_unfinished(state, named=()):
+    """The tasks an ended run left unfinished, by slug, with its record of each: held or in flight at its end, or
+    waiting to be taken on (`take_on`), with the record of the earlier start that left it. With them, those it left to
+    the user that the new start names (`named`), its earlier starts' included, as records still in flight: the PR is the
+    run's again (`Driver.start` checks its claim and lock)."""
+    tasks, earlier = state.get("tasks") or {}, state.get("left") or {}
+    left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
+    left.update({s: t for s, t in tasks.items() if not t.get("final")})
+    gone = {**(state.get("earlier") or {}), **tasks}
+    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") == "user"})
+    return left
+
+
+def let_go(state):
+    """An ended run's records of the tasks it dropped or left to the user, by slug, with its earlier starts': whoever takes
+    such a PR on later needs what no agent applied (`Driver.unapplied`), and the run started again replaces the state that has it."""
+    tasks = state.get("tasks") or {}
+    return {**{s: t for s, t in (state.get("let_go") or {}).items() if s not in tasks},
+            **{s: t for s, t in tasks.items() if (t.get("final") or {}).get("state") in ("dropped", "user")}}
+
+
+def earlier_starts(state):
+    """The tasks an ended run let go (left to the user, dropped, merged, taken), with its record of each, and those its
+    own earlier starts let go: a start that replaces the run's state keeps what the run did with each."""
+    gone = dict(state.get("earlier") or {})
+    gone.update({s: t for s, t in (state.get("tasks") or {}).items() if t.get("final")})
+    return gone
+
+
+def had_since(task):
+    """When a run's record of a task began: it took the PR on, or started the task. 0 for no record (an added task)."""
+    return task.get("taken_at") or task.get("started") or 0
+
+
+def every_task(state):
+    """Whether the run was started over every task: neither tasks nor targets named."""
+    settings = state.get("settings")
+    return bool(settings) and not settings.get("slugs") and not state.get("targets") and state.get("allowed") is not None
+
+
+def left_by_ended_run(runs, slug, but=None):
+    """The run on this machine that left the task in progress when it ended or its driver stopped, as `run_having`
+    gives it; a task whose run is dead belongs to no run."""
+    found = run_having(runs, slug, but)
+    return found if found and not found[3] else None
+
+
+WAIT_ENDED, WAIT_NEEDS_YOU, WAIT_DRIVER_GONE = 0, 3, 4
+STARTING_SECONDS = 60  # a detached start leaves the run without a pid until its child resumes it
+
+
+def watch(store, since, sleep=time.sleep, clock=time.time, is_alive=alive):
+    """Waits until the run needs someone: a blocking notice after `since`, the run's end, or its driver gone
+    without ending it. Without `since`, from now, but for the last alert of a run blocked now: one blocked from its start
+    alerts seconds after it, before a session that reports the start gets to `wait`. Returns (exit code, lines to print),
+    the lines ending with what to run next."""
+    name = store.name
+    without_pid = None
+    if since is None:
+        blocked = (store.read("run.json") or {}).get("blocked")
+        since = blocked["alerted"] - 0.001 if blocked else clock()
+    while True:
+        run = store.read("run.json") or {}
+        notices = [n for n in run.get("notices", []) if n.get("blocking") and n["at"] > since]
+        lines = [f"- {describe_notice(run, n)}" for n in notices]
+        last = max([since] + [n["at"] for n in run.get("notices", [])])
+        rearm = f"next: sdd orchestrate wait --run {name} --since {last}"
+        if run.get("finished"):
+            return WAIT_ENDED, [f"run {name} {run['finished']['how']}", *lines, f"report: sdd orchestrate report --run {name}"]
+        if notices:
+            return WAIT_NEEDS_YOU, [f"run {name} needs you:", *lines, rearm]
+        pid = run.get("pid")
+        if pid is None:
+            without_pid = clock() if without_pid is None else without_pid
+            gone = clock() - without_pid > STARTING_SECONDS
+        else:
+            without_pid, gone = None, not is_alive(pid)
+        # The driver writes the run's end before it exits: read once more, so an ending isn't taken for a crash.
+        if gone and not (store.read("run.json") or {}).get("finished"):
+            log, text = os.path.join(store.dir, "driver.log"), store.read_text("driver.log")
+            tail = text.splitlines()[-20:] if text is not None else ["(no driver.log)"]
+            return WAIT_DRIVER_GONE, [f"run {name}: its driver isn't running and the run didn't end. Last lines of {log}:",
+                                      *[f"  {t}" for t in tail], f"resume: sdd orchestrate start --detach --run {name}", rearm]
+        if not gone:
+            sleep(POLL_SECONDS)
+
+
+def describe_notice(run, n):
+    t = run.get("tasks", {}).get(n.get("slug") or "", {})
+    pr = t.get("pr")
+    return n["text"] + (f" (PR #{pr})" if pr and f"#{pr}" not in n["text"] else "")
+
+
