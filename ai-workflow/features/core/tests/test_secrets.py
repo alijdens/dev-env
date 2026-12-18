@@ -831,9 +831,10 @@ class TestRedact:
 
     def test_files_the_person_named_are_read_before_the_repositorys_own(self, run, tmp_path):
         # Five files just under 1 MiB use up the 4 MiB budget; the person's own file must not be what's dropped.
-        filler = "X=1\n" * 250_000
+        # Long comment lines: the budget counts bytes, while parsing time grows with the lines.
+        filler = ("#" * 999 + "\n") * 1000
         for i in range(5):
-            write(tmp_path, f".env.{i}", filler[:1_000_000])
+            write(tmp_path, f".env.{i}", filler)
         write(tmp_path, "mine.env", "MY_TOKEN=mine-value-0123456789\n")
         text = "mine-value-0123456789"
         assert run("redact", env={"SECRETS_REDACT_FILES": str(tmp_path / "mine.env")}, stdin=text).stdout == "[REDACTED:MY_TOKEN]"
