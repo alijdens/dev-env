@@ -233,14 +233,21 @@ class ClaudeRunner:
     @staticmethod
     def result(log):
         """The final message of a stream-json log, or None when the session ended without one."""
-        text = None
         with contextlib.suppress(FileNotFoundError), open(log) as f:
-            for line in f:
-                with contextlib.suppress(ValueError):
-                    event = json.loads(line)
-                    if isinstance(event, dict) and event.get("type") == "result":
-                        text = event.get("result")
-        return text
+            return final_result(f.read())
+        return None
+
+
+def final_result(stream):
+    """As `ClaudeRunner.result`, of the log's text."""
+    text = None
+    # Not `splitlines`: it also splits on U+2028 and others that JSON leaves unescaped inside a string.
+    for line in (stream or "").split("\n"):
+        with contextlib.suppress(ValueError):
+            event = json.loads(line)
+            if isinstance(event, dict) and event.get("type") == "result":
+                text = event.get("result")
+    return text
 
 
 class Notifier:
@@ -1267,7 +1274,6 @@ class Driver:
         """Who has a task that is in progress outside this run, and how it goes on; blocking when only the
         user can get it going again. `ending`: for the report of this run's end. `cant`: why this run couldn't take
         on what a run here left (`out_of_reach`), from a caller that checked."""
-        base = os.path.dirname(self.store.dir)
         found = self.holder(slug)
         if not found:
             # The run the lock or the claim names, said only as far as this machine can know it: a run with no state here
@@ -1293,7 +1299,7 @@ class Driver:
             return {"text": f"was left in progress by {where}, {ended}: this run can't take its PR on: {cant}", "blocking": True}
         covered = self.covers(slug)
         if not covered and not state.get("finished"):
-            return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(base, name, state)}", "blocking": True}
+            return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(self.store.runs(), name, state)}", "blocking": True}
         # A task whose run is dead belongs to no run: the next run that covers it takes its PR on.
         q = self.waits_on(slug, found)
         when = f" once question {q} is answered" if q else ""
@@ -2852,19 +2858,19 @@ def newest_record(runs, slug, but=None):
     return max(found, key=lambda f: f[0])[1] if found else None
 
 
-def resume_hint(base, name, state):
+def resume_hint(runs, name, state):
     if name:
         return f"`sdd orchestrate start --detach --run {name}` resumes it"
     settings = state.get("settings") or {}
-    new = free_name(base, (settings.get("targets") or settings.get("slugs") or ["all"])[0])
-    files = " ".join(sorted(n for n in os.listdir(base) if n == "agents" or os.path.isfile(os.path.join(base, n))))
-    return (f"its state is directly in {base}, from before runs had names: `cd {base} && mkdir {new} && mv {files} {new}/`, "
+    new = free_name(runs, (settings.get("targets") or settings.get("slugs") or ["all"])[0])
+    files = " ".join(n for n, is_dir in runs.entries() if n == "agents" or not is_dir)
+    return (f"its state is directly in {runs.base}, from before runs had names: `cd {runs.base} && mkdir {new} && mv {files} {new}/`, "
             f"then `sdd orchestrate start --detach --run {new}` resumes it")
 
 
 
-def free_name(base, stem):
-    taken = set(os.listdir(base)) if os.path.isdir(base) else set()
+def free_name(runs, stem):
+    taken = {n for n, _ in runs.entries()}
     name, n = stem, 2
     while name in taken:
         name, n = f"{stem}-{n}", n + 1

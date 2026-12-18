@@ -47,8 +47,13 @@ class Vcs(Protocol):
     def is_dir(self, path) -> bool: ...
     def read_file(self, path, rev=None) -> str:
         """Raises FileNotFoundError when it isn't there."""
-    def list_files(self, *prefixes, rev=None) -> list[str]:
-        """The files under each prefix, recursively, named from the prefix as given. One that isn't there has none."""
+    def read_bytes(self, path) -> bytes:
+        """The working tree's file as it is, for one that may not be text."""
+    def file_size(self, path) -> int:
+        """In bytes. Raises FileNotFoundError when it isn't there."""
+    def list_files(self, *prefixes, rev=None, hidden=True) -> list[str]:
+        """The files under each prefix, recursively, named from the prefix as given. One that isn't there has none.
+        Without `hidden`, a working tree's directories under a prefix whose names start with a dot aren't entered."""
     def batch_read_blobs(self, rev, paths) -> dict[str, str]:
         """The text of each of `paths` that `rev` has, in one call and without a worktree."""
     def write_file(self, path, text) -> None:
@@ -219,7 +224,14 @@ class GitVcs:
         with open(self._at(path)) as f:
             return f.read()
 
-    def list_files(self, *prefixes, rev=None):
+    def read_bytes(self, path):
+        with open(self._at(path), "rb") as f:
+            return f.read()
+
+    def file_size(self, path):
+        return os.path.getsize(self._at(path))
+
+    def list_files(self, *prefixes, rev=None, hidden=True):
         if rev is not None:
             return [p for p in self._git("ls-tree", "-r", "-z", "--name-only", rev, "--", *prefixes).split("\0") if p]
         found = []
@@ -227,7 +239,7 @@ class GitVcs:
             if os.path.isfile(self._at(prefix)):
                 found.append(prefix)
             for top, dirs, files in os.walk(self._at(prefix)):
-                dirs.sort()
+                dirs[:] = sorted(d for d in dirs if hidden or not d.startswith("."))
                 under = os.path.normpath(os.path.join(prefix, os.path.relpath(top, self._at(prefix))))
                 found += [os.path.join(under, f) for f in sorted(files)]
         return found
@@ -630,6 +642,10 @@ class Store(Protocol):
         """At once: a reader never sees half of it."""
     def read_text(self, name) -> "str | None": ...
     def write_text(self, name, text) -> None: ...
+    def remove(self, name) -> None:
+        """No file is no failure."""
+    def drop(self) -> None:
+        """Deletes all the run keeps: a start that failed leaves no run behind."""
     def mtime(self, name) -> "float | None":
         """When the file last changed, None when there is none."""
     def control(self) -> dict: ...
@@ -642,6 +658,48 @@ class Store(Protocol):
     def sibling_runs(self) -> "list[tuple[str | None, dict]]":
         """(name, `run.json` data) of each run of the repo, this one included, the one started or resumed last at the end.
         A run from before runs had names has None for one."""
+    def runs(self) -> "Runs":
+        """The repo's runs, this one's among them."""
+
+
+@runtime_checkable
+class Runs(Protocol):
+    """The repo's runs, each with its `Store` under its name in `base`. A run from before runs had names keeps its state
+    directly in `base`."""
+
+    base: str
+
+    def store(self, name) -> Store:
+        """The run `name`'s, made if need be; `name` None for the one from before runs had names."""
+    def names(self) -> list[str]:
+        """The runs with state, the one started or resumed last at the end."""
+    def states(self) -> "list[tuple[str | None, dict]]":
+        """As `Store.sibling_runs`."""
+    def entries(self) -> "list[tuple[str, bool]]":
+        """(name, whether it is a directory) of what `base` holds, by name: what a new run's name keeps clear of, and the
+        files of a run from before runs had names."""
+
+
+class FileRuns:
+    """The runs under a directory, `<git-common-dir>/sdd-orchestrate`."""
+
+    def __init__(self, base):
+        self.base = base
+
+    def store(self, name):
+        return FileStore(os.path.join(self.base, name) if name else self.base)
+
+    def names(self):
+        return run_names(self.base)
+
+    def states(self):
+        return run_states(self.base)
+
+    def entries(self):
+        try:
+            return [(n, os.path.isdir(os.path.join(self.base, n))) for n in sorted(os.listdir(self.base))]
+        except FileNotFoundError:
+            return []
 
 
 class FileStore:
@@ -686,6 +744,13 @@ class FileStore:
         with open(self.file(name), "w") as f:
             f.write(text)
 
+    def remove(self, name):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.file(name))
+
+    def drop(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
     def mtime(self, name):
         try:
             return os.path.getmtime(self.file(name))
@@ -712,7 +777,10 @@ class FileStore:
             return None
 
     def sibling_runs(self):
-        return run_states(os.path.dirname(self.dir.rstrip(os.sep)))
+        return self.runs().states()
+
+    def runs(self):
+        return FileRuns(os.path.dirname(self.dir.rstrip(os.sep)))
 
 
 def run_names(base):

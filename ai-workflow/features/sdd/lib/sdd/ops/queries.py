@@ -246,7 +246,7 @@ def citations(vcs, paths, skip=None):
             raise Error(f"no such file or directory: {path}")
         top = os.path.normpath(os.path.join(vcs.path, path))
         repo = try_toplevel(vcs.for_path(top if vcs.is_dir(top) else os.path.dirname(top)))
-        hits = grep_citations(vcs.for_path(repo), top, skip) if repo else walk_citations(top, skip)
+        hits = grep_citations(vcs.for_path(repo), top, skip) if repo else walk_citations(vcs, top, skip)
         for path, lineno, text in hits:
             out += [(m.group(1), m.group(2), path, lineno) for m in CITE_RE.finditer(text)]
     return out
@@ -262,21 +262,16 @@ def grep_citations(repo, top, skip):
             for path, lineno, line in repo.grep(r"(adr|rule):[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}-", *spec)]
 
 
-def walk_citations(top, skip):
-    """Outside a repo: every non-hidden text file under `top`."""
-    files = [top] if os.path.isfile(top) else []
-    for d, dirs, names in os.walk(top):
-        dirs[:] = [x for x in dirs if not x.startswith(".")]
-        files += [os.path.join(d, n) for n in names]
+def walk_citations(vcs, top, skip):
+    """Outside a repo: every text file under `top` that no hidden directory holds."""
     hits = []
-    for path in files:
+    for path in vcs.list_files(top, hidden=False):
         if skip and os.path.abspath(path).startswith(skip + os.sep):
             continue
         try:
-            if os.path.getsize(path) > CITE_MAX_BYTES:
+            if vcs.file_size(path) > CITE_MAX_BYTES:
                 continue
-            with open(path, "rb") as f:
-                data = f.read()
+            data = vcs.read_bytes(path)
         except OSError:
             continue
         if b"\0" in data[:8192]:
