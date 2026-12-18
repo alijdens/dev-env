@@ -2507,6 +2507,14 @@ def test_blockers_main_reads_git_objects_without_a_worktree(shared):
     assert [(r["slug"], r["title"], r["blocks"]) for r in on_main["blockers"]] == [("r", "R?", ["c"]), ("q", "Ünïcode?", ["b"])]
 
 
+def test_blockers_main_reads_only_tasks_and_questions(shared):
+    (shared / "docs/specs").mkdir(exist_ok=True)
+    (shared / "docs/specs/latin1.md").write_bytes("Caf\xe9\n".encode("latin-1"))
+    commit_all(shared, "spec")
+    git("push", "-q", "origin", "main", cwd=shared)
+    assert run("blockers", "--main", cwd=shared).stdout == "no question alone blocks a task (0 open)\n"
+
+
 def test_main_flag_reads_the_remote_branch_for_read_only_commands(shared, repo, tmp_path):
     run("new", "c", "--title", "C", cwd=shared)
     assert "c\ttodo" in run("ready", cwd=shared).stdout

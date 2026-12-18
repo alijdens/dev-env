@@ -2533,7 +2533,7 @@ def run_command(args):
     if proj.mode == "local":
         raise Error("local mode: the data isn't shared, there is no main to read")
     if args.fn is cmd_blockers:
-        return cmd_blockers(args, RevProject(proj, latest_main(proj.repo)))
+        return cmd_blockers(args, RevProject(proj, latest_main(proj.repo), dirs=("tasks", "questions")))
 
     def on_main_root(p):
         args.dir = p.root

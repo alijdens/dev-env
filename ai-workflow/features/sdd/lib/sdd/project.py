@@ -575,11 +575,13 @@ class TextFiles(DataFiles):
 
 class RevProject(TextFiles):
     """A data root as the commit `rev` has it, read from git's objects in two calls instead of from a worktree: the
-    sdd-decisions plugin runs `sdd blockers --main`, which needs nothing else, every minute."""
+    sdd-decisions plugin runs `sdd blockers --main`, which needs nothing else, every minute. `dirs` limits it to those
+    of `DIRS`, so a file of a kind the caller never reads can't fail it."""
 
-    def __init__(self, proj, rev):
+    def __init__(self, proj, rev, dirs=None):
         rel, repo = proj.rel, proj.repo
-        tops = [os.path.normpath(os.path.join(rel, x)) for x in (*(doc for doc, *_ in PROJECT_DOCS.values()), *self.DIRS)]
+        tops = [os.path.normpath(os.path.join(rel, x))
+                for x in (dirs or (*(doc for doc, *_ in PROJECT_DOCS.values()), *self.DIRS))]
         paths = [p for p in repo.list_files(*tops, rev=rev) if p.endswith(".md")]
         super().__init__(proj.root, proj.mode, {os.path.join(proj.root, os.path.relpath(p, rel)): text
                                                 for p, text in repo.batch_read_blobs(rev, paths).items()})
