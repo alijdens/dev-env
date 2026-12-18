@@ -4360,6 +4360,7 @@ def test_a_raised_concurrency_is_applied_at_the_next_pass_without_a_refresh_and_
     refreshed = d.last_refresh
 
     concurrency(d, 2)
+    world.clock.t += 1  # so that a refresh in this pass would change `last_refresh`
     d.tick()
     assert [s for s, _ in d.tasks()] == ["a", "b"]
     assert d.last_refresh == refreshed
