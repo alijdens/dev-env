@@ -5,6 +5,7 @@ after: [sdd-fake-vcs-and-contract-tests]
 arch: [2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
 spec: [sdd-library-and-dst]
+claimed: 2026-12-18T10:28:48-03:00 axel.lijdens@gmail.com 61f66d run=axel-Precision-5570:orchestrate-dst-harness
 ---
 
 ## Goal
