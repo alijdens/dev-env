@@ -492,11 +492,15 @@ class Driver:
         return self.branch
 
     def data_rel(self):
-        """The data root relative to the repo, or None when it lives elsewhere (a separate data repo, local mode). Read
-        from the orchestrator's worktree once, the first time a step needs it."""
+        """The data root relative to the repo, "" when it is the repo's top, or None when it lives elsewhere (a separate
+        data repo, local mode), so test it with `is None` and join paths to it with `os.path.join`. Read from the
+        orchestrator's worktree once, the first time a step needs it."""
         if self.rel is None:
             root, top = os.path.realpath(self.project().root), os.path.realpath(self.orch)
-            self.rel = (os.path.relpath(root, top),) if root.startswith(top + os.sep) else (None,)
+            if root == top:
+                self.rel = ("",)
+            else:
+                self.rel = (os.path.relpath(root, top),) if root.startswith(top + os.sep) else (None,)
         return self.rel[0]
 
     def covers(self, slug):
@@ -1131,14 +1135,14 @@ class Driver:
         new = orch.rev_parse(f"{REMOTE}/{self.default_branch()}")
         changed = []
         rel = self.data_rel()
-        if new != old and rel:
+        if new != old and rel is not None:
             # Modified only: a claim adds the task's file to in-progress, which isn't a change to the task.
-            changed = orch.diff_names(old, new, f"{rel}/tasks/in-progress/", f"{rel}/specs/", modified=True)
+            changed = orch.diff_names(old, new, os.path.join(rel, "tasks/in-progress/"), os.path.join(rel, "specs/"), modified=True)
         orch.reset_hard(new)
-        if rel:
+        if rel is not None:
             # A question copied here for a hold (`ship_question`) by a driver that died shipping it: untracked, it would read
             # as open for good, and go out with the next hold.
-            orch.clean(f"{rel}/questions")
+            orch.clean(os.path.join(rel, "questions"))
         self.run["main_seen"] = new
         self.load_data()
         self.apply_control()
@@ -1196,7 +1200,7 @@ class Driver:
         if unmet and t["seen_in_progress"]:
             self.drop(slug, f"it gained unfinished prerequisites on main ({', '.join(unmet)}): that is re-planning")
             return
-        mine = {f"{rel}/tasks/in-progress/{slug}.md"} | {f"{rel}/specs/{s}.md" for s in info["spec"]}
+        mine = {os.path.join(rel, "tasks/in-progress", f"{slug}.md")} | {os.path.join(rel, "specs", f"{s}.md") for s in info["spec"]}
         # Whether the branch has a change is known only once the worker has pushed it: `forward_changes` decides at dispatch.
         changes = t.setdefault("changed_on_main", {})
         for path in mine & set(changed):
@@ -1914,7 +1918,7 @@ class Driver:
         decisions band shows it, and the slot is freed."""
         t["holding"] = q  # until it is held: a step that fails on the way runs the hold again, never the PR on without it
         rel = self.data_rel()
-        if rel:
+        if rel is not None:
             self.ship_question(slug, t, q, rel)
         t["holding"] = None
         t["held"], t["held_since"] = q, self.clock()
@@ -1934,7 +1938,8 @@ class Driver:
         quietly(orch.delete_remote_branch, REMOTE, branch)
         # An earlier hold's copy stays until the next refresh, and would go out again, answered on main since or not.
         orch.reset_hard()
-        orch.clean(f"{rel}/questions")
+        # `sdd ship` takes every change under the data root, which may be the whole worktree, where an agent may have run.
+        orch.clean(rel or ".")
         orch.copy_file(src, dst)
         try:
             proj = self.project()
@@ -1944,7 +1949,7 @@ class Driver:
         except Failure:
             # The copy would go out with another task's question, or outlive its answer on main.
             orch.reset_hard()
-            orch.clean(f"{rel}/questions")
+            orch.clean(os.path.join(rel, "questions"))
             self.fetch(self.orch)
             if not self.question_landed(t, q, rel):
                 raise
@@ -1954,9 +1959,9 @@ class Driver:
         """Whether the main last fetched has the question as the PR asks it, or answered already."""
         orch, main = self.at(self.orch), f"{REMOTE}/{self.default_branch()}"
         try:
-            on_main = orch.read_file(f"{rel}/questions/open/{q}.md", rev=main)
+            on_main = orch.read_file(os.path.join(rel, "questions/open", f"{q}.md"), rev=main)
         except FileNotFoundError:
-            return orch.cat_file_exists(f"{main}:{rel}/questions/answered/{q}.md")
+            return orch.cat_file_exists(f"{main}:{os.path.join(rel, 'questions/answered', f'{q}.md')}")
         src = os.path.join(t["worktree"], rel, "questions", "open", f"{q}.md")
         return not orch.exists(src) or orch.read_file(src) == on_main
 
@@ -1965,7 +1970,7 @@ class Driver:
         failure. Returns whether it did."""
         q = t.get("holding")
         rel = self.data_rel() if q else None
-        if not rel:
+        if rel is None:
             return False
         self.fetch(self.orch)
         if not self.question_landed(t, q, rel):
@@ -2110,7 +2115,7 @@ class Driver:
         rel = self.data_rel()
         info = self.list.get(slug)
         unseen = False
-        if rel:
+        if rel is not None:
             claimed, sha = self.claimed_on_main(slug, rel)
         else:
             tasks = plain(ops.list_tasks(self.main_files()))
@@ -2281,25 +2286,26 @@ class Driver:
         command that shows how; None when nothing did, or the drop's main isn't known."""
         since, rel = (old.get("dropped_on") or {}).get("main"), self.data_rel()
         now = self.run["main_seen"]
-        if not since or not rel or since == now:
+        if not since or rel is None or since == now:
             return None
 
         orch = self.at(self.orch)
+        tasks, specs = os.path.join(rel, "tasks"), os.path.join(rel, "specs")
 
         def task_text(rev):
-            files = quietly(orch.list_files, f"{rel}/tasks/", rev=rev, default=[])
+            files = quietly(orch.list_files, f"{tasks}/", rev=rev, default=[])
             path = next((f for f in files if os.path.basename(f) == f"{slug}.md"), None)
             text = quietly(orch.read_file, path, rev=rev, default="", failing=FileNotFoundError) if path else ""
             return [line for line in text.splitlines() if not line.startswith("claimed:")]
 
         changed = ["the task file"] if task_text(since) != task_text(now) else []
         for spec in self.list.get(slug, {}).get("spec", []):
-            path = f"{rel}/specs/{spec}.md"
+            path = f"{specs}/{spec}.md"
             if not quietly(orch.diff_quiet, since, now, path, default=True):
                 changed.append(path)
         if not changed:
             return None
-        return f"{', '.join(changed)} (`git diff {since[:12]} {REMOTE}/{self.default_branch()} -- {rel}/tasks {rel}/specs` shows how)"
+        return f"{', '.join(changed)} (`git diff {since[:12]} {REMOTE}/{self.default_branch()} -- {tasks} {specs}` shows how)"
 
     @staticmethod
     def lost_again(t):
@@ -2520,7 +2526,7 @@ class Driver:
         main, orch = self.default_branch(), self.at(self.orch)
         quietly(orch.fetch, REMOTE, main, retry=False)
         sha = orch.rev_parse(f"{REMOTE}/{main}")
-        return orch.cat_file_exists(f"{sha}:{rel}/tasks/in-progress/{slug}.md"), sha
+        return orch.cat_file_exists(f"{sha}:{os.path.join(rel, 'tasks/in-progress', f'{slug}.md')}"), sha
 
     def named(self):
         """The tasks the user named: given at the start, as targets wherever from, or added. Naming a task is the user

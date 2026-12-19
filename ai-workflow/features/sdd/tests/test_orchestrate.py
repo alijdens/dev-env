@@ -241,10 +241,11 @@ class Host:
 class World:
     """A repo with sdd set up, its bare remote, a planner's clone that changes main as other sessions do, the host, and
     the run's agents, clock and pings: on a `Backend`, so in memory as on disk. The DST harness builds one with its own
-    clock and runner."""
+    clock and runner. `data` is the data root in the repo."""
 
-    def __init__(self, backend, clock=None, runner=None):
+    def __init__(self, backend, clock=None, runner=None, data="docs"):
         self.backend = b = backend
+        self.data = data
         self.tmp = b.path()
         remote = b.init(os.path.join(b.root, "remote.git"), bare=True)
         repo = b.init(os.path.join(b.root, "repo"))
@@ -252,7 +253,7 @@ class World:
         self.fake.next_comment = 501
         self.host = b.hosted = Host(self, self.fake)
         self.repo, self.remote, self.planner = self.tmp / "repo", self.tmp / "remote.git", self.tmp / "planner"
-        sdd("init", cwd=self.repo)
+        sdd("init", data, cwd=self.repo)
         repo.commit_all("set up", ".")
         b.add_remote(repo, remote)
         repo.push("origin", "HEAD:refs/heads/main")
@@ -333,7 +334,7 @@ class World:
     def claim_and_branch(self, call):
         """A worker's first half: claims the task on main and branches from main, as `sdd start --branch` does."""
         slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
-        self.on_main(lambda p: (p / f"docs/tasks/todo/{slug}.md").rename(p / f"docs/tasks/in-progress/{slug}.md"), f"claim {slug}")
+        self.on_main(lambda p: (p / f"{self.data}/tasks/todo/{slug}.md").rename(p / f"{self.data}/tasks/in-progress/{slug}.md"), f"claim {slug}")
         branch_off_main(call.cwd, slug)
 
     def ends(self, agent, report):
@@ -351,7 +352,7 @@ class World:
         slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
         wt = self.at(call.cwd)
         (wt / f"{slug}.txt").write_text(f"{slug}\n")
-        (wt / f"docs/tasks/in-progress/{slug}.md").rename(wt / f"docs/tasks/done/2026-01-01/{slug}.md")
+        (wt / f"{self.data}/tasks/in-progress/{slug}.md").rename(wt / f"{self.data}/tasks/done/2026-01-01/{slug}.md")
         commit(wt, f"build {slug}")
         wt.vcs.push("origin", f"HEAD:refs/heads/{slug}")
         url = self.fake.pr_create("main", slug, slug.upper(), "")
@@ -484,11 +485,11 @@ class Ports(cli.Ports):
 
 
 @pytest.fixture
-def world(backend, monkeypatch):
+def world(request, backend, monkeypatch):
     global B
     B = backend
     monkeypatch.setenv("SDD_RETRY_SECONDS", "0")  # two tries a call, which the outages below count on
-    w = World(backend)
+    w = World(backend, data=getattr(request, "param", "docs"))
     monkeypatch.setattr(cli, "PORTS", Ports(w))
     Vcs, deletes = type(vcs(w.repo)), type(vcs(w.repo)).delete_remote_branch
 
@@ -498,6 +499,9 @@ def world(backend, monkeypatch):
 
     monkeypatch.setattr(Vcs, "delete_remote_branch", delete_remote_branch)
     return w
+
+
+under_a_directory_or_at_the_top = pytest.mark.parametrize("world", ["docs", "."], indirect=True)
 
 
 def test_a_task_goes_from_its_worker_through_review_to_merge_and_frees_its_dependent(world):
@@ -1162,7 +1166,8 @@ def test_a_worker_whose_pr_line_names_no_number_has_its_task_dropped_and_the_run
 
 
 def move_on_main(world, slug, src, dst):
-    world.on_main(lambda p: (p / f"docs/tasks/{src}/{slug}.md").rename(p / f"docs/tasks/{dst}/{slug}.md"), f"{slug} to {dst}")
+    world.on_main(lambda p: (p / f"{world.data}/tasks/{src}/{slug}.md").rename(p / f"{world.data}/tasks/{dst}/{slug}.md"),
+                  f"{slug} to {dst}")
 
 
 def stops_for_re_planning(world, slug, leave=None):
@@ -1846,11 +1851,13 @@ def test_uncommitted_work_in_a_reused_worktree_behind_its_pushed_head_waits_once
     ("open", "Its PR #1 is still open on the branch: push to it and report it as pr=, without opening another."),
     ("unread", "It had PR #1, whose state couldn't be read ("),
 ])
+@under_a_directory_or_at_the_top
 def test_a_resumed_attempt_is_told_what_main_changed_of_its_task_since_the_drop_and_what_became_of_its_pr(world, pr_state, line):
     world.plan(("c",))
     head = pushed_branch(world, "c", "earlier work")
     dropped_on = sha(world.planner)
-    world.on_main(lambda p: (p / "docs/tasks/todo/c.md").write_text((p / "docs/tasks/todo/c.md").read_text() + "\nA new criterion.\n"), "re-plan c")
+    task = f"{world.data}/tasks/todo/c.md"
+    world.on_main(lambda p: (p / task).write_text((p / task).read_text() + "\nA new criterion.\n"), "re-plan c")
     world.fake.pr_create("main", "c", "C", "")
     if pr_state == "closed":
         world.fake.close(1)
@@ -1861,7 +1868,8 @@ def test_a_resumed_attempt_is_told_what_main_changed_of_its_task_since_the_drop_
            "kept": {"pr": 1}, "dropped_on": {"main": dropped_on}}
     lines = d.resume_lines("c", head, "refs/sdd/attempts/c/1", old)
     assert "That attempt ended (dropped): checks failed" in lines and "failed=checks: main is broken" in lines and "note=slow" not in lines
-    assert f"Changed on main since then: the task file (`git diff {dropped_on[:12]} origin/main -- docs/tasks docs/specs` shows how)." in lines
+    paths = " ".join(os.path.normpath(f"{world.data}/{x}") for x in ("tasks", "specs"))
+    assert f"Changed on main since then: the task file (`git diff {dropped_on[:12]} origin/main -- {paths}` shows how)." in lines
     assert len([x for x in lines if x.startswith(line)]) == 1
 
 
@@ -2208,8 +2216,8 @@ def ask_q(p, blocks="a", q="q"):
     path.write_text(text)
 
 
-def answer_q(p, q="q"):
-    path = p / f"docs/questions/open/{q}.md"
+def answer_q(p, q="q", data="docs"):
+    path = p / f"{data}/questions/open/{q}.md"
     path.write_text(path.read_text().replace("## Answer\n", "## Answer\n\nPer key.\n"))
     sdd("answer", q, cwd=p)
 
@@ -2237,6 +2245,30 @@ def test_a_held_pr_frees_its_slot_and_a_fix_worker_takes_it_on_once_the_question
     fix = next(c for c in world.runner.calls if c.role == "fix")
     assert "held question q is answered on main" in fix.prompt and "Task a," in fix.prompt
     assert world.final(d) == {"a": "merged", "c": "merged"}
+
+
+@under_a_directory_or_at_the_top
+def test_a_claim_pushed_since_the_last_refresh_is_seen(world):
+    world.plan(("c",))
+    d = world.driver()
+    assert not d.claimed_elsewhere("c")
+    move_on_main(world, "c", "todo", "in-progress")
+    assert d.claimed_elsewhere("c")
+
+
+@under_a_directory_or_at_the_top
+def test_a_hold_ships_the_question_and_nothing_else_the_orchestrators_worktree_holds(world):
+    d = holds_on_its_branch(world)
+    (world.at(d.orch) / "stray.txt").write_text("left by an agent run there\n")
+    d.tick()
+    world.clock.t += 1
+    d.tick()
+    pull(world.planner)
+    assert (world.planner / f"{world.data}/questions/open/q.md").is_file()
+    assert not (world.planner / "stray.txt").exists()
+    world.on_main(lambda p: answer_q(p, data=world.data), "answer q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
 
 
 def hands_back(world, role, extra, before=lambda call: None):
@@ -3842,6 +3874,7 @@ def test_independent_tasks_that_change_one_spec_run_together(world):
     assert set(d.run["tasks"]) == {"a", "b"}
 
 
+@under_a_directory_or_at_the_top
 def test_a_task_changed_on_main_reaches_its_next_fix_worker_but_its_own_claim_does_not(world):
     world.plan(("a",))
     world.runner.behaviours.update(worker=[world.open_pr], review=[world.review(), world.review()], fix=world.fix())
@@ -3851,15 +3884,17 @@ def test_a_task_changed_on_main_reaches_its_next_fix_worker_but_its_own_claim_do
     d.tick()  # the claim reached main: no change to report
     assert world.runner.roles() == ["worker", "review"]
 
+    task = os.path.normpath(f"{world.data}/tasks/in-progress/a.md")
+
     def change(p):
-        path = p / "docs/tasks/in-progress/a.md"
+        path = p / task
         path.write_text(path.read_text() + "\n- Also log it.\n")
 
     world.on_main(change)
     world.clock.t += so.REFRESH_SECONDS + 1
     world.drive(d)
     fix = next(c for c in world.runner.calls if c.role == "fix")
-    assert "task changed on main (docs/tasks/in-progress/a.md): fetch and implement against it" in fix.prompt
+    assert f"task changed on main ({task}): fetch and implement against it" in fix.prompt
 
 
 def change_spec(world, *specs):
