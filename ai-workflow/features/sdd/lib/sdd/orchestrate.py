@@ -1200,7 +1200,7 @@ class Driver:
         if unmet and t["seen_in_progress"]:
             self.drop(slug, f"it gained unfinished prerequisites on main ({', '.join(unmet)}): that is re-planning")
             return
-        mine = {os.path.join(rel, "tasks/in-progress", f"{slug}.md")} | {os.path.join(rel, "specs", f"{s}.md") for s in info["spec"]}
+        mine = set() if rel is None else {os.path.join(rel, "tasks/in-progress", f"{slug}.md")} | {os.path.join(rel, "specs", f"{s}.md") for s in info["spec"]}
         # Whether the branch has a change is known only once the worker has pushed it: `forward_changes` decides at dispatch.
         changes = t.setdefault("changed_on_main", {})
         for path in mine & set(changed):

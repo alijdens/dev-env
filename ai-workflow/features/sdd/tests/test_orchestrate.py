@@ -1342,6 +1342,24 @@ def test_a_task_dropped_right_after_its_claim_is_told_to_be_released_not_added_a
     assert world.runner.roles() == ["worker", "worker"]
 
 
+@pytest.mark.parametrize("data", ["elsewhere", "local"])
+def test_a_refresh_with_a_task_at_work_goes_through_when_the_data_is_outside_the_repo(world, monkeypatch, data):
+    world.plan(("c",))
+    if data == "local":
+        pull(world.repo)
+        for f in (world.repo / "docs").files():
+            vcs(world.repo).copy_file(str(world.repo / "docs" / f), str(world.tmp / "data" / f))
+        vcs(world.repo).set_local_config("sdd.root", str(world.tmp / "data"))
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING"]
+    d = world.driver()
+    if data == "elsewhere":
+        monkeypatch.setattr(d, "data_rel", lambda: None)
+    d.tick()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert world.runner.roles() == ["worker"] and not world.pings.sent
+
+
 def test_a_task_dropped_before_its_claim_is_taken_again_once_added_which_its_notice_and_the_alert_name(world):
     world.plan(("a",))
     world.runner.behaviours["worker"] = [lambda call: "Done!", lambda call: "Done!", world.open_pr]
