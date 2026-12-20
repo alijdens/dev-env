@@ -5624,6 +5624,20 @@ def test_a_driver_restarted_at_the_usage_limit_waits_for_its_reset(world, ended_
     assert world.final(again) == {"a": "merged"} and len(limit_pings(world)) == 1
 
 
+def test_the_limit_of_an_agent_whose_task_leaves_the_run_before_its_log_is_read_holds_for_the_others(world):
+    world.plan(("a",), ("b",), ("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver(concurrency=2)
+    step(world, d)
+    world.ends(d.run["tasks"]["a"]["agent"], on_limit())
+    world.on_main(lambda p: (p / "docs/tasks/in-progress/a.md").rename(p / "docs/tasks/todo/a.md"), "release a")
+    step(world, d, so.REFRESH_SECONDS + 1)
+    assert world.final(d)["a"] == "dropped" and d.run["usage_limit"]
+    world.ends(d.run["tasks"]["b"]["agent"], world.push_pr(world.runner.calls[1]))
+    step(world, d, so.REFRESH_SECONDS + 1)
+    assert world.runner.roles() == ["worker"] * 2 and "c" not in d.run["tasks"]
+
+
 @pytest.mark.parametrize("log, limit, report", [
     (on_limit(1797746400), {"message": WEEKLY, "resets_at": 1797746400}, None),
     (on_limit(said="review=12\nfindings=0/0/0/0"), {"message": WEEKLY, "resets_at": None}, "review=12\nfindings=0/0/0/0"),
