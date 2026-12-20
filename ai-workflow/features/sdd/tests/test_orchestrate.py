@@ -3833,6 +3833,106 @@ def test_what_was_pending_on_a_pr_comes_from_the_newest_record_of_it_here(world)
     assert d.unapplied("a", 1)["holding"] == "q2"
 
 
+def dies_before_reading(world, role, **behaviours):
+    """A run whose driver dies once its `role` agent has ended, before reading its report, and a second run over the task."""
+    world.plan(("a",))
+    world.runner.behaviours.update(behaviours)
+    d = world.driver()
+    while role not in world.runner.roles():
+        d.tick()
+    d.run["pid"] = None
+    d.run["tasks"]["a"]["agent"]["pid"] = None  # the fake runner's pids may be live processes here
+    d.save()
+    return world.driver("two", slugs=["a"])
+
+
+@pytest.mark.parametrize("role", ["worker", "fix"])
+def test_a_hold_reported_by_an_agent_that_outlived_its_run_holds_the_pr_in_the_run_that_takes_it_on(world, role):
+    behaviours = {"review": world.review("0/0/1/0")}
+    if role == "worker":
+        behaviours["worker"] = lambda call: (ask_q(world.at(call.cwd)), world.open_pr(call, held="q"))[1]
+    else:
+        def asks(call):
+            ask_q(world.at(call.cwd))
+            commit(call.cwd, "ask q")
+            return world.fix(extra="\nheld=q")(call)
+        behaviours["fix"] = asks
+    taker = dies_before_reading(world, role, **behaviours)
+    world.until_blocked(taker)
+    assert taker.run["tasks"]["a"]["held"] == "q" and world.runner.roles()[-1] == role
+    assert vcs(world.remote).cat_file_exists("main:docs/questions/open/q.md")
+
+
+def test_a_run_with_no_free_slot_applies_the_outlived_agents_report_when_one_frees_before_any_new_agent(world):
+    def asks(call):
+        ask_q(world.at(call.cwd))
+        commit(call.cwd, "ask q")
+        return world.fix(extra="\nheld=q")(call)
+
+    world.plan(("a",), ("c",))
+    world.runner.behaviours.update(worker=[world.open_pr, world.runs_on], review=world.review("0/0/1/0"), fix=asks)
+    first = world.driver("first", slugs=["a"])
+    first.tick()
+    taker = world.driver("two")
+    taker.tick()
+    for _ in range(3):
+        first.tick()
+        if "fix" in world.runner.roles():
+            break
+    first.run["pid"] = first.run["tasks"]["a"]["agent"]["pid"] = None
+    first.save()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    taker.tick()
+    assert "a" not in taker.run["tasks"]
+    world.ends(taker.run["tasks"]["c"]["agent"], "stopped=no disk")
+    world.until_blocked(taker)
+    assert taker.run["tasks"]["a"]["held"] == "q" and world.runner.roles()[-1] == "fix"
+
+
+def test_the_run_that_takes_a_pr_on_doesnt_keep_the_pid_of_the_agent_whose_report_it_applies(world):
+    d = world.driver()
+    log = (world.tmp / "log").path
+    world.backend.append_log(log, json.dumps({"type": "result", "result": "checks=1a2b"}) + "\n")
+    agent = {"role": "fix", "log": log, "pid": os.getpid()}  # reused since the agent ended
+    world.store("died").write("run.json", {"pid": None, "finished": 1, "tasks": {"a": {"pr": 1, "final": None, "agent": agent}}})
+    assert d.unapplied("a", 1)["agent"]["pid"] is None
+
+
+def test_a_dispute_reported_by_a_fix_agent_that_outlived_its_run_is_judged_before_the_re_review(world):
+    taker = dies_before_reading(world, "fix", review=world.review("0/0/1/0"), fix=world.fix("\ndisputed=f1: the cache is per process"),
+                                judge=lambda call: "decision=f1: drop: the cache is per process", rereview=world.review())
+    world.drive(taker)
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview"]
+    assert "f1: the cache is per process" in world.runner.calls[3].prompt and "comment 501" in world.runner.calls[3].prompt
+
+
+def test_the_decisions_of_a_judge_that_outlived_its_run_reach_the_next_fix_worker_and_re_reviewer(world):
+    taker = dies_before_reading(world, "judge", review=world.review("0/0/1/0"),
+                                fix=[world.fix("\ndisputed=f1: the cache is per process"), world.fix()],
+                                judge=lambda call: "decision=f1: fix: the cache is shared", rereview=world.review())
+    world.drive(taker)
+    assert world.runner.roles() == ["worker", "review", "fix", "judge", "rereview", "fix", "rereview"]
+    decision = "decision=f1: fix: the cache is shared (on review comment 501)"
+    assert [decision in c.prompt.splitlines() for c in world.runner.calls[4:6]] == [True, True]
+
+
+def test_the_hold_lines_of_a_reviewer_that_outlived_its_run_reach_the_next_fix_worker(world):
+    taker = dies_before_reading(world, "review", review=world.review("0/0/0/1", extra="\nhold=f1: whether to drop the old API"),
+                                **{"final-fix": world.fix(path="a.txt", unfixed=0)})
+    world.drive(taker)
+    assert world.runner.roles() == ["worker", "review", "final-fix"]
+    assert "hold=f1: whether to drop the old API" in world.runner.calls[2].prompt.splitlines()
+
+
+@pytest.mark.parametrize("role, report", [("triage", "drop=the check fails"), ("worker", "pr=https://github.com/o/r/pull/9\nchecks=1a2b")])
+def test_a_triage_verdict_or_another_prs_worker_report_isnt_applied_by_the_run_that_takes_the_pr_on(world, role, report):
+    d = world.driver()
+    log = (world.tmp / "log").path
+    world.backend.append_log(log, json.dumps({"type": "result", "result": report}) + "\n")
+    world.store("died").write("run.json", {"pid": None, "finished": 1, "tasks": {"a": {"pr": None, "final": None, "agent": {"role": role, "log": log}}}})
+    assert d.unapplied("a", 1)["agent"] is None
+
+
 def test_a_fix_agent_cut_short_isnt_taken_for_the_one_that_did_its_step_before_it_in_the_round(world):
     world.plan(("a",))
     world.runner.behaviours.update(review=world.review("0/0/1/0"), fix=[world.fix(), lambda call: "RUNNING"])

@@ -652,6 +652,12 @@ def test_an_agent_is_busy_while_a_command_in_a_process_group_of_its_own_runs_not
         runner.procs[pid].wait(timeout=30)
 
 
+def test_a_claude_runner_takes_an_agent_with_no_pid_as_ended_and_signals_nothing():
+    runner = so.ClaudeRunner()
+    assert runner.alive(None) is False
+    runner.stop(None)
+
+
 def test_without_ps_an_agent_counts_as_running_no_command(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     assert so.ClaudeRunner().busy(os.getpid()) is False

@@ -153,6 +153,14 @@ def first(report, key):
     return found[0] if found else None
 
 
+def pr_number(url):
+    """The PR number of a report's `pr=`, or None. Workers add to the URL at times ("…/pull/12 (head abc123)"): the
+    number ends its first word."""
+    words = (url or "").split()
+    number = re.search(r"(\d+)/?$", words[0]) if words else None
+    return int(number.group(1)) if number else None
+
+
 def did_its_step(role, report):
     return bool({k for k, _ in report} & (set(FIRST_KEY[role]) - {"stopped", "unreachable"}))
 
@@ -200,6 +208,8 @@ class ClaudeRunner:
         return p.pid
 
     def alive(self, pid):
+        if pid is None:
+            return False
         if pid in self.procs:
             return self.procs[pid].poll() is None
         try:
@@ -227,6 +237,8 @@ class ClaudeRunner:
         return False
 
     def stop(self, pid):
+        if pid is None:
+            return
         with contextlib.suppress(OSError):
             os.killpg(pid, signal.SIGTERM)
 
@@ -893,14 +905,21 @@ class Driver:
         if t.get("pr") not in (None, pr):
             return {}  # an earlier attempt's PR
         lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")}
-        agent = t.get("agent")
+        agent, unread = t.get("agent"), None
         if agent:
-            # It may have outlived its driver and done its step; whether a `noop=` ends the round is `noop_refused`'s to say.
+            # It may have outlived its driver and done its step, which `reap` then applies as its own run would have;
+            # whether a `noop=` ends the round is `noop_refused`'s to say.
             report = parse_report(self.runner.result(agent["log"]))
-            agent = None if did_its_step(agent["role"], report) and first(report, "noop") is None else agent
+            if did_its_step(agent["role"], report) and first(report, "noop") is None:
+                # A triage verdict is on a step its own run failed, and a worker's report of another PR is an earlier attempt's.
+                if agent["role"] != "triage" and (agent["role"] != "worker" or pr_number(first(report, "pr")) == pr):
+                    # Its pid may be another process's by now, and its probes were in the checkout its run had.
+                    unread = {**agent, "pid": None, "probe_base": None}
+                agent = None
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
-        return {**lines, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"), "changed_on_main": dict(t.get("changed_on_main") or {})}
+        return {**lines, "agent": unread, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"),
+                "changed_on_main": dict(t.get("changed_on_main") or {})}
 
     def worktree_to_take(self, slug):
         """Where to take the task's PR on, as (path, None), or (None, why) when something in the way is the user's. A
@@ -1752,13 +1771,11 @@ class Driver:
         if stopped and not first(report, "pr"):
             self.drop(slug, f"worker stopped: {stopped}")
             return
-        pr = first(report, "pr") or ""
-        # Workers add to the URL at times ("…/pull/12 (head abc123)"): the number ends its first word.
-        number = re.search(r"(\d+)/?$", pr.split()[0]) if pr.split() else None
-        if not number:
-            self.drop(slug, f"the worker's report names no PR number: pr={pr}")
+        number = pr_number(first(report, "pr"))
+        if number is None:
+            self.drop(slug, f"the worker's report names no PR number: pr={first(report, 'pr') or ''}")
             return
-        t["pr"] = int(number.group(1))
+        t["pr"] = number
         t["checks"] = first(report, "checks")
         t["session"] = agent["session"]
         self.after_work(slug, t, report)
@@ -1863,7 +1880,8 @@ class Driver:
     # --- moving a task on --------------------------------------------------------------------
 
     def advance(self, slug, t):
-        if t["held"] or t["queued"]:
+        # An agent still on the record has a report to reap first: one taken on with its PR (`unapplied`).
+        if t["held"] or t["queued"] or t["agent"]:
             return
         if t.get("holding"):
             self.hold(slug, t, t["holding"])
