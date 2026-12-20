@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -131,11 +132,13 @@ class Runner:
         self.running = set()
         self.with_command = set()
         self.stopped = []
+        self.sessions = {}
 
     def start(self, prompt, cwd, log, model=None, session=None, resume=None):
         call = Call(role_of(prompt), prompt, cwd, model, session or resume, resume)
         self.calls.append(call)
         pid = 1000 + len(self.calls)
+        self.sessions[call.session] = pid
         behaviour = self.behaviours[call.role]
         text = behaviour(call) if callable(behaviour) else behaviour.pop(0)(call)
         if text == "RUNNING":
@@ -143,6 +146,10 @@ class Runner:
         elif text is not None:
             self.backend.append_log(log, json.dumps({"type": "system", "subtype": "init"}) + "\n" + json.dumps({"type": "result", "result": text}) + "\n")
         return pid
+
+    def find(self, session):
+        pid = self.sessions.get(session)
+        return pid if pid in self.running else None
 
     def alive(self, pid):
         return pid in self.running
@@ -1738,7 +1745,139 @@ def test_a_driver_that_dies_once_its_pick_has_a_worktree_finds_the_task_after_a_
     again.resume()
     again.tick()
     assert [cwd for cwd in started if cwd] == [d.worktree("c")] and again.run["tasks"]["c"]["agent"]
+    # A worker that never started isn't a failed attempt.
+    assert not again.run["tasks"]["c"]["attempts"] and len(again.run["tasks"]["c"]["agents"]) == 1
     assert not any("waits for you" in p for p in world.pings.sent)
+
+
+@pytest.mark.parametrize("worker", ["still running", "ended"])
+def test_a_driver_that_dies_before_saving_the_worker_it_started_doesnt_start_a_second(world, monkeypatch, worker):
+    world.plan(("c",))
+    if worker == "still running":
+        world.runner.behaviours["worker"] = lambda call: "RUNNING"
+    start = world.runner.start
+
+    def start_then_die(*args, **kwargs):
+        start(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    d = world.driver()
+    with monkeypatch.context() as m:
+        m.setattr(world.runner, "start", start_then_die)
+        with pytest.raises(KeyboardInterrupt):
+            d.tick()
+    again = world.make_driver()
+    again.resume()
+    if worker == "still running":
+        again.tick()
+        assert again.run["tasks"]["c"]["agent"]["pid"] in world.runner.running
+    else:
+        world.drive(again)
+        assert world.final(again) == {"c": "merged"}
+    assert world.runner.roles().count("worker") == 1
+
+
+@pytest.mark.parametrize("pid_saved", [True, False])
+def test_a_restart_leaves_the_worktree_of_its_pick_to_the_worker_a_dead_run_left_in_it(world, monkeypatch, pid_saved):
+    world.plan(("c",))
+    d = world.driver()
+    add = d.vcs.worktree_add
+
+    def add_then_die(*args, **kwargs):
+        add(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(d.vcs, "worktree_add", add_then_die)
+    with pytest.raises(KeyboardInterrupt):
+        d.tick()
+    other = world.driver(run="other", slugs=["c"])
+    # This process stands for the worker: the other run's driver is gone, the worker it started isn't.
+    other.new_task("c", other.worktree("c"))["agent"] = {"pid": os.getpid() if pid_saved else None, "session": "s"}
+    other.run["pid"] = None
+    other.save()
+    again = world.make_driver()
+    monkeypatch.setattr(again.runner, "find", lambda session: os.getpid())
+    again.resume()
+    assert again.vcs.is_dir(again.worktree("c"))
+
+
+def dies_as_it_starts(world, monkeypatch, d, role):
+    """Ticks the run until its driver dies about to start its `role` agent, whose process then never exists."""
+    start = world.runner.start
+
+    def die(prompt, *args, **kwargs):
+        if role_of(prompt) == role:
+            raise KeyboardInterrupt
+        return start(prompt, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(world.runner, "start", die)
+        with pytest.raises(KeyboardInterrupt):
+            for _ in range(10):
+                d.tick()
+                world.clock.t += so.REFRESH_SECONDS + 1
+
+
+def test_a_fix_round_that_never_started_keeps_the_lines_it_carried(world, monkeypatch):
+    world.plan(("c",))
+    hold = "hold=f1: whether to drop the old API"
+    world.runner.behaviours.update(review=world.review("0/0/1/0", extra=f"\n{hold}"), fix=lambda call: "RUNNING")
+    d = world.driver()
+    while "review" not in world.runner.roles():
+        d.tick()
+    d.run["tasks"]["c"]["inbox"].append("merge origin/main into the branch")
+    dies_as_it_starts(world, monkeypatch, d, "fix")
+    again = world.make_driver()
+    again.resume()
+    again.tick()
+    prompt = world.runner.calls[-1].prompt.splitlines()
+    assert world.runner.calls[-1].role == "fix" and hold in prompt and "merge origin/main into the branch" in prompt
+
+
+def test_a_triage_that_never_started_leaves_the_step_its_triage(world, monkeypatch):
+    world.plan(("c",))
+    world.host.wait = True
+    world.runner.behaviours["triage"] = lambda call: "RUNNING"
+    d = world.driver()
+    while not world.requested():
+        d.tick()
+    monkeypatch.setattr(world.host, "pr_state", lambda *args: "nonsense")
+    dies_as_it_starts(world, monkeypatch, d, "triage")
+    again = world.make_driver()
+    again.resume()
+    again.tick()
+    assert world.runner.roles()[-1] == "triage" and world.final(again) == {"c": None}
+
+
+def test_a_triage_of_a_failed_reap_that_never_started_still_runs(world, monkeypatch):
+    world.plan(("c",))
+    world.runner.behaviours["triage"] = lambda call: "RUNNING"
+    d = world.driver()
+
+    def fails(*args):
+        raise so.Failure(["git", "reset"], "no")
+
+    monkeypatch.setattr(d, "handle_worker", fails)
+    dies_as_it_starts(world, monkeypatch, d, "triage")
+    again = world.make_driver()
+    again.resume()
+    again.tick()
+    assert world.runner.roles() == ["worker", "triage"]
+
+
+@pytest.mark.parametrize("worker", ["still running", "gone"])
+def test_a_dead_runs_lock_stays_while_the_agent_it_never_saved_the_pid_of_runs(world, monkeypatch, worker):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = lambda call: "RUNNING"
+    one = world.driver("one", slugs=["a"])
+    for _ in range(2):
+        one.tick()
+    one.run["pid"] = one.run["tasks"]["a"]["agent"]["pid"] = None
+    one.save()
+    two = world.make_driver("two")
+    # This process stands for the agent.
+    monkeypatch.setattr(two.runner, "find", lambda session: os.getpid() if worker == "still running" else None)
+    assert two.lock_left(f"{so.socket.gethostname()}:one", "a") == (worker == "gone")
 
 
 def test_a_pick_left_by_a_dead_driver_doesnt_hide_the_run_working_on_the_task(world, monkeypatch):
@@ -3404,6 +3543,20 @@ def test_agents_get_the_background_wait_ceiling_unless_already_set(monkeypatch, 
     pid = runner.start("prompt", str(tmp_path), str(tmp_path / "log"), session="s")
     assert runner.procs[pid].wait(timeout=30) == 0
     assert seen.read_text() == expected
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_a_running_agent_is_found_by_its_session(tmp_path, resume):
+    runner = so.ClaudeRunner(f"{sys.executable} -c 'import time; time.sleep(60)'")
+    session = str(uuid.uuid4())
+    given = {"resume": session} if resume else {"session": session}
+    pid = runner.start("a prompt\nof two lines", str(tmp_path), str(tmp_path / "log"), **given)
+    try:
+        assert runner.find(session) == pid
+    finally:
+        runner.stop(pid)
+        runner.procs[pid].wait(timeout=30)
+    assert runner.find(session) is None
 
 
 def holds_on_q(world):
