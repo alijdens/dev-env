@@ -974,7 +974,7 @@ class Driver:
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
         return {**lines, "agent": unread, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"),
-                "pushes": dict(t.get("pushes") or {}),
+                "pushes": list(t.get("pushes") or ()),
                 "changed_on_main": dict(t.get("changed_on_main") or {})}
 
     def worktree_to_take(self, slug):
@@ -1681,8 +1681,7 @@ class Driver:
         lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": None, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
-                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only, "step": step,
-                      "pushes_from": self.at(t["worktree"]).rev_parse(f"{REMOTE}/{slug}", check=False) if role in PUSHING_ROLES else None}
+                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only, "step": step}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
         # On record before the process starts: a driver dying in between finds it by its session (`recover_agents`)
@@ -1717,18 +1716,18 @@ class Driver:
             t["agents"][-1]["ended"] = self.clock()
         if t["agent"] and t["agent"].get("probe_base") and self.vcs.is_dir(t["worktree"]):
             self.undo_probes(slug, t, t["agent"])
-        if t["agent"] and t["agent"].get("pushes_from") and self.vcs.is_dir(t["worktree"]):
-            self.note_push(slug, t, t["agent"]["pushes_from"])
+        if t["agent"] and t["agent"]["role"] in PUSHING_ROLES and self.vcs.is_dir(t["worktree"]):
+            self.note_push(slug, t)
         t["agent"] = None
 
-    def note_push(self, slug, t, start):
-        """Records that an agent of the run took the pushed branch from `start` to its head, so a commit of the run's past
-        an approved one gets a review instead of going to the user."""
+    def note_push(self, slug, t):
+        """Records the commits made in the task's worktree that are on its pushed branch, so those past an approved one
+        get a review instead of going to the user. Commit by commit: an agent's push can carry someone else's."""
         wt = self.at(t["worktree"])
         head = wt.rev_parse(f"{REMOTE}/{slug}", check=False)
-        # A head the agent's worktree lacks is someone else's push, not the agent's.
-        if head and head != start and wt.merge_base_is_ancestor(head, "HEAD"):
-            t.setdefault("pushes", {})[head] = start
+        if head:
+            pushed = set(wt.log(head, exclude=(f"{REMOTE}/{self.default_branch()}",))) & set(wt.commits_made())
+            t["pushes"] = sorted(pushed.union(t.get("pushes") or ()))
 
     def undo_probes(self, slug, t, agent):
         """A reviewer restores each mutant itself, but one stopped mid-probe can't, and a mutant left behind would go
@@ -2854,7 +2853,7 @@ class Driver:
                 self.skip(slug, f"its worktree {wt} couldn't be created: {e.detail}")
                 return True
         task = self.new_task(slug, wt)
-        task["pushes"] = dict((earlier or {}).get("pushes") or {})
+        task["pushes"] = list((earlier or {}).get("pushes") or ())
         if resume:
             task["resume"] = resume
         resuming = f", resuming branch {slug} at {head[:12]}" if head else ", starting from main" if fresh or forced else ""

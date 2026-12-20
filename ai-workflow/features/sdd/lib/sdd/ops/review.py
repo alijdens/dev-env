@@ -130,13 +130,13 @@ def small_final_fix(repo, review, decisions):
 
 
 def pushed_since(code_repo, pushes, slug, approved):
-    """The branch's head when `pushes` ({head: the head it was pushed onto}) account for every commit from `approved` to it."""
+    """The branch's head when every commit it has past `approved`, main's apart, is one of `pushes`, the run's own."""
     head = code_repo.rev_parse(f"{REMOTE}/{slug}", check=False)
     approved = code_repo.rev_parse(f"{approved}^{{commit}}", check=False)
-    left, at = dict(pushes), head
-    while at != approved and at in left:
-        at = left.pop(at)
-    return head if at == approved != head else None
+    if not head or not approved or not code_repo.merge_base_is_ancestor(approved, head):
+        return None
+    new = code_repo.log(head, exclude=(approved, f"{REMOTE}/{default_branch(code_repo)}"))
+    return head if new and set(new) <= set(pushes) else None
 
 
 def review_round(proj, code_repo, host, slug, pr=None, pushes=None):

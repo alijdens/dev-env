@@ -578,23 +578,28 @@ def test_a_commit_pushed_past_the_approved_one_is_not_merged(world):
     assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
 
 
+def push_by_someone_else(world, tmp_path):
+    theirs = str(tmp_path / "theirs")
+    v = vcs(world.repo)
+    v.fetch("origin")
+    v.worktree_add(theirs, "refs/remotes/origin/a")
+    commit_aside(theirs, "by someone else")
+    vcs(theirs).push("origin", "HEAD:refs/heads/a")
+
+
 @pytest.mark.parametrize("case", ["retaken", "retaken twice", "taken on", "after a final fix", "someone else pushed first",
-                                  "someone else pushed meanwhile"])
+                                  "someone else pushed meanwhile", "someone else's commit taken in"])
 def test_commits_a_retake_pushes_past_the_approval_are_reviewed_and_merged_unless_someone_else_pushed_too(world, tmp_path, case):
     world.plan(("a",))
-
-    def someone_else_pushes():
-        theirs = str(tmp_path / "theirs")
-        v = vcs(world.repo)
-        v.fetch("origin")
-        v.worktree_add(theirs, "refs/remotes/origin/a")
-        commit_aside(theirs, "by someone else")
-        vcs(theirs).push("origin", "HEAD:refs/heads/a")
 
     def retake(report):
         def worker(call):
             number = world.fake.pr_find_quietly("a")[0]
             move_on_main(world, "a", "todo", "in-progress")
+            if case == "someone else's commit taken in":
+                push_by_someone_else(world, tmp_path)
+                vcs(call.cwd).fetch("origin")
+                vcs(call.cwd).merge_ff_only("refs/remotes/origin/a")
             commit_aside(call.cwd, "by the retake")
             push_head(call.cwd)
             return report or f"pr=https://github.com/o/r/pull/{number}\nchecks={sha(call.cwd)}"
@@ -603,12 +608,12 @@ def test_commits_a_retake_pushes_past_the_approval_are_reviewed_and_merged_unles
     def resumes_without_a_commit(call):
         move_on_main(world, "a", "todo", "in-progress")
         if case == "someone else pushed meanwhile":
-            someone_else_pushes()
+            push_by_someone_else(world, tmp_path)
         return f"pr=https://github.com/o/r/pull/1\nchecks={sha(call.cwd)}"
 
     again = {"retaken": [retake(None)], "after a final fix": [retake(None)], "someone else pushed first": [retake(None)],
              "retaken twice": [retake("stopped=it gave up"), resumes_without_a_commit], "taken on": [retake("stopped=it gave up")],
-             "someone else pushed meanwhile": [resumes_without_a_commit]}
+             "someone else pushed meanwhile": [resumes_without_a_commit], "someone else's commit taken in": [retake(None)]}
     findings = "0/0/0/1" if case == "after a final fix" else "0/0/0/0"
     world.runner.behaviours.update(worker=[world.open_pr, *again[case]], review=world.review(findings), rereview=world.review(),
                                    **{"final-fix": world.fix(path="a.txt", unfixed=0)})
@@ -622,7 +627,7 @@ def test_commits_a_retake_pushes_past_the_approval_are_reviewed_and_merged_unles
         world.drive(d)
 
     if case == "someone else pushed first":
-        someone_else_pushes()
+        push_by_someone_else(world, tmp_path)
     move_on_main(world, "a", "in-progress", "todo")
     drive_on()
     if case == "retaken twice":
@@ -640,6 +645,38 @@ def test_commits_a_retake_pushes_past_the_approval_are_reviewed_and_merged_unles
     if case == "after a final fix":  # the fix that was to land unreviewed is in what the re-review reads
         reviewed = re.search(r"commit=(\w+)", world.comments(1)[0]["body"]).group(1)
         assert f"range: {reviewed}.." in world.runner.calls[-1].prompt
+
+
+@pytest.mark.parametrize("pushed_since_by", ["nobody", "someone else"])
+def test_a_run_taking_on_a_retake_whose_driver_died_reviews_what_it_pushed_unless_someone_else_pushed_since(world, tmp_path, pushed_since_by):
+    world.plan(("a",))
+
+    def retake(call):
+        move_on_main(world, "a", "todo", "in-progress")
+        commit_aside(call.cwd, "by the retake")
+        push_head(call.cwd)
+        return f"pr=https://github.com/o/r/pull/1\nchecks={sha(call.cwd)}"
+
+    world.runner.behaviours.update(worker=[world.open_pr, retake], review=world.review(), rereview=world.review())
+    d = world.driver(merge="none")
+    world.drive(d)
+    d.run["settings"]["merge"] = "all"
+    move_on_main(world, "a", "in-progress", "todo")
+    while world.runner.roles().count("worker") < 2:
+        world.clock.t += so.REFRESH_SECONDS + 1
+        d.tick()
+    d.run["pid"] = d.run["tasks"]["a"]["agent"]["pid"] = None
+    d.save()
+    if pushed_since_by == "someone else":
+        push_by_someone_else(world, tmp_path)
+
+    taker = world.driver("two", slugs=["a"])
+    world.drive(taker)
+    if pushed_since_by == "someone else":
+        assert world.merged() == [] and "rereview" not in world.runner.roles()
+        assert taker.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+    else:
+        assert world.merged() == [1] and world.runner.roles()[-1] == "rereview"
 
 
 def test_a_retake_has_what_a_fix_pushed_before_giving_up_reviewed_too(world):
