@@ -980,7 +980,7 @@ class Driver:
         t = max(records, key=lambda t: ((t.get("final") or {}).get("state") != "taken", had_since(t)), default={})
         if t.get("pr") not in (None, pr):
             return {}  # an earlier attempt's PR
-        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed")}
+        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed", "drop_reason")}
         agent, unread = t.get("agent"), None
         if agent:
             # It may have outlived its driver and done its step, which `reap` then applies as its own run would have;
@@ -995,8 +995,9 @@ class Driver:
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
         final = t.get("final") or {}
+        if final.get("state") == "dropped" and final.get("reason"):
+            lines["drop_reason"] = [final["reason"]]
         return {**lines, "agent": unread, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"),
-                "drop_reason": final.get("reason") if final.get("state") == "dropped" else t.get("drop_reason"),
                 "pushes": list(t.get("pushes") or ()),
                 "changed_on_main": dict(t.get("changed_on_main") or {})}
 
@@ -1835,7 +1836,7 @@ class Driver:
     def hand_back(t, agent):
         """Puts back the lines `carry` took for an agent that didn't do its step, so the next attempt gets them too."""
         for k, lines in (agent.get("carried") or {}).items():
-            t[k] = lines + t[k]
+            t[k] = lines + (t.get(k) or [])
 
     def failed_attempt(self, slug, t, agent, why):
         self.hand_back(t, agent)
@@ -2026,15 +2027,11 @@ class Driver:
         # The review a fix of this pass answers, and so disputes: the user may post another before the judge decides (`rework`).
         t["disputed_review"] = reviews[-1] if reviews else None
         nxt = r["next"]
-        # For a fix that runs anyway: why the PR was dropped is no reason for one of its own.
-        if t.get("drop_reason") and (nxt in ("fix", "final-fix") or t["inbox"] or (t["for_fix"] and nxt == "approve")):
-            t["inbox"].append(f"an earlier attempt at this PR was dropped: {t['drop_reason']}: settle what caused it if it still holds")
-            t["drop_reason"] = None
         # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
         # waits to be applied (a hold, a judge's fix) lets the PR be approved.
         if (t["inbox"] and nxt not in ("fix", "final-fix")) or (t["for_fix"] and nxt == "approve"):
-            carried = self.carry(t, "inbox", "for_fix")
-            lines = carried["inbox"] + carried["for_fix"]
+            carried = self.carry(t, "inbox", "for_fix", "drop_reason")
+            lines = carried["inbox"] + carried["for_fix"] + self.drop_lines(carried)
             if not r.get("reviews"):
                 lines.append("The PR has no review yet: post no decisions comment, the first review covers this fix.")
             prompt = (f"Follow {self.docs}/role-fix.md (\"A finding that comes in the prompt\"). Task {slug}, worktree {cwd}, PR {t['pr']}, "
@@ -2045,9 +2042,9 @@ class Driver:
                           prompt_only=head or None)
             return
         extra, carried = "", {}
-        if nxt in ("fix", "final-fix") and (t["inbox"] or t["for_fix"]):
-            carried = self.carry(t, "inbox", "for_fix")
-            extra = "".join(f"\n{line}" for line in carried["for_fix"])
+        if nxt in ("fix", "final-fix"):
+            carried = self.carry(t, "inbox", "for_fix", "drop_reason")
+            extra = "".join(f"\n{line}" for line in carried["for_fix"] + self.drop_lines(carried))
             if r.get("decisions") and any(line.startswith("decision=") for line in carried["for_fix"]):
                 extra = f"\ndecisions: {r['decisions']}" + extra
             if carried["inbox"]:
@@ -2078,10 +2075,16 @@ class Driver:
     @staticmethod
     def carry(t, *keys):
         """Takes the task's lines under `keys` for one agent's prompt; `failed_attempt` hands them back."""
-        carried = {k: t[k] for k in keys}
+        carried = {k: t.get(k) or [] for k in keys}
         for k in keys:
             t[k] = []
         return carried
+
+    @staticmethod
+    def drop_lines(carried):
+        """Why the PR was dropped, for a fix that runs anyway. Never in the inbox: there it would start a fix of its own, and
+        send a final fix small enough to land to a re-review."""
+        return [f"an earlier attempt at this PR was dropped: {why}: settle what caused it if it still holds" for why in carried["drop_reason"]]
 
     def model(self, name):
         return self.settings["models"].get(name, self.settings["models"].get("default"))

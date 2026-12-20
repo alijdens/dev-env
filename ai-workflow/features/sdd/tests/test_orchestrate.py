@@ -4285,7 +4285,8 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     roles = [c.role for c in world.runner.calls[before:] if "Task a," in c.prompt]
     assert roles == ["fix", "rereview"]
     fix = world.runner.calls[before].prompt
-    for line in ("merge origin/main into the branch", "decision=f1: fix: it is shared", "task changed on main (spec.txt)"):
+    for line in ("merge origin/main into the branch", "decision=f1: fix: it is shared", "task changed on main (spec.txt)",
+                 "an earlier attempt at this PR was dropped: the fix agent stopped: the checks time out, twice"):
         assert line in fix  # what the dropped attempt never applied
     assert "decision=f2: drop: it is per process" in world.runner.calls[-1].prompt
     assert ("PR 1, round: 3" in fix) == (how == "rework")
@@ -4315,12 +4316,41 @@ def test_a_rework_of_a_pr_dropped_in_a_fix_round_joins_that_rounds_findings_with
     lines = fix.prompt.splitlines()
     assert fix.role == "fix" and "PR 1, round: 1, reviews: 501." in lines[0]
     assert lines[1:] == [
+        "an earlier attempt at this PR was dropped: the fix agent stopped: the checks time out, twice: settle what caused it if it still holds",
         so.PROMPT_FINDINGS,
-        f"{where}: fix every one; one that can't be done as asked, or looks wrong, is a hold, not a rejection",
-        "an earlier attempt at this PR was dropped: the fix agent stopped: the checks time out, twice: settle what caused it if it still holds"]
+        f"{where}: fix every one; one that can't be done as asked, or looks wrong, is a hold, not a rejection"]
     assert f"{where} are the user's review too: re-raise one the fixes don't do as asked" in rereview.prompt.splitlines()
     assert "a: your findings are on PR #1: a fix worker takes them on" in texts(d)
     assert sdd_refs(world) == ""
+
+
+@pytest.mark.parametrize("answered", [False, True], ids=["by a review", "by a final fix"])
+def test_a_rework_of_a_pr_stopped_at_the_round_cap_names_the_last_review_only_when_no_fix_answered_it(world, monkeypatch, answered):
+    world.plan(("a",))
+    medium, low = world.review("0/0/1/0"), world.review("0/0/0/1")
+    world.runner.behaviours.update(review=medium, rereview=[medium] * 4 + [low if answered else medium, world.review()], fix=world.fix(),
+                                   **{"final-fix": world.fix(unfixed=1)})
+    d = world.driver(slugs=["a"])
+    tick_until_stopped(world, d)
+    last = [c for c in world.comments(1) if c["body"].startswith("<!-- sdd-review")][-1]
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "rework", "a", "-m", "Rename x"])
+    cli.main()
+    review = world.comments(1)[-1]["body"]  # the last review: the only one a fix worker reads
+    assert review.startswith("<!-- sdd-review pr=1 round=7 ") and "1. Rename x" in review
+    named = re.findall(r"The findings of round 6's review \(comment (\d+), `sdd host comment-get 1 (\d+)`\)", review)
+    assert named == ([] if answered else [(str(last["id"]),) * 2])
+    before = len(world.runner.calls)
+    world.drive(world.driver("two", slugs=["a"]))
+    assert [c.role for c in world.runner.calls[before:]] == ["fix", "rereview"]
+
+
+def tick_until_stopped(world, d):
+    for _ in range(30):
+        d.tick()
+        if d.run["tasks"]["a"]["final"]:
+            break
+        world.clock.t += 1
+    assert "6 rounds with findings still open" in d.run["tasks"]["a"]["final"]["reason"]
 
 
 def test_the_users_findings_are_saved_before_their_request_is_deleted_and_given_once_when_the_delete_fails(world, monkeypatch):
@@ -4355,6 +4385,20 @@ def test_why_a_pr_was_dropped_waits_for_the_next_fix_and_starts_none_of_its_own(
     tick_until_merged(world, d, "a")
     assert world.runner.roles() == ["worker", "review", "review", "review", "fix", "rereview"]
     assert "was dropped: the review agent stopped: no disk, twice" in world.runner.calls[4].prompt
+
+
+def test_why_a_pr_was_dropped_sends_no_final_fix_to_a_review_and_reaches_each_attempt_at_it(world):
+    world.plan(("a",))
+    stops = lambda call: "stopped=no disk"  # noqa: E731
+    world.runner.behaviours.update(review=world.review("0/0/0/1"), **{"final-fix": [stops, stops, stops, world.fix(path="a.txt", unfixed=0)]})
+    d = world.driver()
+    tick_until_dropped(world, d, "a")
+    add(d, "a")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
+    assert world.runner.roles() == ["worker", "review"] + ["final-fix"] * 4
+    for call in world.runner.calls[4:]:
+        assert "was dropped: the final-fix agent stopped: no disk, twice" in call.prompt and so.PROMPT_FINDINGS not in call.prompt
 
 
 @pytest.mark.parametrize("report", ["RUNNING", "unreachable=git push: Could not resolve host: github.com"], ids=["running", "waiting to run again"])

@@ -2,7 +2,7 @@
 title: rework refuses a dropped fix round and claims offers commands that don't take a dropped task
 areas: [sdd/orchestrate]
 after: [dropped-task-retaken-without-release]
-arch: []
+arch: [2026-11-18-review-state-lives-in-pr-comments]
 rules: []
 spec: [sdd-orchestrate]
 claimed: 2026-12-20T15:46:05-03:00 axel.lijdens@gmail.com cdb811 run=axel-Precision-5570:all-2

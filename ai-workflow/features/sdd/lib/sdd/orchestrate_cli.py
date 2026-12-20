@@ -17,7 +17,7 @@ import threading
 from .errors import Error
 from .ops import queries
 from .ops.common import latest_main
-from .ops.review import review_round
+from .ops.review import pr_markers, review_round
 from .ops.settings import PUSH_DROPPED, config, host_config
 from .orchestrate import (DEFAULT_MODELS, FINDINGS_REF, MERGE_POLICIES, OWNER_REFS, REPLAN_LIMIT, REWORK_REFS, RUN_NAME_RE, WAIT_DRIVER_GONE,
                           WAIT_ENDED, WAIT_NEEDS_YOU, ClaudeRunner, Driver, Notifier, alive, claim_run, claim_verdict, describe_holder,
@@ -569,6 +569,10 @@ def cmd_rework(args):
     # join them as a plain comment, which the run that takes the PR on gives that worker.
     joins = r["next"] in ("fix", "final-fix")
     rnd = r["round"] if joins or r["next"] == "review" else r["round"] + 1
+    # Only a review of the user's gets past the round cap, so there it starts a round and names the one it would hide.
+    last = pr_markers(host, pr)[-1] if r["next"] == "stop" else None
+    unanswered = (f"The findings of round {r['round']}'s review (comment {last.id}, `sdd host comment-get {pr} {last.id}`), which no fix answered "
+                  "yet, are this round's too: read them, and fix or reject each as any review's.\n\n") if last and last.kind == "sdd-review" else ""
     head = [sha for sha, _ in vcs.ls_remote(REMOTE, f"refs/heads/{args.slug}")]
     if not head:
         raise Error(f"{args.slug}: no branch {args.slug} on {REMOTE}")
@@ -581,7 +585,7 @@ def cmd_rework(args):
     first = (f"## Findings by the user: {args.slug}, with round {rnd}'s review, which no fix answered yet\n\n" if joins else
              f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 source=user -->\n"
              f"## Review: {args.slug}, round {rnd}, by the user\n\n")
-    cid = host.comment_post(pr, f"{first}Each finding is to be fixed: one that can't be done as asked, or looks wrong, is a hold, "
+    cid = host.comment_post(pr, f"{first}{unanswered}Each finding below is to be fixed: one that can't be done as asked, or looks wrong, is a hold, "
                                 f"not a rejection (`role-fix.md`).\n\n{text}\n")
     vcs.push(REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{f'{FINDINGS_REF}{cid}' if joins else rnd}")
     what = f"findings on PR #{pr}, to be fixed with round {rnd}'s, which no fix answered yet" if joins else f"round {rnd} review on PR #{pr}"
