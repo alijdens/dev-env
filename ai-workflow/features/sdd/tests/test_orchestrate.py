@@ -1136,44 +1136,51 @@ def test_a_pr_a_run_started_again_and_going_waits_to_take_on_is_that_runs_and_is
     assert any("a belongs to run r (PR #1), which is going" in t for t in added_notices(d))
 
 
-def stopped_with_two_prs(world, monkeypatch):
-    """Run r over a and b at concurrency 2, stopped once both workers opened their PRs (#1, #2), whose claims name r as
-    `sdd start` stamps them: the stop leaves both to the user."""
-    world.plan(("a",), ("b",))
+def claims_for_r(world, call):
+    """A worker's claim, which names run r as `sdd start` stamps it, and its branch. Returns its slug."""
+    slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+    claim_on_main(world, slug, run=f"{so.socket.gethostname()}:r")
+    branch_off_main(call.cwd, slug)
+    return slug
 
+
+def opens_pr_for_r(world):
     def worker(call):
-        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
-        claim_on_main(world, slug, run=f"{so.socket.gethostname()}:r")
-        branch_off_main(call.cwd, slug)
+        claims_for_r(world, call)
         return world.push_pr(call)
+    return worker
 
-    world.runner.behaviours["worker"] = worker
-    start_detached(world, monkeypatch, "a", "b", "--run", "r", "--merge", "all", "--concurrency", "2")
-    first = world.make_driver(RUN_R)
-    first.resume()
-    first.tick()
-    first.store.update_control(lambda c: c.update(stop=True))
-    world.drive(first)
-    assert {s: t["final"]["reason"] for s, t in first.run["tasks"].items()} == {
-        s: "the run stopped before this task's next step" for s in ("a", "b")}
+
+def run_r(world, monkeypatch, *argv):
+    start_detached(world, monkeypatch, *argv, "--run", "r")
+    d = world.make_driver(RUN_R)
+    d.resume()
+    return d
+
+
+def left_two_prs_to_the_user(world, monkeypatch):
+    """Run r over a and b, ended with both PRs (#1, #2) approved and left to the user, as its merge policy says."""
+    world.plan(("a",), ("b",))
+    world.runner.behaviours["worker"] = opens_pr_for_r(world)
+    first = world.drive_and_stop(run_r(world, monkeypatch, "a", "b", "--merge", "none", "--concurrency", "2"))
+    assert world.final(first) == {"a": "user", "b": "user"} and sorted(world.runner.roles()) == ["review", "review", "worker", "worker"]
     return first
 
 
-def test_an_ended_run_started_again_naming_the_prs_its_stop_left_to_the_user_takes_them_on_review_first(world, monkeypatch):
-    stopped_with_two_prs(world, monkeypatch)
-    start_detached(world, monkeypatch, "a", "b", "--run", "r")
+def test_an_ended_run_started_again_naming_the_prs_it_left_to_the_user_takes_them_on(world, monkeypatch):
+    left_two_prs_to_the_user(world, monkeypatch)
+    start_detached(world, monkeypatch, "a", "b", "--run", "r", "--merge", "all")
     again = world.make_driver(RUN_R)
     assert set(again.run["left"]) == {"a", "b"}
     again.resume()
     world.drive(again)
     assert {s: t["pr"] for s, t in again.run["tasks"].items()} == {"a": 1, "b": 2}
-    assert world.runner.roles()[2:] == ["review", "review"]
-    assert world.final(again) == {"a": "merged", "b": "merged"}
+    assert world.runner.roles()[4:] == [] and world.final(again) == {"a": "merged", "b": "merged"}
 
 
 @pytest.mark.parametrize("since", ["claimed anew by another run", "taken on by another run"])
-def test_a_pr_the_stop_left_to_the_user_that_another_run_has_since_isnt_taken_back_by_the_run_started_again(world, monkeypatch, since):
-    stopped_with_two_prs(world, monkeypatch)
+def test_a_pr_left_to_the_user_that_another_run_has_since_isnt_taken_back_by_the_run_started_again(world, monkeypatch, since):
+    left_two_prs_to_the_user(world, monkeypatch)
     other = f"{so.socket.gethostname()}:other"
     if since.startswith("claimed"):
         path = "docs/tasks/in-progress/a.md"
@@ -1185,32 +1192,273 @@ def test_a_pr_the_stop_left_to_the_user_that_another_run_has_since_isnt_taken_ba
     assert set(again.run["left"]) == {"b"} and again.run["earlier"]["a"]["final"]["state"] == "user"
 
 
-def test_an_ended_run_started_again_naming_neither_pr_its_stop_left_leaves_both_to_the_user_and_says_what_its_earlier_start_did(world, monkeypatch):
-    stopped_with_two_prs(world, monkeypatch)
+def test_an_ended_run_started_again_naming_neither_pr_it_left_to_the_user_leaves_both_and_says_what_its_earlier_start_did(world, monkeypatch):
+    left_two_prs_to_the_user(world, monkeypatch)
     world.plan(("c", "--after", "a"))
     start_detached(world, monkeypatch, "c", "--run", "r", "--allow-outside-prereqs")
     again = world.make_driver(RUN_R)
     again.resume()
     world.drive_and_stop(again)
-    assert world.runner.roles()[2:] == [] and again.run["tasks"] == {}
+    assert world.runner.roles()[4:] == [] and again.run["tasks"] == {}
     assert blocked_alerts(again) == [BLOCKED + "  c: prerequisite a is in-progress, claimed by run r (going, but its earlier start left it to you): "
                                      "this run leaves it to whoever has it"]
     assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None)
 
 
-def test_a_pr_the_stop_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
-    stopped_with_two_prs(world, monkeypatch)
+def test_a_pr_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
+    left_two_prs_to_the_user(world, monkeypatch)
     world.plan(("c", "--after", "a"))
     start_detached(world, monkeypatch, "c", "--run", "r", "--allow-outside-prereqs")
     between = world.make_driver(RUN_R)
     between.resume()
     assert world.drive_and_stop(between).run["tasks"] == {}
-    start_detached(world, monkeypatch, "a", "--run", "r")
+    start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
     again = world.make_driver(RUN_R)
     assert set(again.run["left"]) == {"a"} and set(again.run["earlier"]) == {"b"}
     again.resume()
     world.drive(again)
-    assert world.runner.roles()[2:] == ["review"] and world.final(again) == {"a": "merged"}
+    assert world.runner.roles()[4:] == [] and world.final(again) == {"a": "merged"}
+
+
+def commits_then_works_on(world, slug="b"):
+    """A worker of run r that claims, branches, commits `part one`, leaves `draft.txt` uncommitted and goes on."""
+    def worker(call):
+        assert claims_for_r(world, call) == slug
+        (world.at(call.cwd) / "done.txt").write_text("done\n")
+        commit(call.cwd, "part one")
+        (world.at(call.cwd) / "draft.txt").write_text("half done\n")
+        return "RUNNING"
+    return worker
+
+
+def stop(world, d, now=False):
+    d.store.update_control(lambda c: c.update(stop=True, stop_now=now))
+    world.drive(d)
+    assert d.run["finished"]["how"] == "stopped"
+    return d
+
+
+def stopped_in_flight(world, monkeypatch):
+    """Run r stopped at once with a's PR #1 not reviewed yet, its reviewer at work, b's worker at work, with a commit and a
+    draft, and u's PR #2 left to the user, who reviews it."""
+    world.plan(("u", "--user-review", "check the layout"), ("a",), ("b",))
+    opens = opens_pr_for_r(world)
+    world.runner.behaviours["worker"] = [opens, commits_then_works_on(world), opens]
+    reviewer = world.review()
+    world.runner.behaviours["review"] = lambda call: "RUNNING" if "Task a," in call.prompt else reviewer(call)
+    d = run_r(world, monkeypatch, "u", "a", "b", "--merge", "all", "--concurrency", "3")
+    for _ in range(3):
+        d.tick()
+    assert world.final(d) == {"u": "user", "a": None, "b": None}
+    world.runner.behaviours["review"] = reviewer
+    return stop(world, d, now=True)
+
+
+def test_a_stop_leaves_its_tasks_in_flight_for_the_next_run_with_their_work_pushed_and_doesnt_ping_for_them(world, monkeypatch, capsys):
+    d = stopped_in_flight(world, monkeypatch)
+    assert world.final(d) == {"u": "user", "a": "stopped", "b": "stopped"}
+    assert remote_ref(world, "refs/heads/b") == sha(world.repo, "refs/heads/b~1")
+    assert subject(world.repo, "refs/heads/b~1") == "part one" and shown(world.repo, "refs/heads/b", "draft.txt") == "half done"
+    assert not remote_ref(world, "refs/sdd/owner/a")
+    assert "| a | #1 |  | stopped: left for the next run, at its review step |" in report_of(d)
+    assert "| b |  |  | stopped: left for the next run, at its worker step |" in report_of(d)
+    capsys.readouterr()
+    cli.print_status(d.store, False)
+    assert "  b\tstopped: left for the next run, at its worker step\n" in capsys.readouterr().out
+    assert not [p for p in world.pings.sent if p.startswith(("a:", "b:"))]
+
+
+@pytest.mark.parametrize("by", ["a fresh start naming them", "the run started again by name", "a run over every task", "an add to a run going"])
+def test_any_run_over_the_tasks_a_stop_left_takes_each_on_from_its_step_but_not_the_pr_left_to_the_user(world, monkeypatch, capsys, by):
+    stopped_in_flight(world, monkeypatch)
+    hints = claims_next(world, monkeypatch, capsys)
+    assert hints["a"].startswith("`sdd orchestrate start --detach a` takes PR #1 on, and so does `sdd orchestrate add a`")
+    assert hints["b"].startswith("`sdd orchestrate start --detach b` takes it on, and so does `sdd orchestrate add b`")
+    part_one, wip = sha(world.repo, "refs/heads/b~1"), sha(world.repo, "refs/heads/b")
+    before = len(world.runner.calls)
+    world.runner.behaviours["worker"] = world.push_pr
+    if by.startswith("the run"):
+        d = run_r(world, monkeypatch)
+    else:
+        if by.startswith("an add"):
+            world.plan(("c",))
+            world.runner.behaviours["worker"] = [world.runs_on, world.push_pr]
+        named = {"a fresh": ["u", "a", "b"], "an add ": ["c"]}.get(by[:7], [])
+        start_detached(world, monkeypatch, *named, "--run", "next", "--merge", "all", "--concurrency", "3")
+        d = world.make_driver("repo/.git/sdd-orchestrate/next")
+        d.resume()
+    if by.startswith("an add"):
+        d.tick()
+        before += 1
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "a", "b", "--run", "next"])
+        cli.main()
+        for _ in range(6):
+            world.clock.t += so.REFRESH_SECONDS + 1
+            d.tick()
+        assert world.final(d) == {"c": None, "a": "merged", "b": "merged"}
+    else:
+        world.drive(d)
+        assert world.final(d) == {"a": "merged", "b": "merged"}
+    calls = world.runner.calls[before:]
+    assert [c.role for c in calls if "Task a," in c.prompt] == ["review"]
+    worker, review = [c for c in calls if "Task b," in c.prompt]
+    assert (worker.role, review.role) == ("worker", "review") and len(calls) == 3
+    assert "The task is already claimed by this run: don't claim it again." in worker.prompt
+    assert f"the worktree is on branch b at {wip[:12]}" in worker.prompt and f"  {part_one[:12]} part one\n" in worker.prompt
+    assert "That attempt ended (stopped): left for the next run, at its worker step" in worker.prompt
+
+
+def test_a_start_whose_task_waits_on_one_a_stop_left_takes_that_one_on_through_its_target(world, monkeypatch):
+    stopped_in_flight(world, monkeypatch)
+    world.plan(("t", "--after", "b"))
+    world.runner.behaviours["worker"] = [world.push_pr, world.open_pr]
+    d = world.drive(world.driver("repo/.git/sdd-orchestrate/next", targets=["t"]))
+    assert world.final(d) == {"b": "merged", "t": "merged"}
+
+
+@pytest.mark.parametrize("policy", ["committed", "all", "none"])
+def test_a_fix_round_cut_off_by_a_stop_goes_on_with_its_commits_pushed_and_its_uncommitted_work_named(world, policy):
+    world.plan(("a",))
+    seen = {}
+
+    def cut_off(call):
+        seen["reviewed"] = sha(call.cwd)
+        (world.at(call.cwd) / "fix.txt").write_text("half\n")
+        seen["fix"] = commit(call.cwd, "half a fix") or sha(call.cwd)
+        (world.at(call.cwd) / "draft.txt").write_text("draft\n")
+        return "RUNNING"
+
+    def goes_on(call):
+        seen.update(head=sha(call.cwd), prompt=call.prompt)
+        return world.fix()(call)
+
+    world.runner.behaviours.update(review=world.review("0/0/1/0"), fix=[cut_off, goes_on])
+    base = "repo/.git/sdd-orchestrate"
+    first = world.driver(f"{base}/first", slugs=["a"], push_dropped=policy)
+    for _ in range(3):
+        first.tick()
+    stop(world, first, now=True)
+    assert first.run["tasks"]["a"]["final"]["reason"] == "left for the next run, at its fix step"
+    on_pr = seen["reviewed"] if policy == "none" else seen["fix"]  # never the WIP commit: a review would take it for finished
+    assert remote_ref(world, "refs/heads/a") == on_pr
+    assert (seen["fix"] in first.run["tasks"]["a"]["pushes"]) == (policy != "none")  # so it gets a review even if no fix answers it
+    wip =sha(world.repo, "refs/heads/a")
+    assert subject(world.repo, wip).startswith("WIP: ")
+    d = world.drive(world.driver(f"{base}/next", slugs=["a"]))
+    assert world.runner.roles() == ["worker", "review", "fix", "fix", "rereview"] and world.final(d) == {"a": "merged"}
+    assert seen["head"] == on_pr and sha(world.repo, "refs/sdd/attempts/a/1") == wip
+    assert f"kept as refs/sdd/attempts/a/1 (`git log -p {on_pr[:12]}..refs/sdd/attempts/a/1`)" in seen["prompt"]
+
+
+def test_a_pr_stopped_while_the_host_merges_it_goes_to_the_next_runs_merge_policy(world):
+    world.plan(("a",))
+    world.host.wait = True
+    base = "repo/.git/sdd-orchestrate"
+    first = world.driver(f"{base}/first", slugs=["a"])
+    for _ in range(3):
+        first.tick()
+    stop(world, first)
+    assert first.run["tasks"]["a"]["final"]["reason"] == "left for the next run, at its merge step" and world.requested() == [1]
+    d = world.drive(world.driver(f"{base}/next", slugs=["a"], merge="none"))
+    assert world.runner.roles() == ["worker", "review"]
+    assert d.run["tasks"]["a"]["final"]["reason"] == "approved; risk low is above merge=none"
+    assert world.requested() == []  # the merge the first run asked for would land it against this run's policy
+
+
+def test_a_question_answered_before_the_stop_doesnt_start_a_fix_ahead_of_the_review_still_to_come(world):
+    world.plan(("a",))
+    world.on_main(ask_q, "ask q")
+    world.on_main(answer_q, "answer q")
+    base = "repo/.git/sdd-orchestrate"
+    first = world.driver(f"{base}/first", slugs=["a"])
+    first.tick()
+    stop(world, first)
+    world.drive(world.driver(f"{base}/next", slugs=["a"]))
+    assert world.runner.roles() == ["worker", "review"] and world.merged() == [1]
+
+
+@pytest.mark.parametrize("since", ["released and claimed by a session", "left to the user by the run that took it on"])
+def test_a_task_a_stop_left_that_someone_had_since_is_taken_on_by_no_run(world, monkeypatch, since):
+    world.plan(("b",))
+    world.runner.behaviours["worker"] = [commits_then_works_on(world)]
+    first = run_r(world, monkeypatch, "b", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    world.clock.t += 1
+    if since.startswith("released"):
+        path = "docs/tasks/in-progress/b.md"
+        stamp = f" a1b2c3 run={so.socket.gethostname()}:r\n"
+        world.on_main(lambda p: (p / path).write_text((p / path).read_text().replace(stamp, " d4e5f6\n")), "claim b anew")
+    else:
+        world.runner.behaviours["worker"] = [world.push_pr]
+        taker = world.drive_and_stop(world.driver("repo/.git/sdd-orchestrate/taker", slugs=["b"], merge="none"))
+        assert world.final(taker) == {"b": "user"}
+    ran = len(world.runner.calls)
+    fresh = world.drive_and_stop(world.driver("repo/.git/sdd-orchestrate/next", slugs=["b"]))
+    again = world.drive_and_stop(run_r(world, monkeypatch))
+    assert len(world.runner.calls) == ran and fresh.run["tasks"] == again.run["tasks"] == {}
+    assert "left" not in again.run  # or it would take on a PR the session opened
+
+
+def test_a_stopped_task_whose_branch_is_checked_out_elsewhere_waits_for_the_user_and_frees_its_lock(world, monkeypatch):
+    world.plan(("b",))
+    world.runner.behaviours["worker"] = [commits_then_works_on(world), world.push_pr]
+    first = run_r(world, monkeypatch, "b", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    mine = os.path.join(world.backend.root, "mine")
+    vcs(world.repo).worktree_add(mine, branch="b")
+    d = world.driver("repo/.git/sdd-orchestrate/next", slugs=["b"])
+    world.until_blocked(d)
+    assert len([p for p in world.pings.sent if p.startswith(f"b: this run can't take it on: its branch b is checked out in {mine}")]) == 1
+    assert not remote_ref(world, "refs/sdd/owner/b")
+    vcs(world.repo).worktree_remove(mine)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"b": "merged"}
+
+
+def test_a_stopped_task_is_taken_on_at_a_later_refresh_when_the_remote_goes_away_while_the_run_takes_it(world, monkeypatch):
+    world.plan(("b",))
+    world.runner.behaviours["worker"] = [commits_then_works_on(world), world.push_pr]
+    first = run_r(world, monkeypatch, "b", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    head, outages = so.Driver.remote_head, [so.Unreachable(["git", "ls-remote"], "Could not resolve host: example.com")]
+
+    def remote_head(self, slug):
+        if outages:
+            raise outages.pop()
+        return head(self, slug)
+
+    monkeypatch.setattr(so.Driver, "remote_head", remote_head)
+    d = world.driver("repo/.git/sdd-orchestrate/next", slugs=["b"])
+    assert not outages and d.run["tasks"] == {}
+    world.drive(d)
+    assert world.final(d) == {"b": "merged"}
+
+
+def test_a_run_still_stopping_has_its_tasks_until_it_ended():
+    state = {"pid": os.getpid(), "finished": None, "tasks": {"a": {"started": 1, "final": {"state": "stopped"}}}}
+    assert so.run_having([("r", state)], "a")[3] and so.left_by_ended_run([("r", state)], "a") is None
+    state["finished"] = {"how": "stopped"}
+    assert so.left_by_ended_run([("r", state)], "a")[0] == "r"
+
+
+def test_a_worker_stopped_before_its_first_commit_is_followed_by_one_on_the_claimed_tasks_branch_at_main(world, monkeypatch):
+    world.plan(("b",))
+
+    def claims_only(call):
+        claims_for_r(world, call)
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = [claims_only, world.push_pr]
+    first = run_r(world, monkeypatch, "b", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    d = world.drive(run_r(world, monkeypatch))
+    assert world.final(d) == {"b": "merged"}
+    assert "An earlier attempt left nothing on its branch: the worktree is on branch b at origin/main." in world.runner.calls[1].prompt
 
 
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
@@ -1647,7 +1895,7 @@ def test_a_stopped_run_keeps_its_tasks_uncommitted_work_on_their_branch(world):
     d.tick()
     d.store.update_control(lambda c: c.update(stop_now=True))
     d.tick()
-    assert d.run["tasks"]["c"]["final"]["state"] == "user" and not world.at(d.worktree("c")).exists()
+    assert d.run["tasks"]["c"]["final"]["state"] == "stopped" and not world.at(d.worktree("c")).exists()
     assert subject(world.repo, "refs/heads/c") == (
         "WIP: uncommitted work of the dropped attempt (the run stopped before this task's next step)")
 
@@ -2360,7 +2608,7 @@ def test_a_drop_puts_work_left_on_a_detached_head_on_the_existing_branch_only_wh
 
 
 @pytest.mark.parametrize("ends, pr_find", [("drop", "down"), ("stop", "up"), ("stop", "down")])
-def test_a_dropped_or_stopped_attempt_whose_branch_may_have_an_unreported_pr_pushes_nothing_to_it(world, ends, pr_find):
+def test_a_branch_that_may_have_an_unreported_pr_gets_the_commits_of_a_stopped_attempt_and_nothing_of_a_dropped_one(world, ends, pr_find):
     world.plan(("c",))
     seen = {}
 
@@ -2369,10 +2617,12 @@ def test_a_dropped_or_stopped_attempt_whose_branch_may_have_an_unreported_pr_pus
         seen["pr_head"] = sha(call.cwd)
         (world.at(call.cwd) / "late.txt").write_text("late\n")
         commit(call.cwd, "late")
+        seen["late"] = sha(call.cwd)
+        (world.at(call.cwd) / "draft.txt").write_text("draft\n")
         return "stopped=needs re-planning" if ends == "drop" else "RUNNING"
 
     world.runner.behaviours["worker"] = [opens_pr_and_goes_on]
-    d = world.driver()
+    d = world.driver(push_dropped="all")  # a WIP commit stays off a PR even so
     d.tick()
     if pr_find == "down":
         world.fake.outage("pr_find")
@@ -2381,7 +2631,9 @@ def test_a_dropped_or_stopped_attempt_whose_branch_may_have_an_unreported_pr_pus
     world.clock.t += 1
     d.tick()
     assert d.run["tasks"]["c"]["final"]
-    assert remote_ref(world, "refs/heads/c") == seen["pr_head"] != sha(world.repo, "refs/heads/c")
+    assert remote_ref(world, "refs/heads/c") == seen["late" if ends == "stop" else "pr_head"] != sha(world.repo, "refs/heads/c")
+    if (ends, pr_find) == ("stop", "up"):
+        assert d.run["tasks"]["c"]["pr"] == 1 and d.run["tasks"]["c"]["final"]["step"] == "review"
 
 
 def test_a_look_whose_remote_cant_be_listed_fails_rather_than_finding_no_attempt(world):
@@ -2433,7 +2685,7 @@ def test_a_run_stopped_while_the_host_merges_a_pr_pushes_nothing_back_to_its_bra
     monkeypatch.setattr(d, "check_merge", lambda slug, t: None)
     d.store.update_control(lambda c: c.update(stop_now=True))
     d.tick()
-    assert d.run["tasks"]["c"]["final"]["reason"] == "the run stopped while the host merges PR #1"
+    assert d.run["tasks"]["c"]["final"]["reason"] == "left for the next run, at its merge step"
     assert not remote_ref(world, "refs/heads/c")
 
 
@@ -4989,7 +5241,7 @@ def test_stop_lets_the_running_agent_finish_and_ends_the_run_without_a_next_step
     world.drive(d)
     assert world.runner.roles() == ["worker"]
     assert d.run["finished"]["how"] == "stopped"
-    assert d.run["tasks"]["a"]["final"]["state"] == "user"
+    assert d.run["tasks"]["a"]["final"]["state"] == "stopped"
     assert blocked_alerts(d) == [] and "## Never started\n- b: the run ended before it started\n" in report_of(d)
 
 

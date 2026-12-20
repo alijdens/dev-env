@@ -790,7 +790,8 @@ def main():
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.set_defaults(fn=cmd_status)
 
-    s = sub.add_parser("stop", help="pick nothing new and let in-flight agents finish their step; --now also stops them")
+    s = sub.add_parser("stop", help="pick nothing new and let in-flight agents finish their step; --now also stops them. "
+                       "The tasks in flight stay in progress, their work pushed, for the next run over them to take on")
     s.add_argument("--now", action="store_true")
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.set_defaults(fn=control_cmd(set_stop))
