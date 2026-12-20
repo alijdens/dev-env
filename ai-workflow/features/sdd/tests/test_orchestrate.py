@@ -1849,6 +1849,22 @@ def test_a_triage_that_never_started_leaves_the_step_its_triage(world, monkeypat
     assert world.runner.roles()[-1] == "triage" and world.final(again) == {"c": None}
 
 
+def test_a_triage_of_a_failed_reap_that_never_started_still_runs(world, monkeypatch):
+    world.plan(("c",))
+    world.runner.behaviours["triage"] = lambda call: "RUNNING"
+    d = world.driver()
+
+    def fails(*args):
+        raise so.Failure(["git", "reset"], "no")
+
+    monkeypatch.setattr(d, "handle_worker", fails)
+    dies_as_it_starts(world, monkeypatch, d, "triage")
+    again = world.make_driver()
+    again.resume()
+    again.tick()
+    assert world.runner.roles() == ["worker", "triage"]
+
+
 @pytest.mark.parametrize("worker", ["still running", "gone"])
 def test_a_dead_runs_lock_stays_while_the_agent_it_never_saved_the_pid_of_runs(world, monkeypatch, worker):
     world.plan(("a",))

@@ -682,7 +682,7 @@ class Driver:
             if agent["pid"] is None and not self.store.agent_log_size(agent["log"]):
                 t["agents"].pop()
                 t["agent"] = None
-                if agent.get("step"):
+                if agent.get("step") not in (None, "reap"):  # a failed `reap` has no agent left to fail again on
                     del t["attempts"][f"triage:{agent['step']}"]  # no triage ran: the step, failing again, gets one
                 else:
                     t["redo"] = redo_of(agent)
