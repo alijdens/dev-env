@@ -362,13 +362,15 @@ class Driver:
 
     # --- setup -------------------------------------------------------------------------------
 
-    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None, earlier=None):
+    def start(self, settings, added=(), stored=False, left=None, outside_ok=False, let_go=None, earlier=None, given=(), force=False,
+              choice=None, command=None):
         """A new run: the orchestrator's worktree at origin/main, the start commit, and the task set. `added`: tasks
         a run over every task had added, taken in as `add` does. `stored`: the scope is an ended run's, whose
         tasks may have left main since. `left`: the tasks the ended run of this name left unfinished, by slug, with
         its record of each (`left_unfinished`). `outside_ok`: the user allowed tasks waiting on prerequisites
         outside the run (`refuse_outside_prereqs`). `let_go`: its records of those it dropped or left to the user (`let_go`).
-        `earlier`: the tasks that ended run let go (`earlier_starts`)."""
+        `earlier`: the tasks that ended run let go (`earlier_starts`). `given`: the tasks and targets on the command line,
+        which `force` and `choice` are about (`taking_back`, whose `command` this is). Returns what it prints."""
         created = not self.vcs.is_dir(self.orch)
         self.ensure_orchestrator_worktree()
         main = self.at(self.orch).rev_parse(f"{REMOTE}/{self.default_branch()}")
@@ -406,6 +408,9 @@ class Driver:
                     self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
             # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
             self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
+            forced, lines = self.taking_back([s for s in dict.fromkeys(given) if s in self.list], force, choice or {}, command)
+            self.run["forced"] = forced
+            self.run["chosen"] = {s: choice for s in given if s not in forced} if choice else {}
             if not outside_ok:
                 self.refuse_outside_prereqs(settings["targets"] or settings["slugs"], "start")
         except Error:
@@ -413,8 +418,199 @@ class Driver:
                 self.vcs.worktree_remove(self.orch)
             raise
         self.store.write("control.json", {})  # the ended run's `stop` would keep this one from taking a PR on
+        for slug, t in self.run["earlier"].items():
+            if ((t.get("final") or {}).get("state") == "dropped" and slug not in given
+                    and quietly(self.pr_find, slug, failing=Error) == []):
+                self.notice(f"{slug}: dropped by this run and still claimed, so left out: `sdd orchestrate add {slug} --run {self.name}` "
+                            "shows what forcing it would do", slug=slug)
         self.adopt()
         self.save()
+        return lines
+
+    # --- taking back what a run dropped --------------------------------------------------------
+
+    def dropped_record(self, slug):
+        """(run name, its record) when the newest record a run of this machine has of the task says it dropped it."""
+        found = newest_record(self.every_run(), slug)
+        return (found[0], found[2]) if found and (found[2].get("final") or {}).get("state") == "dropped" else None
+
+    def every_run(self):
+        """`runs`, with this run as it is now rather than as it last saved."""
+        return [(n, s) for n, s in self.runs() if n != self.name] + ([(self.name, self.run)] if self.run else [])
+
+    def claim_now(self, slug):
+        """The `claimed:` stamp the remote's main has for the task, or None when it isn't in progress there."""
+        tasks = plain(ops.list_tasks(self.main_files()))
+        return next((t["claimed"] for t in tasks if t["slug"] == slug and t["state"] == "in-progress"), None)
+
+    def claim_at_drop(self, slug, record):
+        """The claim stamp main had when the run dropped the task, or None when it can't be told (not claimed yet, or a record
+        of a run whose data isn't in the repo from before it kept the stamp)."""
+        snap = record.get("dropped_on") or {}
+        rel = self.data_rel()
+        if rel is None or not snap.get("main"):
+            return snap.get("claim")
+        path = os.path.join(rel, "tasks/in-progress", f"{slug}.md")
+        text = quietly(self.at(self.orch).read_file, path, rev=snap["main"], default="", failing=FileNotFoundError)
+        m = re.search(r"^claimed: (.*)$", text, re.M)
+        return m.group(1).strip() if m else None
+
+    def force_refusal(self, slug, name, record, claimed):
+        """Why `--force` doesn't take back a task run `name` dropped, `claimed` being its claim on main; None when it does."""
+        busy = self.run_elsewhere(slug)
+        if busy:
+            return f"is {busy}"
+        lock = self.lock_holder(self.owner_ref(slug))[0]
+        if lock and lock != self.me and not self.lock_left(lock, slug):
+            return f"is locked by {describe_holder(lock)}"
+        by = claim_run(claimed)
+        if not by:
+            return "is claimed outside a run"
+        host_name, _, run_name = by.rpartition(":")
+        if host_name != socket.gethostname():
+            return f"is claimed by {describe_holder(by)}, which this machine can't check"
+        if run_name not in dict(self.every_run()):
+            return f"is claimed by run {run_name}, which has {NO_STATE}"
+        before = self.claim_at_drop(slug, record)
+        if claimed != before if before else by != run_id(name):
+            return f"was claimed again since the drop, by run {run_name}"
+        return None
+
+    def taking_back(self, slugs, force, choice, command):
+        """What an `add` or a `start` naming `slugs` does about those a run here dropped that main still has claimed, with no
+        open PR. With `force`, ({slug: what the driver checks is unchanged}, the lines saying what is taken); without, it
+        raises with those lines and the `command` that forces it. It raises too for a task `--force` can't take. Taking a
+        claim and a drop over is the user's call (rule: 2026-10-31-the-user-owns-the-decisions)."""
+        forced, lines, refused = {}, [], []
+        for slug in slugs:
+            info = self.list.get(slug)
+            if not info or info["state"] != "in-progress":
+                continue
+            dropped = self.dropped_record(slug)
+            if not dropped:
+                record = newest_record(self.every_run(), slug)
+                # Another's: a run going here works on it, or no run here has heard of it.
+                others = record[3] and record[0] != self.name if record else True
+                if force and others and self.pr_find(slug) == []:
+                    refused.append(f"{slug} {self.held_outside(slug, info)['text']}")
+                elif choice:
+                    refused.append(f"{slug}: --fresh and --from apply to a task not started, or one a run dropped that has no open PR")
+                continue
+            if self.pr_find(slug):
+                if choice:
+                    refused.append(f"{slug}: it has an open PR, which --fresh and --from don't apply to")
+                continue
+            name, record = dropped
+            claimed = self.claim_now(slug)
+            if claimed is None:
+                continue  # released meanwhile: nothing to override
+            why = self.force_refusal(slug, name, record, claimed)
+            point = None
+            if not why:
+                point, why = self.resume_point(slug, act=False, choice=choice)
+                why = why and f"waits for you: {why}"
+            if why:
+                refused.append(f"{slug}: it can't be taken back, as it {why}" if not why.startswith("waits") else f"{slug} {why}")
+                continue
+            forced[slug] = {"claim": claimed, "choice": choice, **self.point_key(point)}
+            lines += self.force_lines(slug, name, record, claimed, point, choice)
+        if refused:
+            raise Error("\n".join(refused))
+        if forced and not force:
+            alternative = " or ".join(f"`sdd release {s}`" for s in forced)
+            raise Error("it takes --force to take back what a run dropped and main still has claimed; nothing was done.\n" + "\n".join(lines) +
+                        f"\nwith --force: `{command} --force`; a session shows the user the above and asks before it runs that.\n"
+                        f"or re-plan first: {alternative}")
+        return forced, lines
+
+    @staticmethod
+    def point_key(point):
+        point = point or {}
+        return {"head": point.get("head"), "aside": point.get("aside", [])}
+
+    def force_lines(self, slug, name, record, claimed, point, choice):
+        """What forcing `slug` takes over and overrides, for the user to decide on."""
+        main = f"{REMOTE}/{self.default_branch()}"
+        head = (point or {}).get("head")
+        if choice.get("fresh"):
+            takes = f"starts from {main} (--fresh)"
+        elif not head:
+            takes = f"nothing was kept: it starts from {main}"
+        else:
+            commits = self.ahead_of_main(head)
+            wip = sum(1 for _, subject in commits if subject.startswith(WIP_SUBJECT))
+            remote = self.remote_head(slug)
+            where = ("pushed" if remote and self.is_ancestor(head, remote) else
+                     f"pushed up to {remote[:12]}" if remote and self.is_ancestor(remote, head) else "local only")
+            source = f" (--from {choice['from']})" if choice else ""
+            takes = (f"resumes branch {slug} at {head[:12]}{source}: {len(commits)} commit{'' if len(commits) == 1 else 's'} {main} lacks"
+                     f"{f', {wip} WIP' if wip else ''}; {where}")
+            wt = self.worktree(slug)
+            if (point or {}).get("reuse") and self.at(wt).status_porcelain().strip():
+                takes += f"; the uncommitted changes in {wt} are committed as WIP first"
+        aside = (point or {}).get("aside", [])
+        if aside:
+            takes += f"; {', '.join(h[:12] for h in aside)} is archived under {ATTEMPT_REFS}{slug}/ and left behind"
+            if point["drop_remote"]:
+                takes += f", and the branch {slug} is deleted on {REMOTE}"
+        final = record["final"]
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(final["at"]))
+        return [f"{slug}:", f"  takes over: {takes}",
+                f"  overrides: the drop by run {name or '(unnamed)'} on {when} ({final['reason']}), and the claim on main ({claimed})"]
+
+    def queue_forced(self, slug):
+        """Whether the forced take of `slug` can start once a slot is free."""
+        return (slug not in self.run.get("skipped", {}) and not self.unmet(slug)
+                and (not self.over_budget() or slug in self.run["tasks"]))
+
+    def unmet(self, slug):
+        return [p for p in self.list.get(slug, {}).get("after", []) if self.list.get(p, {}).get("state") != "done"]
+
+    def force_changed(self, slug, request):
+        """What differs from what the user's `--force` command printed, or why the task can't be taken back any more."""
+        claimed = self.claim_now(slug)
+        if claimed != request["claim"]:
+            return f"its claim changed: {claimed or 'main no longer has it in progress'}, where it was {request['claim']}"
+        dropped = self.dropped_record(slug)
+        if not dropped:
+            return f"it {f'is {self.run_elsewhere(slug)}' if self.run_elsewhere(slug) else 'is no longer a dropped task'}"
+        why = self.force_refusal(slug, *dropped, claimed)
+        if why:
+            return f"it {why}"
+        prs = self.pr_find(slug)
+        if prs:
+            return f"it has an open PR now (#{', #'.join(prs)})"
+        point, why = self.resume_point(slug, act=False, choice=request["choice"])
+        if why:
+            return why
+        key = self.point_key(point)
+        if key != {k: request[k] for k in key}:
+            heads = ", ".join(h[:12] for h in [key["head"], *key["aside"]] if h) or "none"
+            return f"the head to resume changed (now {heads})"
+        return None
+
+    def take_forced(self, slug):
+        """One forced take (`taking_back`), once a slot is free: refused if what the user confirmed changed, else the task's
+        lock, then the pick."""
+        request = self.run["forced"][slug]
+        try:
+            changed = self.force_changed(slug, request)
+        except errors.Unreachable:
+            raise
+        except Error:
+            return  # the remote or the host couldn't tell: the next pass tries again
+        taken = None if changed else self.take_owner(slug, "forced by the user")
+        if taken is False:
+            changed = f"it is locked by {describe_holder(self.holders[slug])}"
+        if changed:
+            del self.run["forced"][slug]
+            self.notice(f"{slug}: not forced, {changed}; `sdd orchestrate add {slug} --run {self.name}` shows what forcing it would do now",
+                        slug=slug, blocking=True)
+        elif taken:
+            self.take(slug, request)
+            t = self.run["tasks"].get(slug)
+            if not t or t["final"]:
+                self.push(f":{self.owner_ref(slug)}")
 
     def resume(self):
         self.run["pid"] = os.getpid()
@@ -654,7 +850,9 @@ class Driver:
             return None
         old = self.run["tasks"].get(slug)
         task = self.new_task(slug, wt)
-        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
+        if old:
+            task["earlier"] = old.get("earlier", []) + ([old["final"]] if old["final"] else [])
+        task.update(pr=pr,seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
         if old:
             # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where it was.
             since = old.get("held_since") or (old["final"] or {}).get("at")
@@ -950,7 +1148,8 @@ class Driver:
         taken = {}
 
         def take(c):
-            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []), added=c.pop("add", []))
+            taken.update(targets=c.pop("targets", None), resumed=c.pop("continue", []), added=c.pop("add", []),
+                         forced=c.pop("force", {}), chosen=c.pop("chosen", {}))
 
         self.store.update_control(take)
         if taken["targets"] is None and not taken["resumed"] and not taken["added"]:
@@ -978,9 +1177,9 @@ class Driver:
             except Failure:
                 self.notice(f"continue {target}: it isn't a task on main")
         if taken["added"]:
-            self.add(taken["added"])
+            self.add(taken["added"], taken["forced"], taken["chosen"])
 
-    def add(self, slugs):
+    def add(self, slugs, forced=None, chosen=None):
         """Tasks the user added (`sdd orchestrate add`), taken in as the run's start command would have: as targets
         after its own, or into its task list. Only the user's command grows a run (adr: 2026-11-28-a-deterministic-driver-runs-orchestration)."""
         if self.stopping():
@@ -993,7 +1192,11 @@ class Driver:
                 refused.append(f"{slug} {why}")
                 continue
             listed = slug in (self.run["allowed"] or []) and not self.skips_for_needs(slug)  # taking its PR on lists it too
-            if self.list[slug]["state"] == "in-progress":
+            if chosen and slug in chosen:
+                self.run.setdefault("chosen", {})[slug] = chosen[slug]
+            if forced and slug in forced:
+                self.run.setdefault("forced", {})[slug] = forced[slug]  # taken by the pick, which checks it again
+            elif self.list[slug]["state"] == "in-progress":
                 # Its open PR is taken on through the task's lock: now, or once what holds it is gone.
                 kind, text = self.adopt_one(slug, say=False)
                 if kind == "not":
@@ -1032,7 +1235,7 @@ class Driver:
         t = self.run["tasks"].get(slug)
         if task["state"] == "in-progress":
             # Covering it isn't having it: an add takes its PR on, unless this run or one going here works on it.
-            if (t and not t["final"]) or slug in self.run.get("take_on", []):
+            if (t and not t["final"]) or slug in self.run.get("take_on", []) or slug in self.run.get("forced", {}):
                 return "is in the run already"
             found = run_having(self.runs(), slug, self.name)
             return self.held_outside(slug, task)["text"] if found and found[3] else None
@@ -1081,7 +1284,8 @@ class Driver:
         blocks = []
         prereqs = {slug: sorted(self.plan(slug) - {slug}) for slug in given}
         # Once per prerequisite, however many given tasks wait on it: it asks the remote.
-        left = {p: self.left_to_others(p) for p in sorted(set().union(*prereqs.values())) if self.list[p]["state"] == "in-progress"}
+        left = {p: self.left_to_others(p) for p in sorted(set().union(*prereqs.values()))
+                if self.list[p]["state"] == "in-progress" and p not in self.run.get("forced", {})}
         for slug in given:
             rows = []
             for p in prereqs[slug]:
@@ -1264,7 +1468,7 @@ class Driver:
                     info["paused"] = "isn't a task on main any more (removed or renamed): `sdd orchestrate targets` sets the run's targets"
                     self.notice(f"target {target} {info['paused']}", blocking=True)
                 continue
-            if task["state"] not in ("todo", "tech-debt", "bug") and target not in self.run["tasks"]:
+            if task["state"] not in ("todo", "tech-debt", "bug") and target not in self.run["tasks"] and target not in self.run.get("forced", {}):
                 outside = self.held_outside(target, task)
                 if outside != info.get("outside"):
                     info["outside"] = outside
@@ -2001,13 +2205,16 @@ class Driver:
             # Not a release: the fresh start it leads to wants the PR closed, and its reviews and work are lost.
             hint = (f"; once what stopped it is settled, `sdd orchestrate rework {slug} -m \"<finding>\"` sends PR #{pr} back with what to fix, "
                     f"or `sdd orchestrate add {slug} --run {self.name}` takes it on as it stands while this run is going")
-        elif kept:
-            hint = f"; {self.kept_line(slug, kept)}; " + (
-                f"`sdd release {slug}` re-plans it, and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's"
-                if claimed else f"{again}, resuming from the branch" if again else "a run that takes it again resumes from the branch")
         else:
-            hint = (f"; once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still going, or a new run does"
-                    if claimed else f"; {again}" if again else "")
+            shows = f"`sdd orchestrate add {slug} --run {self.name}` shows what taking it back would do; "
+            if kept:
+                hint = f"; {self.kept_line(slug, kept)}; " + (
+                    f"{shows}`sdd release {slug}` re-plans it, and the retake resumes from the branch: this run's when it is ready, if it "
+                    "is still going, or a new run's" if claimed else
+                    f"{again}, resuming from the branch" if again else "a run that takes it again resumes from the branch")
+            else:
+                hint = (f"; {shows}once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still "
+                        "going, or a new run does" if claimed else f"; {again}" if again else "")
         self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
 
     def open_pr(self, slug):
@@ -2114,15 +2321,15 @@ class Driver:
         nobody acted on stays final."""
         rel = self.data_rel()
         info = self.list.get(slug)
-        unseen = False
+        unseen, stamp = False, None
         if rel is not None:
             claimed, sha = self.claimed_on_main(slug, rel)
         else:
-            tasks = plain(ops.list_tasks(self.main_files()))
-            claimed, sha = any(x["slug"] == slug and x["state"] == "in-progress" for x in tasks), None
+            stamp = self.claim_now(slug)
+            claimed, sha = stamp is not None, None
             unseen = claimed and (info or {}).get("state") != "in-progress"
         # `after` is None when the run hasn't read main yet (a resume with the remote out of reach): no change can be told from it.
-        return {"main": sha, "claimed": claimed, "unseen": unseen, "after": sorted(info["after"]) if info else None}
+        return {"main": sha, "claimed": claimed, "claim": stamp, "unseen": unseen, "after": sorted(info["after"]) if info else None}
 
     def predates(self, snap):
         """Whether the run's view of main is older than `snap` (`main_snapshot`): a claim made since the last refresh isn't
@@ -2131,14 +2338,15 @@ class Driver:
             return not self.at(self.orch).merge_base_is_ancestor(snap["main"], self.run["main_seen"])
         return bool(snap.get("unseen"))
 
-    def resume_point(self, slug, act=True):
+    def resume_point(self, slug, act=True, choice=None):
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
         head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
         the task waits for the user: a worktree at its path on another branch, or one that can't be removed, a directory
         there that isn't a worktree, the branch checked out elsewhere, work left uncommitted there behind a newer pushed
         head, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume.
         Only with `act` (a pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another
-        run's worker may be at work there."""
+        run's worker may be at work there. `choice`: the user's `--fresh` or `--from`, which names the start in place of the
+        branch's heads (`chosen_point`), diverged ones included."""
         wt, ref, main = self.worktree(slug), f"refs/heads/{slug}", f"{REMOTE}/{self.default_branch()}"
         reuse, remote = False, self.remote_head(slug)
         for path, checked_out in list(self.worktrees()):
@@ -2157,7 +2365,7 @@ class Driver:
             if self.at(wt).status_porcelain().strip():
                 # Committed behind a newer pushed head, the work would read as diverged from it; how it goes on that head
                 # is the user's call, and the refresh's look, which changes nothing, has to see the same wait.
-                if remote and self.vcs.rev_parse(ref) != remote and self.is_ancestor(ref, remote):
+                if not choice and remote and self.vcs.rev_parse(ref) != remote and self.is_ancestor(ref, remote):
                     return None, (f"the work left uncommitted in {wt} is behind {remote[:12]}, the newer head of {slug} on "
                                   f"{REMOTE}: stash it, `git merge --ff-only {REMOTE}/{slug}` and pop it there, or set it aside")
                 if act:
@@ -2175,6 +2383,8 @@ class Driver:
                         return None, f"the worktree at {wt} couldn't be removed: {last_line(e)}"
                 self.vcs.branch_delete(slug)
             reuse, local = False, None
+        if choice:
+            return self.chosen_point(slug, choice, local, remote, reuse)
         if remote and not self.ahead_of_main(remote):
             remote = None
         if local and remote and local != remote:
@@ -2187,6 +2397,21 @@ class Driver:
                               f"in both places (`git push --force {REMOTE} {slug}`, or `git branch -f {slug} {REMOTE}/{slug}`)")
         head = local or remote
         return ({"head": head, "reuse": reuse}, None) if head else (None, None)
+
+    def chosen_point(self, slug, choice, local, remote, reuse):
+        """`resume_point` for `--fresh` or `--from`: `head` is None to start from main, `aside` the heads left behind, which
+        are archived, and `drop_remote` whether the pushed branch is in the way of a push from the new head."""
+        source = choice.get("from")
+        head = None
+        if source:
+            head = {"local": local, "remote": remote}[source] if source in ("local", "remote") else \
+                self.vcs.rev_parse(f"{source}^{{commit}}", check=False)
+            if not head or not self.ahead_of_main(head):
+                return None, f"--from {source} has no commits main lacks to resume (--fresh starts from main)"
+        start = head or self.vcs.rev_parse(f"{REMOTE}/{self.default_branch()}")
+        aside = list(dict.fromkeys(h for h in (local, remote) if h and self.ahead_of_main(h) and not self.is_ancestor(h, start)))
+        drop_remote = bool(remote) and not self.is_ancestor(remote, start)
+        return {"head": head, "reuse": reuse, "aside": aside, "drop_remote": drop_remote and remote}, None
 
     def remote_head(self, slug):
         """The head of the task's branch on the remote, fetched, or None when it isn't pushed."""
@@ -2229,17 +2454,58 @@ class Driver:
 
     def resume_on(self, slug, point):
         """The task's worktree on its branch at the head to resume, after archiving that head. Returns the archive ref."""
-        wt, head = self.worktree(slug), point["head"]
+        head = point["head"]
         archived = self.archive(slug, head)
-        if point["reuse"]:
+        self.set_aside(slug, point)
+        self.put_on_branch(slug, head, point["reuse"], chosen="aside" in point)
+        return archived
+
+    def put_on_branch(self, slug, head, reuse, chosen=False):
+        wt = self.worktree(slug)
+        if reuse:
             at = self.at(wt)
             if at.rev_parse("HEAD") != head:
-                at.merge_ff_only(head)
+                if chosen:
+                    at.reset_hard(head)  # what it had is archived (`set_aside`)
+                else:
+                    at.merge_ff_only(head)
         else:
             self.vcs.branch_force(slug, head)
             self.vcs.make_dir(self.wt_root)
             self.vcs.worktree_add(wt, branch=slug)
-        return archived
+
+    def set_aside(self, slug, point):
+        """Archives the heads a chosen start leaves behind, and deletes the pushed branch when a push from the new head
+        couldn't fast-forward it, once the remote has its head archived."""
+        refs = {head: self.archive(slug, head) for head in point.get("aside", [])}
+        remote = point.get("drop_remote")
+        if not remote:
+            return refs
+        archived = quietly(self.vcs.ls_remote, REMOTE, f"{ATTEMPT_REFS}{slug}/*", retry=False, default=[])
+        if not any(sha == remote for sha, _ in archived):
+            ref = refs.get(remote) or self.archive(slug, remote)
+            failed = self.push(f"{remote}:{ref}", self.repo)
+            if failed:
+                raise failed
+        failed = self.push(f":refs/heads/{slug}", self.repo, lease=(f"refs/heads/{slug}", remote))
+        if failed:
+            raise failed
+        return refs
+
+    def fresh_on(self, slug, point, claimed):
+        """The task's worktree for a `--fresh` start: on the branch at main for a claimed task, whose worker doesn't make
+        one; else detached, with no branch, as a first pick's. Returns the archive refs of what it leaves behind."""
+        wt, main = self.worktree(slug), f"{REMOTE}/{self.default_branch()}"
+        refs = self.set_aside(slug, point)
+        if claimed:
+            self.put_on_branch(slug, self.vcs.rev_parse(main), point["reuse"], chosen=True)
+        else:
+            if point["reuse"]:
+                self.vcs.worktree_remove(wt, force=False)
+            self.vcs.branch_delete(slug)
+            self.vcs.make_dir(self.wt_root)
+            self.vcs.worktree_add(wt, main)
+        return list(refs.values())
 
     def resume_lines(self, slug, head, archived, old):
         """What the worker resuming an earlier attempt is told: the branch and its commits, why that attempt ended, what
@@ -2279,6 +2545,16 @@ class Driver:
             lines.append(f"Its PR #{pr} is still open on the branch: push to it and report it as pr=, without opening another.")
         lines.append(f"Merge {main} into the branch (never rebase), then keep, adapt or restart the work against the brief, and report "
                      "resumed=kept|adapted|restarted: <why>.")
+        return lines
+
+    def fresh_lines(self, slug, refs, old):
+        """What the worker of a `--fresh` start is told."""
+        final = (old or {}).get("final") or {}
+        lines = [f"The user chose to start it over from {REMOTE}/{self.default_branch()}: don't build on an earlier attempt."]
+        if refs:
+            lines.append(f"Its work is kept as {', '.join(refs)}.")
+        if final.get("reason"):
+            lines.append(f"That attempt ended ({final.get('state')}): {final['reason']}")
         return lines
 
     def changed_since_drop(self, slug, old):
@@ -2331,7 +2607,24 @@ class Driver:
         # kept has only the drop's.
         before = t.get("after", snap["after"])
         # Ready now, so a task claimed at the drop has been released since.
-        return snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", [])))
+        if snap["claimed"] or (before is not None and before != sorted(self.list.get(slug, {}).get("after", []))):
+            return True
+        return (t.get("final") or {}).get("state") == "dropped" and self.redefined(slug, snap)
+
+    def redefined(self, slug, snap):
+        """Whether main changed the task's file or specs after the drop, by commit, as `forward_changes` tells."""
+        rel = self.data_rel()
+        if rel is None or not snap["main"]:
+            return False
+        orch, main = self.at(self.orch), self.run["main_seen"]
+        files = quietly(orch.list_files, os.path.join(rel, "tasks") + "/", rev=main, default=[])
+        paths = [f for f in files if os.path.basename(f) == f"{slug}.md"]
+        paths += [os.path.join(rel, "specs", f"{s}.md") for s in self.list.get(slug, {}).get("spec", [])]
+        for path in paths:
+            commit = quietly(orch.log, main, "%H", limit=1, path=path)
+            if commit and not orch.merge_base_is_ancestor(commit[0], snap["main"]):
+                return True
+        return False
 
     def finalize(self, slug, state, reason, keep_worktree=False, keep_merge=False):
         t = self.run["tasks"][slug]
@@ -2383,59 +2676,84 @@ class Driver:
             finally:
                 self.run.pop("picking", None)
 
-    def take(self, slug):
-        """The pick `fill_slots` saved: the task's worktree, its record and its worker. False when the remote is out of reach."""
+    def take(self, slug, forced=None):
+        """The pick `fill_slots` saved, or a forced one (`take_forced`): the task's worktree, its record and its worker. False
+        when the remote is out of reach."""
         held = self.run_elsewhere(slug)
         if held:
             self.run.setdefault("elsewhere", {})[slug] = held
             self.notice(f"{slug}: not taken, {held}", slug=slug)
             return True
         wt, old = self.worktree(slug), self.run["tasks"].get(slug)
+        choice = forced["choice"] if forced else self.run.get("chosen", {}).get(slug)
+        fresh = bool(choice) and bool(choice.get("fresh"))
+        # An earlier attempt of another run here, when this run has none.
+        earlier = old or (newest_record(self.runs(), slug, self.name) or (None, None, None))[2]
         try:
             try:
-                point, why = self.resume_point(slug)
+                point, why = self.resume_point(slug, choice=choice)
             except errors.Unreachable:
                 raise
             except FAILED as e:
                 # As the refresh's look, which tries again at each refresh: a ref locked by another fetch passes.
                 point, why = None, f"its earlier attempt couldn't be looked at: {str(e).splitlines()[0]}"
             if why:
-                self.obstruct(slug, why)
+                if forced:  # `force_changed` looked just before, so this passes or `take_forced` refuses it next
+                    self.skip(slug, why, blocking=True)
+                else:
+                    self.obstruct(slug, why)
                 return True
-            if point:
+            resume, head = None, point["head"] if point else None
+            if fresh:
+                refs = self.fresh_on(slug, point, bool(forced))
+                resume = self.fresh_lines(slug, refs, earlier)
+            elif head:
                 archived = self.resume_on(slug, point)
-                # An earlier attempt of another run here, when this run has none.
-                earlier = old or (newest_record(self.runs(), slug, self.name) or (None, None, None))[2]
-                resume = self.resume_lines(slug, point["head"], archived, earlier)
+                resume = self.resume_lines(slug, head, archived, earlier)
         except errors.Unreachable as e:
             self.unreachable(e)
             return False
         except FAILED as e:
             self.skip(slug, f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}", blocking=True)
             return True
-        if not point:
+        if not head and not fresh:
             self.vcs.make_dir(self.wt_root)
             try:
-                self.vcs.worktree_add(wt, f"{REMOTE}/{self.default_branch()}")
+                if not forced:
+                    self.vcs.worktree_add(wt, f"{REMOTE}/{self.default_branch()}")
+                else:  # claimed, so its worker makes no branch
+                    self.put_on_branch(slug, self.vcs.rev_parse(f"{REMOTE}/{self.default_branch()}"), bool(point and point["reuse"]))
+                    resume = [f"An earlier attempt left nothing on its branch: the worktree is on branch {slug} at {REMOTE}/{self.default_branch()}."]
+                    final = (earlier or {}).get("final") or {}
+                    resume += [f"That attempt ended ({final['state']}): {final['reason']}"] if final else []
             except VcsError as e:
                 self.skip(slug, f"its worktree {wt} couldn't be created: {e.detail}")
                 return True
         task = self.new_task(slug, wt)
-        if point:
+        if resume:
             task["resume"] = resume
-        resuming = f", resuming branch {slug} at {point['head'][:12]}" if point else ""
+        resuming = f", resuming branch {slug} at {head[:12]}" if head else ", starting from main" if fresh or forced else ""
+        if forced:
+            task.update(seen_in_progress=True, owner_ref=self.owner_ref(slug))
         if old:
             # Let go and taken again: the time in between was on the user, and a retake isn't a new pick.
             task.update(started=old["started"], agents=old.get("agents", []), report=old["report"], earlier=old.get("earlier", []) + [old["final"]],
                         user_seconds=old.get("user_seconds", 0) + self.clock() - old["final"]["at"])
-            self.notice(f"{slug}: {old.get('retake') or 're-planned on main and ready again'}: the run takes it again{resuming}", slug=slug)
         else:
             self.run["picked"] += 1
-            if point:
-                self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
+            if forced:
+                task["earlier"] = earlier.get("earlier", []) + [earlier["final"]]
+        if forced:
+            del self.run["forced"][slug]
+            self.notice(f"{slug}: forced by you over the drop ({earlier['final']['reason']}): the run takes it{resuming}", slug=slug)
+        elif old:
+            self.notice(f"{slug}: {old.get('retake') or 're-planned on main and ready again'}: the run takes it again{resuming}", slug=slug)
+        elif head:
+            self.notice(f"{slug}: an earlier attempt left work on its branch: the worker resumes it{resuming}", slug=slug)
+        self.run.get("chosen", {}).pop(slug, None)
         # Saved as soon as the worktree is there and again once the worker is: a driver dying between them finds the task
         # on restart and starts its worker, rather than a worktree in the way of a new pick, or a second worker.
-        self.run.pop("picking")
+        self.run.pop("picking", None)
         self.save()
         self.guard(slug, self.advance, slug, task)
         self.save()
@@ -2471,6 +2789,11 @@ class Driver:
                     self.slot_waits.discard(slug)
                 if got[0] == "taken" and slug not in paused:
                     self.guard(slug, self.advance, slug, self.run["tasks"][slug])
+            for slug in list(self.run.get("forced", {})):
+                if not self.free_slot():
+                    return
+                if self.queue_forced(slug):
+                    self.take_forced(slug)
         except errors.Unreachable as e:
             self.unreachable(e)
 
@@ -2715,7 +3038,7 @@ class Driver:
         if answered:
             self.last_refresh = None  # `take_on_waiting` couldn't take them on: it tries again after a refresh
             return self.moving()
-        if movable or self.pick():
+        if movable or self.pick() or any(self.queue_forced(s) for s in self.run.get("forced", {})):
             return self.moving()
         if self.slot_waits:
             # The slots are free now, and a slot freed without a merge (a hold, a drop) doesn't refresh by itself.
@@ -2743,6 +3066,10 @@ class Driver:
             info = self.list.get(s)
             if not info:
                 never[s] = ["it isn't a task on main any more"]
+                continue
+            if s in self.run.get("forced", {}):
+                unmet = self.unmet(s)
+                never[s] = [f"forced, it waits on {', '.join(unmet)}" if unmet else "forced, it waits to be taken"]
                 continue
             if info["state"] == "in-progress":
                 never[s] = [f"it {self.held_outside(s, info, ending=ending)['text']}"]

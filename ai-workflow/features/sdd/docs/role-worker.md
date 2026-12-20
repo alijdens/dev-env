@@ -20,7 +20,7 @@ You implement one task and open its PR. The prompt names the task's slug and you
 When the prompt says the task resumes an earlier attempt, the worktree is on branch `<slug>` with that attempt's commits, and the prompt says why it ended and what changed on main since.
 
 - Load the brief first (`working.md`, step 2), then review the earlier commits against it (`git log -p origin/main..HEAD`): they were never reviewed, and a WIP commit holds what was left uncommitted, never checked. A WIP commit `origin` doesn't have yet was kept off it on purpose (it may hold a secret the repo doesn't ignore): take out of it what mustn't leave the machine before your first push, since a pushed commit stays in the branch's history even once a later one deletes what it added.
-- Claim as usual: `sdd start <slug> --merge --branch` keeps the branch you are on and its commits.
+- Claim as usual: `sdd start <slug> --merge --branch` keeps the branch you are on and its commits. When the prompt says the task is already claimed, don't: the claim on main stands, and you are on the branch.
 - Merge `origin/main` into the branch; never rebase it. Where the task file conflicts (the earlier branch moved it to `done/`, main has the release and the new claim), take main's and run `sdd done <slug>` again.
 - Keep the work, adapt it to the task as it now stands, or restart from main when it no longer fits (`git reset --hard origin/main`: the prompt's `refs/sdd/attempts/` ref keeps the old head). A re-planned or split task's parts that now belong to another task stay out of this PR.
 - Report `resumed=kept|adapted|restarted: <why, in one line>`.
