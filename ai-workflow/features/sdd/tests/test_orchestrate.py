@@ -560,22 +560,29 @@ def test_a_round_of_lows_goes_back_to_the_last_worker_and_a_small_fix_lands_with
         "landed without a re-review"]
 
 
-def test_a_commit_pushed_past_the_approved_one_is_not_merged(world):
+@pytest.mark.parametrize("pusher", ["the fix agent", "someone else"])
+def test_a_commit_pushed_past_the_approved_one_is_not_merged_without_a_review(world, tmp_path, pusher):
     world.plan(("a",))
     fix = world.fix(path="a.txt", unfixed=0)
 
     def fix_then_push_more(call):
         text = fix(call)
-        (world.at(call.cwd) / "more.txt").write_text("unreviewed\n")
-        commit(call.cwd, "after the decisions")
-        push_head(call.cwd)
+        if pusher == "someone else":
+            push_by_someone_else(world, tmp_path)
+        else:
+            (world.at(call.cwd) / "more.txt").write_text("unreviewed\n")
+            commit(call.cwd, "after the decisions")
+            push_head(call.cwd)
         return text
 
-    world.runner.behaviours.update(review=world.review("0/0/0/1", risk="low"), **{"final-fix": fix_then_push_more})
+    world.runner.behaviours.update(review=world.review("0/0/0/1", risk="low"), rereview=world.review(), **{"final-fix": fix_then_push_more})
     d = world.driver()
     world.drive(d)
-    assert world.host_calls("pr-merge") == [] and world.final(d) == {"a": "user"}
-    assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+    if pusher == "someone else":
+        assert world.host_calls("pr-merge") == [] and world.final(d) == {"a": "user"}
+        assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+    else:
+        assert world.merged() == [1] and world.runner.roles()[-1] == "rereview"
 
 
 def push_by_someone_else(world, tmp_path):
