@@ -503,8 +503,8 @@ class Host(Protocol):
 
     def pr_create(self, base, head, title, body) -> str:
         """The new PR's URL."""
-    def pr_find(self, branch) -> list[int]:
-        """The open PRs whose head is `branch`."""
+    def pr_find(self, branch, which=None) -> list[int]:
+        """The open PRs whose head is `branch`; with `which` as `unmerged`, those closed without merging too."""
     def pr_body(self, pr) -> str: ...
     def pr_state(self, pr) -> str:
         """One of `PR_STATES`; `failed` is followed by the names of the checks."""
@@ -556,8 +556,11 @@ class GitHubHost:
         with _as_file(body) as path:
             return self._gh("pr", "create", "--base", base, "--head", head, "--title", title, "--body-file", path).strip().splitlines()[-1]
 
-    def pr_find(self, branch):
-        return [p["number"] for p in json.loads(self._gh("pr", "list", "--head", branch, "--state", "open", "--json", "number"))]
+    def pr_find(self, branch, which=None):
+        if which not in (None, "unmerged"):
+            raise Error(f"pr-find takes `unmerged` after the branch, not {which!r}")
+        found = json.loads(self._gh("pr", "list", "--head", branch, "--state", "all" if which else "open", "--json", "number,state"))
+        return [p["number"] for p in found if p["state"] != "MERGED"]
 
     def pr_body(self, pr):
         return self._gh("pr", "view", pr, "--json", "body", "--jq", ".body").removesuffix("\n")

@@ -225,7 +225,9 @@ if args[:2] == ["pr", "create"]:
         json.dump(state, f)
     print("https://github.com/o/r/pull/9")
 elif args[:2] == ["pr", "list"]:
-    print(json.dumps([{"number": n, "body": b} for n, b in state["prs"].get(args[args.index("--head") + 1], [])]))
+    prs = [{"number": n, "body": b, "state": state["views"].get(str(n), {}).get("state", "OPEN")}
+           for n, b in state["prs"].get(args[args.index("--head") + 1], [])]
+    print(json.dumps([p for p in prs if args[args.index("--state") + 1] in ("all", p["state"].lower())]))
 elif args[:2] == ["pr", "view"] and args[3:] == ["--json", "body", "--jq", ".body"]:
     print(next((b for prs in state["prs"].values() for n, b in prs if str(n) == args[2]), None) or sys.exit(f"no pull requests found for {args[2]}"))
 elif args[:2] == ["pr", "view"]:
@@ -380,6 +382,17 @@ def test_the_github_host_reads_a_prs_state_from_what_gh_says(repo, gh, view, sta
     data["views"]["12"] = view
     gh.save(data)
     assert sdd_run("host", "pr-state", "12", cwd=repo).stdout == f"{state}\n"
+
+
+def test_the_github_host_finds_a_branchs_closed_prs_only_when_asked(repo, gh):
+    for number, state in ((12, "OPEN"), (13, "CLOSED"), (14, "MERGED")):
+        gh.pr("a", number)
+        data = gh.load()
+        data["views"][str(number)] = {"state": state}
+        gh.save(data)
+    assert sdd_run("host", "pr-find", "a", cwd=repo).stdout == "12\n"
+    assert sdd_run("host", "pr-find", "a", "unmerged", cwd=repo).stdout == "12\n13\n"
+    assert "not 'closed'" in fails("host", "pr-find", "a", "closed", cwd=repo)
 
 
 def test_the_github_host_merges_the_way_the_section_records(repo, gh):

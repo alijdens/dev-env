@@ -1800,12 +1800,15 @@ class FakeHost:
                             "held": False, "checks": {}, "approvals": [], "comments": [], "draft": False, "merged": None}
         return f"https://example.com/o/r/pull/{number}"
 
-    def pr_find_quietly(self, branch):
-        return [n for n, p in sorted(self.prs.items()) if p["head"] == branch and self._state(p) not in ("merged", "closed")]
+    def pr_find_quietly(self, branch, which=None):
+        left_out = ("merged",) if which else ("merged", "closed")
+        return [n for n, p in sorted(self.prs.items()) if p["head"] == branch and self._state(p) not in left_out]
 
-    def pr_find(self, branch):
+    def pr_find(self, branch, which=None):
         self._call("pr_find")
-        return self.pr_find_quietly(branch)
+        if which not in (None, "unmerged"):
+            raise Error(f"pr-find takes `unmerged` after the branch, not {which!r}")
+        return self.pr_find_quietly(branch, which)
 
     def pr_body(self, pr):
         return self._call("pr_body", pr)["body"]

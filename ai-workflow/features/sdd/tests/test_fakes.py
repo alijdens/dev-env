@@ -101,6 +101,9 @@ def test_host_tells_a_pr_behind_its_base_and_one_whose_branch_is_gone(b):
     assert host.pr_state(y) == "behind"
     vcs.push("origin", ":refs/heads/y")
     assert host.pr_state(y) == "closed" and host.pr_find("y") == []
+    assert host.pr_find("y", "unmerged") == [y] and host.pr_find("x", "unmerged") == []  # x is merged
+    with pytest.raises(Error):
+        host.pr_find("y", "closed")
 
 
 def test_host_comments_approvals_and_ready(make_backend):
