@@ -547,6 +547,20 @@ def test_orchestrate_is_handed_to_its_own_executable(repo):
     assert "drop --dir" in fails("--dir", "docs", "orchestrate", "status", cwd=repo)
 
 
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_orchestrate_help_is_the_drivers(repo, flag):
+    for r in (execute("orchestrate", flag, cwd=repo), sdd_run("orchestrate", flag, cwd=repo)):
+        assert r.returncode == 0 and r.stdout.startswith("usage: sdd orchestrate [-h]")
+
+
+@pytest.mark.parametrize("rest", [["--help"], ["--", "x"], ["-x", "--", "-h"], ["--dir", "docs", "--main"]])
+def test_orchestrate_gets_its_arguments_unchanged(tmp_path, monkeypatch, rest):
+    ran = []
+    monkeypatch.setattr(sdd.cli.subprocess, "run", lambda command, **kw: ran.append(command) or subprocess.CompletedProcess(command, 0, "", ""))
+    sdd_run("orchestrate", *rest, cwd=tmp_path)
+    assert ran[0][2:] == rest
+
+
 def test_an_installed_copy_runs_its_own_lib_whatever_pythonpath_says(repo, tmp_path):
     rendered = tmp_path / ".rendered"
     shutil.copytree(FEATURE / "bin", rendered / "bin")
