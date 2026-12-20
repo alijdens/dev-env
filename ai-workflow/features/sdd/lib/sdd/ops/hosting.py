@@ -1,6 +1,5 @@
 """One operation on the repo's hosting service, as `sdd host` runs it (hosting.md)."""
 import dataclasses
-import os
 from typing import Any
 
 from ..errors import Error
@@ -28,8 +27,7 @@ def verb_usage(verb):
 def body_text(vcs, path):
     """The text of a PR or comment body at `path`, relative to `vcs`, byte for byte: the host writes it back the same way."""
     try:
-        with open(os.path.join(vcs.path, path), encoding="utf-8", errors="surrogateescape", newline="") as f:
-            return f.read()
+        return vcs.read_bytes(path).decode("utf-8", "surrogateescape")
     except OSError as e:
         raise Error(f"can't read {path}: {e.strerror}") from None
 

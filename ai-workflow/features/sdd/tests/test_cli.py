@@ -219,7 +219,7 @@ if down:
         json.dump(state, f)
     sys.exit("error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com")
 if args[:2] == ["pr", "create"]:
-    head, body = args[args.index("--head") + 1], open(args[args.index("--body-file") + 1]).read()
+    head, body = args[args.index("--head") + 1], open(args[args.index("--body-file") + 1], encoding="utf-8", errors="surrogateescape", newline="").read()
     state["prs"].setdefault(head, []).append([9, body])
     with open(path, "w") as f:
         json.dump(state, f)
@@ -466,12 +466,11 @@ def test_the_github_host_says_when_gh_is_not_on_the_path(repo, gh, monkeypatch, 
     assert "`gh` not found" in fails("round", "a", cwd=repo)
 
 
-def test_host_bodies_are_read_where_the_command_runs(repo, gh):
+def test_the_github_host_hands_gh_a_body_byte_for_byte(repo, gh):
     gh.online()
-    (repo / "body.md").write_bytes("Café.\r\n\nTwo.\n".encode())
-    assert sdd_run("host", "pr-create", "main", "a", "Title", "body.md", cwd=repo).stdout == "https://github.com/o/r/pull/9\n"
-    assert gh.load()["prs"]["a"] == [[9, "Café.\n\nTwo.\n"]]  # the fake reads lines as text does
-    assert "can't read gone.md" in fails("host", "pr-create", "main", "a", "Title", "gone.md", cwd=repo)
+    body = "Café.\r\n\nLatin-1: \udce9.\n"
+    assert sdd.GitHubHost(str(repo)).pr_create("main", "a", "Title", body) == "https://github.com/o/r/pull/9"
+    assert gh.load()["prs"]["a"] == [[9, body]]
 
 
 def test_the_adapters_have_what_the_protocols_ask_for(repo):
