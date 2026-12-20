@@ -674,8 +674,7 @@ class SimHarness:
                        or (reason.startswith(("triage", "advance failed", "request_merge failed", "check_merge failed")) and slug in self.odd),
             "user": (reason.startswith("approved") and self.tasks[slug]["user_review"])
                     or reason.startswith("approved; risk") or (reason.startswith("approved; touches") and self.settings["review_areas"])
-                    # A retake's worker adds commits to a PR already approved (task: retake-re-reviews-approved-pr).
-                    or (reason.startswith("the branch moved past") and (slug in self.pushed or t.get("earlier")))
+                    or (reason.startswith("the branch moved past") and slug in self.pushed)
                     or (reason.startswith("the host") and (slug in self.pushed | self.odd | self.ci or "conflict" in reason))
                     or (reason.endswith("is merged") and slug in self.hand_merged)
                     or (reason.startswith("triage") and slug in self.odd)

@@ -9,6 +9,7 @@ refreshes need no real waiting. `sdd` itself runs for real, in this process.
 """
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -575,6 +576,94 @@ def test_a_commit_pushed_past_the_approved_one_is_not_merged(world):
     world.drive(d)
     assert world.host_calls("pr-merge") == [] and world.final(d) == {"a": "user"}
     assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+
+
+@pytest.mark.parametrize("case", ["retaken", "retaken twice", "taken on", "after a final fix", "someone else pushed first",
+                                  "someone else pushed meanwhile"])
+def test_commits_a_retake_pushes_past_the_approval_are_reviewed_and_merged_unless_someone_else_pushed_too(world, tmp_path, case):
+    world.plan(("a",))
+
+    def someone_else_pushes():
+        theirs = str(tmp_path / "theirs")
+        v = vcs(world.repo)
+        v.fetch("origin")
+        v.worktree_add(theirs, "refs/remotes/origin/a")
+        commit_aside(theirs, "by someone else")
+        vcs(theirs).push("origin", "HEAD:refs/heads/a")
+
+    def retake(report):
+        def worker(call):
+            number = world.fake.pr_find_quietly("a")[0]
+            move_on_main(world, "a", "todo", "in-progress")
+            commit_aside(call.cwd, "by the retake")
+            push_head(call.cwd)
+            return report or f"pr=https://github.com/o/r/pull/{number}\nchecks={sha(call.cwd)}"
+        return worker
+
+    def resumes_without_a_commit(call):
+        move_on_main(world, "a", "todo", "in-progress")
+        if case == "someone else pushed meanwhile":
+            someone_else_pushes()
+        return f"pr=https://github.com/o/r/pull/1\nchecks={sha(call.cwd)}"
+
+    again = {"retaken": [retake(None)], "after a final fix": [retake(None)], "someone else pushed first": [retake(None)],
+             "retaken twice": [retake("stopped=it gave up"), resumes_without_a_commit], "taken on": [retake("stopped=it gave up")],
+             "someone else pushed meanwhile": [resumes_without_a_commit]}
+    findings = "0/0/0/1" if case == "after a final fix" else "0/0/0/0"
+    world.runner.behaviours.update(worker=[world.open_pr, *again[case]], review=world.review(findings), rereview=world.review(),
+                                   **{"final-fix": world.fix(path="a.txt", unfixed=0)})
+    d = world.driver(merge="none")
+    world.drive(d)
+    assert world.final(d) == {"a": "user"}  # approved, and the policy merges nothing yet
+    d.run["settings"]["merge"] = "all"
+
+    def drive_on():
+        world.clock.t += so.REFRESH_SECONDS + 1  # the next tick reads main again
+        world.drive(d)
+
+    if case == "someone else pushed first":
+        someone_else_pushes()
+    move_on_main(world, "a", "in-progress", "todo")
+    drive_on()
+    if case == "retaken twice":
+        move_on_main(world, "a", "in-progress", "todo")
+        drive_on()
+    elif case == "taken on":
+        d.store.update_control(lambda c: c.update(add=["a"]))
+        drive_on()
+
+    if case.startswith("someone else"):
+        assert world.merged() == [] and world.final(d) == {"a": "user"} and "rereview" not in world.runner.roles()
+        assert d.run["tasks"]["a"]["final"]["reason"].startswith("the branch moved past the approved commit ")
+    else:
+        assert world.merged() == [1] and world.final(d) == {"a": "merged"} and world.runner.roles()[-1] == "rereview"
+    if case == "after a final fix":  # the fix that was to land unreviewed is in what the re-review reads
+        reviewed = re.search(r"commit=(\w+)", world.comments(1)[0]["body"]).group(1)
+        assert f"range: {reviewed}.." in world.runner.calls[-1].prompt
+
+
+def test_a_retake_has_what_a_fix_pushed_before_giving_up_reviewed_too(world):
+    world.plan(("a",))
+    world.fail(1, "ci")
+
+    def gives_up(call):
+        world.passes(1)
+        commit_aside(call.cwd, "by the fix")
+        push_head(call.cwd)
+        return "stopped=it gave up"
+
+    def retake(call):
+        move_on_main(world, "a", "todo", "in-progress")
+        return f"pr=https://github.com/o/r/pull/1\nchecks={sha(call.cwd)}"
+
+    world.runner.behaviours.update(worker=[world.open_pr, retake], review=world.review(), fix=gives_up, rereview=world.review())
+    d = world.until_blocked(world.driver())
+    assert world.final(d) == {"a": "dropped"}
+
+    move_on_main(world, "a", "in-progress", "todo")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"} and world.runner.roles()[-2:] == ["worker", "rereview"]
 
 
 def test_a_final_fix_that_left_a_low_unfixed_goes_to_a_re_review(world):

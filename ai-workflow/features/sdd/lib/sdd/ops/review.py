@@ -129,9 +129,19 @@ def small_final_fix(repo, review, decisions):
     return sum(int(a) + int(d) for a, d in counted) <= FINAL_FIX_LINES
 
 
-def review_round(proj, code_repo, host, slug, pr=None):
-    """What the orchestrator does next on a task's PR, from the review and decisions markers alone: {pr, and those of
-    `ROUND_KEYS` that apply}. Named so it doesn't shadow the builtin `round`."""
+def pushed_since(code_repo, pushes, slug, approved):
+    """The branch's head when `pushes` ({head: the head it was pushed onto}) account for every commit from `approved` to it."""
+    head = code_repo.rev_parse(f"{REMOTE}/{slug}", check=False)
+    approved = code_repo.rev_parse(f"{approved}^{{commit}}", check=False)
+    left, at = dict(pushes), head
+    while at != approved and at in left:
+        at = left.pop(at)
+    return head if at == approved != head else None
+
+
+def review_round(proj, code_repo, host, slug, pr=None, pushes=None):
+    """What the orchestrator does next on a task's PR, from the review and decisions markers, and from `pushes`, what its
+    agents pushed (`pushed_since`): {pr, and those of `ROUND_KEYS` that apply}. Named so it doesn't shadow the builtin `round`."""
     t = proj.get(slug)
     number = pr if pr is not None else find_pr(host, slug)
     markers = pr_markers(host, number)
@@ -166,6 +176,14 @@ def review_round(proj, code_repo, host, slug, pr=None):
             step = {"round": rnd, "next": "final-fix", "agent": "resume"}
         else:
             step = {"round": rnd, "next": "approve"}
+    since = None
+    if step["next"] == "approve" and pushes and markers:
+        approved = marker_field(markers[-1], "commit")
+        head = pushed_since(code_repo, pushes, slug, approved)
+        if head:
+            # A final fix that was to land unreviewed goes into the range: this review is there to cover it.
+            since = f"{step.get('unreviewed', approved).split('..')[0]}..{head}"
+            step = {"round": step["round"] + 1, "next": "review", "agent": "fresh"}
     if step["next"] in ("review", "fix"):
         step["model"] = "stronger" if step["round"] >= STRONGER_FROM else "default"
     if step["next"] == "fix" and t.meta.get("worker") == "light" and not t.meta.get("escalated"):
@@ -173,7 +191,7 @@ def review_round(proj, code_repo, host, slug, pr=None):
     if markers:
         step["reviews"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-review")
         step["decisions"] = " ".join(str(m.id) for m in markers if m.kind == "sdd-decisions")
-        step["range"] = fixes_range(markers) if step["next"] == "review" else None
+        step["range"] = (since or fixes_range(markers)) if step["next"] == "review" else None
     reviews = [m for m in markers if m.kind == "sdd-review"]
     if step["next"] == "approve" and markers:
         step["commit"] = marker_field(markers[-1], "commit")  # what was reviewed or decided: a later push is neither
