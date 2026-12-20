@@ -4,6 +4,7 @@ areas: [sdd/hosting]
 after: [sdd-swappable-test-suite]
 arch: [2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
+claimed: 2026-12-20T16:05:14-03:00 axel.lijdens@gmail.com aa7474 run=axel-Precision-5570:all-2
 ---
 
 ## Goal
