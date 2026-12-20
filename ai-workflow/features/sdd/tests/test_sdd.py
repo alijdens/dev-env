@@ -2271,6 +2271,17 @@ def test_start_run_again_after_its_claim_landed_goes_on_without_claiming_again(s
     assert "claim/a" not in remote_branches(tmp / "remote.git")
 
 
+def test_host_bodies_are_read_byte_for_byte_where_the_command_runs(shared):
+    B.write_bytes(shared.vcs, "docs/body.md", "Café.\r\n\n".encode() + b"Latin-1: \xe9.\n")
+    commit_all(shared)
+    push(shared, "topic")
+    run("host", "pr-create", "main", "topic", "Title", "body.md", cwd=shared / "docs")
+    run("host", "comment-post", "1", "body.md", cwd=shared / "docs")
+    body = "Café.\r\n\nLatin-1: \udce9.\n"
+    assert B.hosted.pr_body(1) == body and [c["body"] for c in B.hosted.comment_list(1)] == [body]
+    assert "can't read gone.md: No such file or directory" in fails("host", "comment-post", "1", "gone.md", cwd=shared)
+
+
 # --- blockers ------------------------------------------------------------------------------
 
 
