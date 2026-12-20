@@ -2242,6 +2242,11 @@ def test_a_reused_worktree_with_unmerged_paths_waits_for_the_user_and_is_not_com
     assert sha(wt) == head and vcs(wt).status_porcelain().strip() == "UU work.txt"
 
 
+def test_every_unmerged_status_code_of_git_counts_and_no_other():
+    status = "".join(f"{code} {code}\n" for code in ["DD", "AU", "UD", "UA", "DU", "AA", "UU", " M", "M ", "A ", " D", "D ", "R ", "??"])
+    assert so.Driver.unmerged(status) == ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
+
+
 def test_a_drop_leaves_a_worktree_with_unmerged_paths_uncommitted(world):
     world.plan(("c",))
     seen = {}
