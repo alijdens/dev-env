@@ -4,8 +4,8 @@ every step. A run is chaos for a while, then calm: faults stop and agents succee
 
 `pytest -k test_dst --dst-seed=<N>` replays a seed; `--dst-seeds=<N>` or `DST_SEEDS=<N>` sets how many run.
 
-Not modelled: an agent started by a driver that died before saving it, which in life runs on beside its successor's, dies
-with it here; other runs on the repo, `stop`, `add` and an ended run started again are left to `test_orchestrate.py`.
+Agents outlive the driver that started them. Not modelled: other runs on the repo, `stop`, `add` and an ended run started
+again are left to `test_orchestrate.py`.
 """
 import contextlib
 import json
@@ -64,7 +64,8 @@ class SimRunner:
         named = re.search(r"[Tt]ask ([a-z0-9-]+)", prompt)
         slug = named.group(1) if named else os.path.basename(cwd)
         stalled = self.sim.chaos and self.sim.rng.random() < 0.07
-        self.running[pid] = types.SimpleNamespace(pid=pid, role=role, slug=slug, prompt=prompt, cwd=cwd, log=log, stalled=stalled)
+        self.running[pid] = types.SimpleNamespace(pid=pid, role=role, slug=slug, prompt=prompt, cwd=cwd, log=log, stalled=stalled,
+                                                  session=session or resume)
         self.sim.log(f"start {role} {slug} pid={pid}{' (will stall)' if stalled else ''}")
         log_path = re.search(r"its output is in (\S+\.log)", prompt)
         if role == "triage" and log_path:  # what failed, for the trace
@@ -72,6 +73,9 @@ class SimRunner:
             self.sim.log(f"triage of: {store.read_text('agents/' + os.path.basename(log_path[1]))}"[:600])
         self.sim.hit()
         return pid
+
+    def find(self, session):
+        return next((a.pid for a in self.running.values() if a.session == session), None)
 
     def alive(self, pid):
         return pid in self.running
@@ -264,12 +268,8 @@ class SimHarness:
             self.driver.tick()
         except Crash:
             self.log("the driver dies")
-            saved = self.saved()
-            kept = {t["agent"]["pid"] for t in saved["tasks"].values() if t["agent"]}
-            for pid in [p for p in self.runner.running if p not in kept]:
-                del self.runner.running[pid]
             del self.driver
-            if not saved["finished"]:
+            if not self.saved()["finished"]:
                 self.driver = self.make_driver()
                 self.driver.resume()
         else:
@@ -685,6 +685,8 @@ class SimHarness:
 
     def check_all(self):
         check(self.runner.count <= AGENTS_PER_TASK * len(self.tasks), f"{self.runner.count} agents started: the run doesn't converge")
+        busy = [a.slug for a in self.runner.running.values()]
+        check(len(busy) == len(set(busy)), f"two agents at once in a task's worktree: {sorted(busy)}")
         merged = [n for n in self.world.fake.landed if self.world.fake.prs[n]["head"] in self.tasks]
         check(len(merged) == len(set(merged)), "a PR landed twice")
 

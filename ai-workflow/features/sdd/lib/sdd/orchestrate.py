@@ -207,6 +207,21 @@ class ClaudeRunner:
         self.procs[p.pid] = p
         return p.pid
 
+    def find(self, session):
+        """The pid of the running agent of `session`, or None: all a driver that died before saving the pid left of it."""
+        try:
+            out = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,pgid=,args="], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 errors="replace").stdout
+        except OSError:  # no `ps` here
+            return None
+        flags = (f"--session-id {session}", f"--resume {session}")
+        for line in out.splitlines():
+            fields = line.split(None, 2)
+            # The group's leader only: what `start` started, whose pid `stop` signals the group of.
+            if len(fields) == 3 and fields[0] == fields[1] and any(flag in fields[2] for flag in flags):
+                return int(fields[0])
+        return None
+
     def alive(self, pid):
         if pid is None:
             return False
@@ -650,9 +665,30 @@ class Driver:
             if not self.vcs.is_dir(self.orch):
                 raise
             self.unreachable(e)
-        if picking and not self.run_elsewhere(picking):  # another run's fresh worker leaves its worktree just as unused
+        # Another run's fresh worker leaves its worktree just as unused, and may outlive that run's driver.
+        if picking and not self.run_elsewhere(picking) and not any(self.agent_running(state, picking) for _, state in self.runs()):
             self.remove_unused_worktree(picking)
+        self.recover_agents()
         self.save()
+
+    def recover_agents(self):
+        """Settles each agent on record with no pid, whose driver died around its start (`dispatch`): found running, or
+        ended with a log for `reap` to read; else it never started, and its step starts as if never tried."""
+        for _, t in self.tasks():
+            agent = t["agent"]
+            if not agent or agent["pid"] is not None:
+                continue
+            agent["pid"] = self.runner.find(agent["session"])
+            if agent["pid"] is None and not self.store.agent_log_size(agent["log"]):
+                t["agents"].pop()
+                t["agent"], t["redo"] = None, redo_of(agent)
+
+    def agent_running(self, state, slug):
+        """Whether the agent `state`, a run's, has on record for the task still runs, its driver gone or not."""
+        agent = ((state.get("tasks") or {}).get(slug) or {}).get("agent")
+        if not agent:
+            return False
+        return alive(agent["pid"] if agent["pid"] is not None else self.runner.find(agent["session"]))
 
     def remove_unused_worktree(self, slug):
         """A pick the driver died in may have made the task's worktree: still detached on main with nothing in it, it
@@ -1030,8 +1066,7 @@ class Driver:
         state = dict(self.runs()).get(name)
         if state is None:
             return False
-        agent = ((state.get("tasks") or {}).get(slug) or {}).get("agent") or {}
-        return bool(state.get("finished")) or not (alive(state.get("pid")) or alive(agent.get("pid")))
+        return bool(state.get("finished")) or not (alive(state.get("pid")) or self.agent_running(state, slug))
 
     def check_locks(self):
         """A task this run works on whose lock another run took over while this run's driver wasn't running (`lock_left`)
@@ -1624,12 +1659,16 @@ class Driver:
         probe_base = self.probe_base(slug, t) if role == "review" else None
         failed = t.get("failed", {}).get(key)
         lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
-        pid = self.runner.start(prompt + lines, cwd, log, model=model, session=None if resume else session, resume=resume)
-        t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": pid, "log": log, "prompt": prompt,
+        t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": None, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
                       "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
+        # On record before the process starts: a driver dying in between finds it by its session (`recover_agents`)
+        # rather than start a second one in the same worktree.
+        self.save()
+        t["agent"]["pid"] = self.runner.start(prompt + lines, cwd, log, model=model, session=None if resume else session, resume=resume)
+        self.save()
 
     def second_attempt(self, t, role, failed):
         """The line that tells a step's second agent why the first one ended and, where the step writes there, what it left in the worktree."""
@@ -1733,7 +1772,7 @@ class Driver:
         if t["attempts"][key] > UNREACHABLE_REDOS:
             self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
             return
-        t["redo"] = {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only")}
+        t["redo"] = redo_of(agent)
         self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
         self.unreachable(Unreachable([agent["role"]], why))
         self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
@@ -3348,6 +3387,11 @@ def free_name(runs, stem):
     while name in taken:
         name, n = f"{stem}-{n}", n + 1
     return name
+
+
+def redo_of(agent):
+    """What `advance` starts an agent's step again from."""
+    return {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only")}
 
 
 def alive(pid):
