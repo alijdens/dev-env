@@ -1408,6 +1408,99 @@ def test_a_task_a_stop_left_that_someone_had_since_is_taken_on_by_no_run(world, 
     assert "left" not in again.run  # or it would take on a PR the session opened
 
 
+def started_again_waiting_for_bs_branch(world, monkeypatch):
+    """Run r stopped with b in flight before its PR, then started again by name with b's branch checked out in a session's
+    worktree. Returns the run's driver and that worktree."""
+    world.plan(("b",))
+    world.runner.behaviours["worker"] = [commits_then_works_on(world)]
+    first = run_r(world, monkeypatch, "b", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    world.clock.t += 1
+    mine = os.path.join(world.backend.root, "mine")
+    vcs(world.repo).worktree_add(mine, branch="b")
+    again = run_r(world, monkeypatch)
+    assert again.run["take_on"] == ["b"] and again.run["tasks"] == {}
+    return again, mine
+
+
+def session_opens_bs_pr(world, mine):
+    """A session claims b anew, opens its PR #1 from the worktree it has the branch in, and frees the branch."""
+    session_claims_b_anew(world)
+    world.push_pr(Call("worker", "Task b,", mine, None, None, None))
+    vcs(world.repo).worktree_remove(mine)
+
+
+@pytest.mark.parametrize("added", ["after a refresh saw the claim", "before one did"])
+def test_a_stopped_task_a_session_claims_while_the_run_started_again_waits_for_it_is_taken_on_only_by_an_add(world, monkeypatch, added):
+    again, mine = started_again_waiting_for_bs_branch(world, monkeypatch)
+    session_opens_bs_pr(world, mine)
+    if added.startswith("after"):
+        world.clock.t += so.REFRESH_SECONDS + 1
+        world.until_blocked(again)
+        assert world.runner.roles() == ["worker"] and again.run["tasks"] == {} and world.merged() == []
+    world.runner.behaviours["fix"] = world.fix()  # for the changed claim, when one refresh brings it with the add
+    add(again, "b")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(again)
+    assert world.final(again) == {"b": "merged"}
+
+
+def test_a_stopped_task_another_run_took_and_left_to_the_user_isnt_taken_back_by_a_run_resumed_waiting_for_it(world, monkeypatch):
+    again, mine = started_again_waiting_for_bs_branch(world, monkeypatch)
+    again.run["pid"] = None  # its driver died
+    again.save()
+    vcs(world.repo).worktree_remove(mine)
+    world.runner.behaviours["worker"] = world.push_pr
+    taker = world.drive_and_stop(world.driver("repo/.git/sdd-orchestrate/taker", slugs=["b"], merge="none"))
+    assert world.final(taker) == {"b": "user"}
+    resumed = world.make_driver(RUN_R)
+    resumed.resume()
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.until_blocked(resumed)
+    assert world.runner.roles() == ["worker", "worker", "review"] and resumed.run["tasks"] == {} and world.merged() == []
+
+
+def test_a_task_the_user_adds_back_to_the_run_that_dropped_it_stays_waiting_whoever_claimed_it_since_the_earlier_stop(world, monkeypatch):
+    again, mine = started_again_waiting_for_bs_branch(world, monkeypatch)
+    vcs(world.repo).worktree_remove(mine)
+    world.runner.behaviours["worker"] = lambda call: "stopped=needs re-planning: it overlaps a"
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.until_blocked(again)
+    assert world.final(again) == {"b": "dropped"}
+    vcs(world.repo).worktree_add(mine, branch="b")
+    session_claims_b_anew(world)
+    world.push_pr(Call("worker", "Task b,", mine, None, None, None))
+    add(again, "b")
+    for _ in range(2):
+        world.clock.t += so.REFRESH_SECONDS + 1
+        again.tick()
+    assert again.run["take_on"] == ["b"]
+    vcs(world.repo).worktree_remove(mine)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(again)
+    assert world.final(again) == {"b": "merged"}
+
+
+def test_a_task_the_run_let_go_before_another_run_took_it_on_and_was_stopped_is_taken_on_by_the_run_started_again(world, monkeypatch):
+    world.plan(("b",))
+    world.runner.behaviours["worker"] = opens_pr_for_r(world)
+    first = world.drive_and_stop(run_r(world, monkeypatch, "b", "--merge", "none"))
+    assert world.final(first) == {"b": "user"}
+    world.clock.t += 1
+    world.host.wait = True
+    taker = world.driver("repo/.git/sdd-orchestrate/taker", slugs=["b"])
+    add(taker, "b")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    taker.tick()
+    stop(world, taker)
+    assert world.final(taker) == {"b": "stopped"}
+    world.host.wait = False
+    world.clock.t += 1
+    again = world.drive(run_r(world, monkeypatch, "--merge", "all"))
+    assert world.runner.roles() == ["worker", "review"] and world.final(again) == {"b": "merged"}
+
+
 def test_a_stopped_task_claimed_by_a_session_since_isnt_the_stopped_runs_once_that_one_is_started_again_and_going(world, monkeypatch):
     world.plan(("b",), ("c",))
     world.runner.behaviours["worker"] = [commits_then_works_on(world), world.runs_on, world.push_pr]
@@ -1530,7 +1623,14 @@ def test_a_worker_stopped_before_its_first_commit_is_followed_by_one_on_the_clai
 
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
     world.plan(("a",))
-    world.runner.behaviours.update(worker=asks_and_holds(world), fix=world.fix())
+
+    def holds(call):
+        world.on_main(ask_q, "ask q")
+        claim_on_main(world, "a", run=f"{so.socket.gethostname()}:other")  # as a PR the run took over from another one has it
+        branch_off_main(call.cwd, "a")
+        return world.push_pr(call, held="q")
+
+    world.runner.behaviours.update(worker=holds, fix=world.fix())
     start_detached(world, monkeypatch, "a", "--run", "r", "--merge", "all")
     first = world.make_driver(RUN_R)
     first.resume()

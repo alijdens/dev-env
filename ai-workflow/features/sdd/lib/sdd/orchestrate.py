@@ -441,7 +441,7 @@ class Driver:
                     self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
             left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"
                     and (not t.get("left_to_user") or self.still_mine(s))
-                    and not (is_stopped(t) and (self.let_go_since(s, t) or self.claimed_since(s, self.name, t)))}
+                    and not self.had_by_others(s, t)}
             if left:
                 # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
                 # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
@@ -1172,6 +1172,20 @@ class Driver:
             return None
         return self.locked_by(holder, prs)
 
+    def had_by_others(self, slug, t):
+        """Whether `t`, this run's record of the task, is of one its stop left for the next run that isn't any more: someone
+        released and claimed it since, or another run took it on and let it go."""
+        return is_stopped(t) and (self.let_go_since(slug, t) or self.claimed_since(slug, self.name, t))
+
+    def give_up_waiting(self):
+        """What this run's earlier start left stopped and others had while it waited to be taken on (for a slot, for its branch)
+        isn't the run's any more, as if `start` had found it so. One the run had since waits because the user added it."""
+        left = self.run.get("left", {})
+        for slug in [s for s in self.run.get("take_on", []) if s in left and s not in self.run["tasks"]]:
+            if self.had_by_others(slug, left[slug]):
+                self.run["take_on"].remove(slug)
+                self.run.setdefault("earlier", {})[slug] = left.pop(slug)
+
     def let_go_since(self, slug, t):
         """Whether another run here took the task over since `t`, this run's record of it, and then let it go (left it to the
         user, dropped it)."""
@@ -1565,6 +1579,7 @@ class Driver:
             orch.clean(os.path.join(rel, "questions"))
         self.run["main_seen"] = new
         self.load_data()
+        self.give_up_waiting()  # ahead of the adds: one of such a task has the run take it on all the same
         self.apply_control()
         obstructed = self.run.get("obstructed", {})
         for slug, old in list(obstructed.items()):
