@@ -31,7 +31,7 @@ Why: run `all-4` ended with two PRs held on questions; once both were answered, 
 
 ## A claim names its run
 
-A claim a run's worker makes names that run, and the lock of a PR names the run that took it on, so a task in progress on main can be traced to the run that has it, and an orphaned claim told from one a live run works on. What is said of that run is only what this machine can know from its state here: a run with no state here, or on another machine, isn't called ended. The report decides nothing: who takes a task on is still its lock's and its claim's.
+A claim a run's worker makes names that run, and the lock of a PR names the run that took it on, so a task in progress on main can be traced to the run that has it, and an orphaned claim told from one a live run works on. What is said of that run is only what this machine can know from its state here: a run with no state here, or on another machine, isn't called ended. The report decides nothing: who takes a task on is still its lock's and its claim's. For each orphaned one it names a command that takes it on as it stands, never one that would refuse it.
 
 Why: after a restart on 2026-12-09, three tasks were "in progress outside any run on this machine" with nothing naming the run that had them, and one of them, approved by a run that was then stopped, waited on the user without anything saying so.
 
@@ -57,7 +57,7 @@ Why: on 2026-12-07 (run `all-4`), a PR conflicted with main after another task's
 
 ## A PR's progress outlives a failed step
 
-A hold whose question reached main is a hold, whatever fails after it, and one that didn't get there is tried again before the PR goes on: a PR never goes on past a question that blocks it. A dropped task with an open PR goes on with that PR when the user sends it back or adds it, with what no agent had applied yet; it isn't released and started over. What was pending (a hold not on main yet, findings not applied, the report of an agent that ended after its driver had stopped) is in the state of the runs on this machine, so any run here that takes the PR on gets it. A run on another machine can't: it goes by what the PR and main say.
+A hold whose question reached main is a hold, whatever fails after it, and one that didn't get there is tried again before the PR goes on: a PR never goes on past a question that blocks it. A dropped task with an open PR goes on with that PR when the user sends it back or adds it, with what no agent had applied yet, and its next fix worker is told why it was dropped; it isn't released and started over. What the user sends back with a PR whose last review no fix answered yet joins that review's findings, so neither hides the other. What was pending (a hold not on main yet, findings not applied, the report of an agent that ended after its driver had stopped) is in the state of the runs on this machine, so any run here that takes the PR on gets it. A run on another machine can't: it goes by what the PR and main say.
 
 Why: on 2026-12-12 (run `all-11`), a hold merged and the fetch after it lost a ref's lock to another fetch. The task was dropped, and its notice's `sdd release` led to a fresh start that wanted PR #889 closed, with its review history and +631 lines.
 

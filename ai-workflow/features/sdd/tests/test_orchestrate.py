@@ -1195,7 +1195,7 @@ def test_an_ended_run_started_again_naming_neither_pr_its_stop_left_leaves_both_
     assert world.runner.roles()[2:] == [] and again.run["tasks"] == {}
     assert blocked_alerts(again) == [BLOCKED + "  c: prerequisite a is in-progress, claimed by run r (going, but its earlier start left it to you): "
                                      "this run leaves it to whoever has it"]
-    assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None, True)
+    assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None)
 
 
 def test_a_pr_the_stop_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
@@ -3789,9 +3789,76 @@ def test_claims_names_each_tasks_run_and_whether_anyone_works_on_it(world, monke
         "solo   claimed outside a run",
         "stuck  run dead: driver not running → orphaned (no PR), waits for an answer to question s",
     ]
-    # What waits on an answer or on the user's review isn't for `add` or `release`.
-    assert printed.err.startswith("back, dead, gone: an orphaned task goes on with ")
+    release = "`sdd release {0}` puts it back for a run to take: it has no PR to go on with"
+    back = ('`sdd orchestrate rework {0} -m "<finding>"` sends PR #{1} back with what to fix, or `sdd orchestrate add {0}` takes it on as it '
+            "stands, in a run that is going")
+    resume = "run dead still has it: `sdd orchestrate start --detach --run dead` resumes it"
+    hints = {
+        "back": release.format("back"),  # its run takes on only a PR
+        "dead": resume,
+        "done": "yours to merge, or " + back.format("done", 4),
+        "gone": "if that run is gone, " + back.format("gone", 3),
+        "held": "`sdd orchestrate start --detach held` takes PR #2 on once question q is answered, and so does `sdd orchestrate add held` "
+                "in a run that is going",
+        "left": release.format("left"),
+        "quit": release.format("quit"),
+        "stuck": resume,
+    }
+    assert printed.err.splitlines() == [f"{s}: {hint}" for s, hint in hints.items()]
+    assert {s: r["next"] for s, r in rows.items() if r["next"]} == hints
     assert [r["slug"] for r in json.loads(claims("--orphaned", "--json").out)] == ["asks", "back", "dead", "done", "gone", "held", "left", "quit", "stuck"]
+
+
+def claims_next(world, monkeypatch, capsys):
+    """What `sdd orchestrate claims` names to take each task on, by slug."""
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "claims", "--json"])
+    cli.main()
+    return {r["slug"]: r["next"] for r in json.loads(capsys.readouterr().out)}
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["run going", "run ended"])
+def test_claims_names_for_a_dropped_task_with_no_pr_the_add_that_shows_what_taking_it_back_overrides(world, monkeypatch, capsys, ended):
+    d = dropped_claimed(world, plan=(("c",), ("x",)))
+    if ended:
+        d.store.update_control(lambda c: c.update(stop=True))
+        assert d.tick()
+    hint = claims_next(world, monkeypatch, capsys)["c"]
+    assert hint == ("`sdd orchestrate add c`, in a run that is going, prints what taking it back would override and changes nothing; "
+                    "its `--force` takes it back, once the user agrees to that")
+    if ended:
+        world.runner.behaviours["worker"] = world.runs_on
+        d = world.driver("repo/.git/sdd-orchestrate/other", slugs=["x"])
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "c", "--run", d.name])
+    with pytest.raises(SystemExit, match="it takes --force to take back what a run dropped"):
+        cli.main()
+
+
+@pytest.mark.parametrize("state", ["dropped", "merged"])
+def test_claims_goes_by_the_newest_record_of_a_task_not_by_the_run_its_claim_names(world, monkeypatch, capsys, state):
+    world.plan(("a",))
+    claim_on_main(world, "a", run=f"{so.socket.gethostname()}:first")
+    base = "repo/.git/sdd-orchestrate"
+    world.store(f"{base}/first").write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {"a": {"started": 1, "final": None, "held": "q"}}})
+    world.store(f"{base}/second").write("run.json", {"pid": None, "finished": {"how": "done"}, "tasks": {"a": {"started": 2, "final": {"state": state}}}})
+    hint = claims_next(world, monkeypatch, capsys)["a"]
+    assert hint.startswith("`sdd orchestrate add a`" if state == "dropped" else "`sdd done a` finishes it")
+
+
+def test_claims_names_the_lock_to_free_first_for_a_pr_locked_by_a_run_with_no_state_here(world, monkeypatch, capsys):
+    """`add` can't take the PR on while that run, which may be another clone's, has its lock."""
+    world.plan(("a",), ("c",))
+    claim_on_main(world, "a")
+    pushed_branch(world, "a", "work")
+    world.host.found.update(a=[1])
+    lock_from(world, "a", f"{so.socket.gethostname()}:gone")
+    assert claims_next(world, monkeypatch, capsys)["a"].startswith(
+        "if that run is gone, `git push origin :refs/sdd/owner/a` frees its lock, then `sdd orchestrate rework a ")
+    d = world.driver("other", slugs=["c"], concurrency=2)
+    world.runner.behaviours["worker"] = world.runs_on
+    assert d.adopt_one("a")[0] == "not"
+    world.delete_remote_ref("refs/sdd/owner/a")
+    assert d.adopt_one("a") == ("taken", 1)
 
 
 def test_a_runs_agents_get_the_run_in_their_environment(world, monkeypatch):
@@ -4162,12 +4229,13 @@ def test_the_users_review_sends_a_pr_left_to_them_back_through_a_fix_and_a_re_re
     review = world.comments(1)[-1]["body"]
     assert review.startswith("<!-- sdd-review pr=1 round=2 ") and " findings=0/0/2/0 source=user -->" in review
     assert "1. Rename x\n2. Drop y" in review
-    with pytest.raises(SystemExit, match="PR #1 has a review no fix answered yet"):
-        rework()
+    rework()  # more findings before any run took the first on: no fix answered that round yet
+    more = world.comments(1)[-1]
+    assert f"to be fixed with round 2's, which no fix answered yet (comment {more['id']}); no going run covers a" in capsys.readouterr().out
 
     second = world.drive(world.driver("two", merge="none", slugs=["a"]))
     assert world.runner.roles() == ["worker", "review", "fix", "rereview"]
-    assert "round: 2" in world.runner.calls[2].prompt
+    assert "round: 2" in world.runner.calls[2].prompt and f"the user's findings in PR comment {more['id']} " in world.runner.calls[2].prompt
     assert world.final(second) == {"a": "user"}
     assert sdd_refs(world) == ""
 
@@ -4217,12 +4285,120 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     roles = [c.role for c in world.runner.calls[before:] if "Task a," in c.prompt]
     assert roles == ["fix", "rereview"]
     fix = world.runner.calls[before].prompt
-    for line in ("merge origin/main into the branch", "decision=f1: fix: it is shared", "task changed on main (spec.txt)"):
+    for line in ("merge origin/main into the branch", "decision=f1: fix: it is shared", "task changed on main (spec.txt)",
+                 "an earlier attempt at this PR was dropped: the fix agent stopped: the checks time out, twice"):
         assert line in fix  # what the dropped attempt never applied
     assert "decision=f2: drop: it is per process" in world.runner.calls[-1].prompt
     assert ("PR 1, round: 3" in fix) == (how == "rework")
     assert any("1. Rename x" in c["body"] for c in world.comments(1)) == (how == "rework")
     assert not any("--delete a" in n["text"] for n in d.run["notices"]) and world.runner.roles().count("worker") == 2
+
+
+def test_a_rework_of_a_pr_dropped_in_a_fix_round_joins_that_rounds_findings_with_the_drop_reason(world, monkeypatch, capsys):
+    world.plan(("a",), ("c",))
+    stops = lambda call: "stopped=the checks time out"  # noqa: E731
+    world.runner.behaviours.update(worker=lambda call: world.open_pr(call) if "Task a," in call.prompt else "RUNNING",
+                                   fix=[stops, stops, world.fix()], review=world.review("0/0/1/0"), rereview=world.review())
+    d = world.driver(RUN_R, concurrency=2)
+    tick_until_dropped(world, d, "a")
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "rework", "a", "-m", "Rename x", "-m", "Drop y"])
+    cli.main()
+    findings = world.comments(1)[-1]
+    assert capsys.readouterr().out == (f"posted your findings on PR #1, to be fixed with round 1's, which no fix answered yet (comment {findings['id']}); "
+                                       "run r takes it on at its next refresh\n")
+    # A second review marker would be the only one the fix worker reads.
+    assert "sdd-review" not in findings["body"] and "1. Rename x\n2. Drop y" in findings["body"]
+    world.clock.t += so.REFRESH_SECONDS + 1
+    before = len(world.runner.calls)
+    tick_until_merged(world, d, "a")
+    fix, rereview = [c for c in world.runner.calls[before:] if "Task a," in c.prompt]
+    where = f"the user's findings in PR comment {findings['id']} (`sdd host comment-get 1 {findings['id']}`)"
+    lines = fix.prompt.splitlines()
+    assert fix.role == "fix" and "PR 1, round: 1, reviews: 501." in lines[0]
+    assert lines[1:] == [
+        "an earlier attempt at this PR was dropped: the fix agent stopped: the checks time out, twice: settle what caused it if it still holds",
+        so.PROMPT_FINDINGS,
+        f"{where}: fix every one; one that can't be done as asked, or looks wrong, is a hold, not a rejection"]
+    assert f"{where} are the user's review too: re-raise one the fixes don't do as asked" in rereview.prompt.splitlines()
+    assert "a: your findings are on PR #1: a fix worker takes them on" in texts(d)
+    assert sdd_refs(world) == ""
+
+
+@pytest.mark.parametrize("answered", [False, True], ids=["by a review", "by a final fix"])
+def test_a_rework_of_a_pr_stopped_at_the_round_cap_names_the_last_review_only_when_no_fix_answered_it(world, monkeypatch, answered):
+    world.plan(("a",))
+    medium, low = world.review("0/0/1/0"), world.review("0/0/0/1")
+    world.runner.behaviours.update(review=medium, rereview=[medium] * 4 + [low if answered else medium, world.review()], fix=world.fix(),
+                                   **{"final-fix": world.fix(unfixed=1)})
+    d = world.driver(slugs=["a"])
+    tick_until_stopped(world, d)
+    last = [c for c in world.comments(1) if c["body"].startswith("<!-- sdd-review")][-1]
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "rework", "a", "-m", "Rename x"])
+    cli.main()
+    review = world.comments(1)[-1]["body"]  # the last review: the only one a fix worker reads
+    assert review.startswith("<!-- sdd-review pr=1 round=7 ") and "1. Rename x" in review
+    named = re.findall(r"The findings of round 6's review \(comment (\d+), `sdd host comment-get 1 (\d+)`\)", review)
+    assert named == ([] if answered else [(str(last["id"]),) * 2])
+    before = len(world.runner.calls)
+    world.drive(world.driver("two", slugs=["a"]))
+    assert [c.role for c in world.runner.calls[before:]] == ["fix", "rereview"]
+
+
+def tick_until_stopped(world, d):
+    for _ in range(30):
+        d.tick()
+        if d.run["tasks"]["a"]["final"]:
+            break
+        world.clock.t += 1
+    assert "6 rounds with findings still open" in d.run["tasks"]["a"]["final"]["reason"]
+
+
+def test_the_users_findings_are_saved_before_their_request_is_deleted_and_given_once_when_the_delete_fails(world, monkeypatch):
+    world.plan(("a",))
+    world.runner.behaviours["review"] = lambda call: "RUNNING"
+    d = world.driver()
+    d.tick()
+    d.tick()
+    world.set_remote_ref("refs/sdd/rework/a/findings/777", sha(world.remote, "refs/heads/a"))
+    push, saved = d.push, []
+
+    def refused(refspec, *args, **kwargs):
+        if refspec.startswith(":refs/sdd/rework/"):
+            saved.append(d.store.read("run.json")["tasks"]["a"]["inbox"])
+            return "refused"
+        return push(refspec, *args, **kwargs)
+
+    monkeypatch.setattr(d, "push", refused)
+    d.take_reworks()
+    d.take_reworks()
+    assert len(saved) == 2 and saved[0] == saved[1] and len(saved[0]) == 1 and "PR comment 777" in saved[0][0]
+
+
+def test_why_a_pr_was_dropped_waits_for_the_next_fix_and_starts_none_of_its_own(world):
+    world.plan(("a",))
+    stops = lambda call: "stopped=no disk"  # noqa: E731
+    world.runner.behaviours.update(review=[stops, stops, world.review("0/0/1/0")], fix=world.fix())
+    d = world.driver()
+    tick_until_dropped(world, d, "a")
+    add(d, "a")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
+    assert world.runner.roles() == ["worker", "review", "review", "review", "fix", "rereview"]
+    assert "was dropped: the review agent stopped: no disk, twice" in world.runner.calls[4].prompt
+
+
+def test_why_a_pr_was_dropped_sends_no_final_fix_to_a_review_and_reaches_each_attempt_at_it(world):
+    world.plan(("a",))
+    stops = lambda call: "stopped=no disk"  # noqa: E731
+    world.runner.behaviours.update(review=world.review("0/0/0/1"), **{"final-fix": [stops, stops, stops, world.fix(path="a.txt", unfixed=0)]})
+    d = world.driver()
+    tick_until_dropped(world, d, "a")
+    add(d, "a")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    tick_until_merged(world, d, "a")
+    assert world.runner.roles() == ["worker", "review"] + ["final-fix"] * 4
+    for call in world.runner.calls[4:]:
+        assert "was dropped: the final-fix agent stopped: no disk, twice" in call.prompt and so.PROMPT_FINDINGS not in call.prompt
 
 
 @pytest.mark.parametrize("report", ["RUNNING", "unreachable=git push: Could not resolve host: github.com"], ids=["running", "waiting to run again"])
