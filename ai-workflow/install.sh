@@ -260,7 +260,8 @@ render() {
   # Build the whole tree first and swap it in, so a session starting mid-render never sees a
   # half-copied skills dir. $RENDERED_DIR is a symlink to one of two slots, because renaming a
   # symlink over another is atomic and replacing a directory isn't. Two fixed slots, not a dir per
-  # render: processes that resolved the link (sdd does) keep a path that goes on existing.
+  # render: a process that resolved the link (sdd does) keeps its slot through the next render; the
+  # one after replaces it, with a brief gap in that path.
   slot="$RENDERED_DIR.a"
   if [[ "$(readlink "$RENDERED_DIR" || true)" == *.a ]]; then slot="$RENDERED_DIR.b"; fi
   if [[ -d "$slot" ]]; then mv "$slot" "$old"; fi
