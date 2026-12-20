@@ -2242,6 +2242,24 @@ def test_a_reused_worktree_with_unmerged_paths_waits_for_the_user_and_is_not_com
     assert sha(wt) == head and vcs(wt).status_porcelain().strip() == "UU work.txt"
 
 
+@pytest.mark.parametrize("state", ["rebase-merge", "rebase-apply"])
+def test_a_reused_worktree_with_a_resolved_rebase_not_yet_continued_waits_for_the_user_to_finish_it(world, state):
+    world.plan(("c",))
+    d = world.driver()
+    wt = d.worktree("c")
+    repo = vcs(world.repo)
+    repo.fetch("origin")
+    repo.worktree_add(wt, "refs/remotes/origin/main")  # detached, as a rebase leaves it until it ends
+    (world.at(wt) / "work.txt").write_text("resolved\n")
+    vcs(wt).make_dir(vcs(wt).git_path(state))
+
+    d.tick()
+    waits = [p for p in world.pings.sent if p.startswith("c: waits for you: ")]
+    assert len(waits) == 1 and "rebase in progress" in waits[0] and "`git rebase --continue`" in waits[0]
+    assert "worktree remove" not in waits[0] and "c" not in d.run["tasks"]
+    assert (world.at(wt) / "work.txt").read_text() == "resolved\n"
+
+
 def test_every_unmerged_status_code_of_git_counts_and_no_other():
     status = "".join(f"{code} {code}\n" for code in ["DD", "AU", "UD", "UA", "DU", "AA", "UU", " M", "M ", "A ", " D", "D ", "R ", "??"])
     assert so.Driver.unmerged(status) == ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
@@ -2264,6 +2282,8 @@ def test_a_drop_leaves_a_worktree_with_unmerged_paths_uncommitted(world):
     wt = d.worktree("c")
     assert sha(world.repo, "c") == seen["head"] and vcs(wt).status_porcelain().strip() == "UU work.txt"
     assert f"worktree={wt} kept: it has unmerged paths, left uncommitted: work.txt" in d.run["tasks"]["c"]["report"]
+    assert any(p.startswith("c: dropped: ") and f"its worktree {wt} is kept, with unmerged paths left uncommitted: work.txt; " in p
+               for p in world.pings.sent)
 
 
 @pytest.mark.parametrize("pr_state, line", [

@@ -2317,7 +2317,8 @@ class Driver:
         claimed = snap.get("claimed")
         again = self.retake_line(slug, t) if claimed is False and snap["after"] is not None else None  # None: not a task on main
         pr = t["pr"] or (self.open_pr(slug) if claimed else None)
-        self.keep_work(slug, t, reason, pr)
+        unmerged = self.keep_work(slug, t, reason, pr)
+        left = f"; its worktree {t['worktree']} is kept, with unmerged paths left uncommitted: {', '.join(unmerged)}" if unmerged else ""
         kept = t.get("kept")
         if pr and claimed is not False:
             # Not a release: the fresh start it leads to wants the PR closed, and its reviews and work are lost.
@@ -2333,7 +2334,7 @@ class Driver:
             else:
                 hint = (f"; {shows}once it is re-planned, `sdd release {slug}`: this run takes it again when it is ready, if it is still "
                         "going, or a new run does" if claimed else f"; {again}" if again else "")
-        self.notice(f"{slug}: dropped: {reason}{hint}", slug=slug, blocking=True)
+        self.notice(f"{slug}: dropped: {reason}{left}{hint}", slug=slug, blocking=True)
 
     def open_pr(self, slug):
         """The task's open PR, for one whose worker never reported it; None without exactly one."""
@@ -2350,7 +2351,8 @@ class Driver:
         changes as a WIP commit on the task's branch, the branch kept here and pushed as the run's setting says, the worktree
         removed. Most drops aren't the task's fault (main broken, the machine overloaded), and starting over loses the work.
         The branch of an open PR (`pr`, else the task's, else one the host finds or can't rule out) isn't pushed: what goes
-        on the PR is the user's to settle before the run takes it on again (`worktree_to_take`)."""
+        on the PR is the user's to settle before the run takes it on again (`worktree_to_take`). A worktree with unmerged
+        paths is left as it is, and they are returned."""
         t["kept"] = None
         pr = pr or t["pr"]
         wt = t["worktree"]
@@ -2363,7 +2365,7 @@ class Driver:
                     unmerged = self.unmerged(status)
                     if unmerged:
                         t["report"].append(f"worktree={wt} kept: it has unmerged paths, left uncommitted: {', '.join(unmerged)}")
-                        return
+                        return unmerged
                     if not self.onto_branch(wt, slug):
                         t["report"].append(f"worktree={wt} kept: it has uncommitted changes, and the branch {slug} couldn't be checked out there")
                         return
@@ -2470,8 +2472,9 @@ class Driver:
         """Where a pick of the task starts: (None, None) from main; ({"head", "reuse"}, None) on the task's branch at the
         head of an earlier attempt to resume, `reuse` when the worktree at the task's path is on it already; (None, why) when
         the task waits for the user: a worktree at its path on another branch, or one that can't be removed, a directory
-        there that isn't a worktree, the branch checked out elsewhere, unmerged paths there, work left uncommitted there
-        behind a newer pushed head, or its local and pushed heads diverged. A branch with nothing main lacks isn't an attempt to resume.
+        there that isn't a worktree, the branch checked out elsewhere, unmerged paths or an unfinished rebase there, work
+        left uncommitted there behind a newer pushed head, or its local and pushed heads diverged. A branch with nothing main
+        lacks isn't an attempt to resume.
         Only with `act` (a pick, for a task nobody else has) does it WIP-commit, remove or delete what it finds: another
         run's worker may be at work there. `choice`: the user's `--fresh` or `--from`, which names the start in place of the
         branch's heads (`chosen_point`), diverged ones included."""
@@ -2487,11 +2490,13 @@ class Driver:
             if not here:
                 return None, f"its branch {slug} is checked out in {path}: the run takes it once that checkout is on another branch or removed"
             status = self.at(wt).status_porcelain()
-            # Ahead of the branch check: a rebase stopped on a conflict detaches the HEAD, and its work isn't to be removed.
+            # Both ahead of the branch check: a rebase detaches the HEAD until it ends, and its work isn't to be removed.
             unmerged = self.unmerged(status)
             if unmerged:
                 return None, (f"the worktree at {wt} has unmerged paths: {', '.join(unmerged)}: resolve them there, `git add` them, "
                               f"and finish what left them (`git rebase --continue` for a rebase)")
+            if any(self.vcs.is_dir(self.at(wt).git_path(d)) for d in ("rebase-merge", "rebase-apply")):
+                return None, f"the worktree at {wt} has a rebase in progress: finish it there with `git rebase --continue`"
             if checked_out != ref:
                 on = checked_out.removeprefix("refs/heads/") if checked_out else "a detached HEAD"
                 return None, (f"the worktree of an earlier attempt at {wt} is on {on}, not on {slug}: save what you need from it, "
