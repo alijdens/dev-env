@@ -1,4 +1,3 @@
-.rendered/
-.rendered.new/
-.rendered.old/
+.rendered
+.rendered.*
 __pycache__/

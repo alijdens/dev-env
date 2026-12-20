@@ -60,11 +60,12 @@ def test_tools_see_only_the_rendered_copy(setup):
     out = install(wf, env, "claude")
     rendered = wf / ".rendered"
     assert "skipping git hooks" in out
-    assert (home / ".claude/CLAUDE.md").resolve() == rendered / "AGENTS.md"
-    assert (home / ".claude/docs").resolve() == rendered / "docs"
-    assert (home / ".claude/skills/demo-skill").resolve() == rendered / "skills/demo-skill"
-    assert (home / ".claude/skills/demo-plugin").resolve() == rendered / "plugins/claude-code/demo-plugin"
-    assert (home / ".claude/skills/pending-items").resolve() == rendered / "plugins/claude-code/pending-items"
+    # Through `.rendered`, not the slot behind it, which the next render replaces.
+    assert os.readlink(home / ".claude/CLAUDE.md") == f"{rendered}/AGENTS.md"
+    assert os.readlink(home / ".claude/docs") == f"{rendered}/docs"
+    assert os.readlink(home / ".claude/skills/demo-skill") == f"{rendered}/skills/demo-skill"
+    assert os.readlink(home / ".claude/skills/demo-plugin") == f"{rendered}/plugins/claude-code/demo-plugin"
+    assert os.readlink(home / ".claude/skills/pending-items") == f"{rendered}/plugins/claude-code/pending-items"
     skill = (rendered / "skills/demo-skill/SKILL.md").read_text()
     assert f"{rendered}/docs/demo/guide.md" in skill and "{{AI_WORKFLOW_DOCS_DIR}}" not in skill
     assert (rendered / "docs/demo/guide.md").is_file() and (rendered / "docs/pull-requests.md").is_file()
@@ -101,6 +102,64 @@ def test_refresh_only_follows_the_default_branch(setup):
     install(wf, env, "--refresh")
     assert demo.read_text() == before and (home / ".claude/skills/demo-skill").exists()
     assert lib.read_text() == lib_before
+
+
+INSTALLED = [
+    ".claude/CLAUDE.md",
+    ".claude/docs/pull-requests.md",
+    ".claude/skills/demo-skill/SKILL.md",
+    ".claude/skills/demo-plugin/.claude-plugin/plugin.json",
+]
+
+
+def test_concurrent_refreshes_all_succeed_and_leave_a_complete_copy(setup):
+    wf, home, env = setup
+    install(wf, env, "claude")
+    refreshes = [
+        subprocess.Popen([wf / "install.sh", "--refresh"], cwd=wf, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        for _ in range(8)
+    ]
+    errors = [p.communicate(timeout=60)[1] for p in refreshes]
+    assert [p.returncode for p in refreshes] == [0] * 8, errors
+    assert all((home / path).is_file() for path in INSTALLED)
+    assert (wf / ".rendered/bin/demo").is_file()
+    assert not (wf / ".rendered.new").exists() and not (wf / ".rendered.old").exists()
+
+
+def test_the_installed_copy_exists_after_every_step_of_a_refresh(setup, tmp_path):
+    wf, home, env = setup
+    install(wf, env, "claude")
+    # Wraps the commands that change the filesystem, to look at the installed copy after each one.
+    shims, missing = tmp_path / "shims", tmp_path / "missing"
+    shims.mkdir()
+    paths = " ".join(f'"{p}"' for p in [wf / ".rendered/bin/demo", *(home / p for p in INSTALLED)])
+    for command in ["cp", "ln", "mv", "rm", "python3"]:
+        (shims / command).write_text(
+            f'#!/bin/sh\n"{shutil.which(command)}" "$@"\nstatus=$?\n'
+            f'for f in {paths}; do [ -e "$f" ] || echo "{command} $*: $f" >> "{missing}"; done\n'
+            "exit $status\n"
+        )
+        (shims / command).chmod(0o755)
+    env = {**env, "PATH": f"{shims}{os.pathsep}{env['PATH']}"}
+
+    for _ in range(2):  # one render into each slot
+        install(wf, env, "--refresh")
+    assert not missing.exists(), missing.read_text()
+
+
+# MIGRATION(rendered-symlink): remove with the migration code in install.sh.
+def test_migrates_a_rendered_directory_to_a_symlink(setup):
+    wf, home, env = setup
+    install(wf, env, "--features", "none", "claude")
+    rendered = wf / ".rendered"
+    slot = rendered.resolve()
+    rendered.unlink()
+    slot.rename(rendered)
+
+    install(wf, env, "claude")
+    assert rendered.is_symlink() and (rendered / "features").read_text() == "\n"
+    assert (home / ".claude/CLAUDE.md").is_file() and not (wf / ".rendered.old").exists()
 
 
 def test_features_install_and_uninstall_as_a_unit(setup):
@@ -185,7 +244,7 @@ def test_migrates_an_install_from_before_feature_dirs(setup):
     (home / ".bashrc").write_text(f'echo mine\nexport PATH="{wf}/.rendered/bin:$PATH" # dev-env:ai-workflow-bin\n')
 
     install(wf, env, "claude")
-    assert (home / ".claude/skills/pending-items").resolve() == wf / ".rendered/plugins/claude-code/pending-items"
+    assert os.readlink(home / ".claude/skills/pending-items") == f"{wf}/.rendered/plugins/claude-code/pending-items"
     assert not (home / ".codex/skills/removed-plugin").is_symlink()
     rc = (home / ".bashrc").read_text()
     assert rc.startswith("echo mine\n") and "ai-workflow-bin" not in rc and rc.count("ai-workflow-env") == 1
