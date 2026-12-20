@@ -142,7 +142,7 @@ class CommandSpec:
     json_help: str | None = None  # non-None adds --json, which prints the result (its `json()`, if it has one)
     fixed_kwargs: tuple[tuple[str, Any], ...] = ()
     allows_main: bool | Callable[[argparse.Namespace], bool] = False
-    add_help: bool = True
+    passthrough: bool = False  # everything after the name is its argument, options and `-h` included
     exit_code: Callable[[Any], int] | None = None  # for a result that fails the command without an error
     main_files: Callable[[Project], Any] | None = None  # with --main, the data as main has it, read without a worktree
     main_flag: bool = False  # also takes --main after the command's name
@@ -652,7 +652,7 @@ COMMANDS = (
     ), outcome_text, help="un-claim an in-progress task: opens a release PR (local mode: moves it directly)"),
     CommandSpec("orchestrate", orchestrate, (ArgSpec(("rest",), "rest", nargs=argparse.REMAINDER),), orchestrate_text,
                 help="run ready tasks end to end with headless agents (`sdd-orchestrate`, next to this file; `sdd orchestrate --help` for its commands)",
-                add_help=False, exit_code=lambda r: r.returncode),
+                passthrough=True, exit_code=lambda r: r.returncode),
     CommandSpec("done", ops.done, (
         ArgSpec(("slug",), "slug"),
         no_pr_arg("done branch"),
@@ -668,7 +668,9 @@ SPECS = {spec.name: spec for spec in COMMANDS}
 
 
 def add_command(sub, spec):
-    s = sub.add_parser(spec.name, help=spec.help, add_help=spec.add_help)
+    # REMAINDER alone refuses a first argument that looks like an option; with a prefix nobody types, none does.
+    options = {"add_help": False, "prefix_chars": "\0"} if spec.passthrough else {}
+    s = sub.add_parser(spec.name, help=spec.help, **options)
     groups = {}
     for a in spec.args:
         if a.mutex_group and a.mutex_group not in groups:
