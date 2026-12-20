@@ -19,9 +19,9 @@ from .ops import queries
 from .ops.common import latest_main
 from .ops.review import review_round
 from .ops.settings import PUSH_DROPPED, config, host_config
-from .orchestrate import (DEFAULT_MODELS, MERGE_POLICIES, OWNER_REFS, REPLAN_LIMIT, REWORK_REFS, RUN_NAME_RE, WAIT_DRIVER_GONE, WAIT_ENDED,
-                          WAIT_NEEDS_YOU, ClaudeRunner, Driver, Notifier, alive, claim_run, claim_verdict, describe_holder, earlier_starts,
-                          every_task, free_name, left_by_ended_run, left_unfinished, let_go, report, resume_hint, watch)
+from .orchestrate import (DEFAULT_MODELS, FINDINGS_REF, MERGE_POLICIES, OWNER_REFS, REPLAN_LIMIT, REWORK_REFS, RUN_NAME_RE, WAIT_DRIVER_GONE,
+                          WAIT_ENDED, WAIT_NEEDS_YOU, ClaudeRunner, Driver, Notifier, alive, claim_run, claim_verdict, describe_holder,
+                          earlier_starts, every_task, free_name, left_by_ended_run, left_unfinished, let_go, orphan_hint, report, resume_hint, watch)
 from .ports import HOSTS, FileRuns, GitVcs, VcsError
 from .project import REMOTE, Project, RevProject
 
@@ -565,9 +565,10 @@ def cmd_rework(args):
         raise Error("local mode: the data isn't shared, there is no main to read")
     # The user's checkout may be behind the task's claim.
     r = review_round(main_data(proj), vcs, host, args.slug, pr=int(pr))
-    if r["next"] in ("fix", "final-fix"):
-        raise Error(f"PR #{pr} has a review no fix answered yet (round {r['round']}): rework it once that round is fixed")
-    rnd = r["round"] if r["next"] == "review" else r["round"] + 1
+    # A fix worker reads only the round's last review, so a second one would hide the findings no fix answered yet: the user's
+    # join them as a plain comment, which the run that takes the PR on gives that worker.
+    joins = r["next"] in ("fix", "final-fix")
+    rnd = r["round"] if joins or r["next"] == "review" else r["round"] + 1
     head = [sha for sha, _ in vcs.ls_remote(REMOTE, f"refs/heads/{args.slug}")]
     if not head:
         raise Error(f"{args.slug}: no branch {args.slug} on {REMOTE}")
@@ -577,13 +578,14 @@ def cmd_rework(args):
         count = max(1, len(re.findall(r"^(?:[-*]|\d+[.)])\s", text, re.M)))
     else:
         text, count = "\n".join(f"{i}. {m}" for i, m in enumerate(args.message, 1)), len(args.message)
-    body = (f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 source=user -->\n"
-            f"## Review: {args.slug}, round {rnd}, by the user\n\n"
-            "Each finding is to be fixed: one that can't be done as asked, or looks wrong, is a hold, not a rejection (`role-fix.md`).\n\n"
-            f"{text}\n")
-    cid = host.comment_post(pr, body)
-    vcs.push(REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{rnd}")
-    print(f"posted your round {rnd} review on PR #{pr} (comment {cid}); {rework_taker(repo, runs, args.slug, pr)}")
+    first = (f"## Findings by the user: {args.slug}, with round {rnd}'s review, which no fix answered yet\n\n" if joins else
+             f"<!-- sdd-review pr={pr} round={rnd} commit={head[0]} findings=0/0/{count}/0 source=user -->\n"
+             f"## Review: {args.slug}, round {rnd}, by the user\n\n")
+    cid = host.comment_post(pr, f"{first}Each finding is to be fixed: one that can't be done as asked, or looks wrong, is a hold, "
+                                f"not a rejection (`role-fix.md`).\n\n{text}\n")
+    vcs.push(REMOTE, f"{head[0]}:{REWORK_REFS}{args.slug}/{f'{FINDINGS_REF}{cid}' if joins else rnd}")
+    what = f"findings on PR #{pr}, to be fixed with round {rnd}'s, which no fix answered yet" if joins else f"round {rnd} review on PR #{pr}"
+    print(f"posted your {what} (comment {cid}); {rework_taker(repo, runs, args.slug, pr)}")
 
 
 def cmd_claims(args):
@@ -598,20 +600,19 @@ def cmd_claims(args):
     locks = lock_holders(vcs) if tasks else {}
     host = PORTS.host(vcs) if tasks else None
     states = runs.states()
-    rows, yours = [], set()
+    rows = []
     for t in tasks:
         slug = t["slug"]
         holder = locks.get(slug) or claim_run(t.get("claimed"))
-        verdict, why, held, left_to_you = claim_verdict(states, slug, holder)
+        verdict, why, held = claim_verdict(states, slug, holder)
         if args.orphaned and verdict != "orphaned":
             continue
-        if left_to_you:
-            yours.add(slug)
         host_name, _, name = (holder or "").rpartition(":")
         prs = host.pr_find(slug)
         q = next((q["slug"] for q in questions if slug in q["blocks"] or q["slug"] == held), None)
-        rows.append({"slug": slug, "run": name or None, "host": host_name or None, "verdict": verdict, "why": why,
-                     "pr": int(prs[0]) if prs else None, "question": q})
+        row = {"slug": slug, "run": name or None, "host": host_name or None, "verdict": verdict, "why": why,
+               "pr": int(prs[0]) if prs else None, "question": q}
+        rows.append({**row, "next": orphan_hint(runs, slug, row, locks.get(slug)) if verdict == "orphaned" else None})
     if args.json:
         print(json.dumps(rows))
         return
@@ -627,11 +628,9 @@ def cmd_claims(args):
         else:
             line = f"run {r['run']}: {r['why']} → orphaned ({pr})" + (f", waits for an answer to question {r['question']}" if r["question"] else "")
         print(f"{r['slug']:<{width}}  {line}")
-    # One waiting for an answer, or for the user's review of the PR a run left them, needs neither.
-    stray = [r["slug"] for r in rows if r["verdict"] == "orphaned" and not r["question"] and r["slug"] not in yours]
-    if stray:
-        print(f"{', '.join(stray)}: an orphaned task goes on with `sdd orchestrate add <slug>` to a run going, "
-              "`sdd orchestrate start --detach <slug>`, or `sdd release <slug>`", file=sys.stderr)
+    for r in rows:
+        if r["next"]:
+            print(f"{r['slug']}: {r['next']}", file=sys.stderr)
 
 
 def lock_holders(vcs):
@@ -830,8 +829,8 @@ def main():
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.set_defaults(fn=cmd_ui)
 
-    s = sub.add_parser("rework", help="send a PR no run is working on back to a fix worker with your review as its next round: "
-                       "every finding must be fixed, and a re-review follows")
+    s = sub.add_parser("rework", help="send a PR no run is working on back to a fix worker with your review as its next round, or with your "
+                       "findings added to a round no fix answered yet: every finding must be fixed, and a re-review follows")
     s.add_argument("slug")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("-m", "--message", action="append", help="one finding; repeat for more")
@@ -839,9 +838,10 @@ def main():
     s.set_defaults(fn=cmd_rework)
 
     s = sub.add_parser("claims", help="every task in progress on main with the run that has it and whether anyone works on it: "
-                       "running, orphaned (with why, its PR and the question it waits on), unknown (a run on another machine), outside a run")
+                       "running, orphaned (with why, its PR, the question it waits on and the command that takes it on), "
+                       "unknown (a run on another machine), outside a run")
     s.add_argument("--orphaned", action="store_true", help="only the orphaned ones")
-    s.add_argument("--json", action="store_true", help="print [{slug, run, host, verdict, why, pr, question}]")
+    s.add_argument("--json", action="store_true", help="print [{slug, run, host, verdict, why, pr, question, next}]")
     s.set_defaults(fn=cmd_claims)
 
     s = sub.add_parser("report", help="the end-of-run report (while running: as things stand)")

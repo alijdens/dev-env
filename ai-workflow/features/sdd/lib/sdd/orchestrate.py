@@ -42,6 +42,7 @@ from .project import REMOTE, Project, RevProject
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REWORK_REFS = "refs/sdd/rework/"
+FINDINGS_REF = "findings/"  # <slug>/findings/<comment>, beside <slug>/<round>
 # Not under refs/sdd/resume/: a ref there per task can't be pushed while an older driver's refs/sdd/resume/<slug>/<question> exists.
 OWNER_REFS = "refs/sdd/owner/"
 ATTEMPT_REFS = "refs/sdd/attempts/"  # <slug>/<n>: an earlier attempt's head, kept before a retake resumes from it
@@ -894,25 +895,45 @@ class Driver:
         """PRs the user sent back with a review of their own (`sdd orchestrate rework`). The request is a
         ref any run may see, so the PR is taken on only through the task's lock; the run that takes it
         deletes the request, and one no run covers stays for a run that does."""
-        for ref, slug, rnd in self.sent_back():
+        for ref, slug, rnd, comment in self.sent_back():
             t = self.run["tasks"].get(slug)
             if t and not t["final"]:
                 # In flight here already: its next step follows the PR's markers, the user's review included.
+                self.add_user_findings(t, comment)
                 self.push(f":{ref}")
                 continue
             if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"] or not self.covers(slug):
                 continue
+            what = "findings" if comment else f"round {rnd} review"
             prs = quietly(self.pr_find, slug, default=[], failing=Error)
-            if len(prs) != 1 or not self.take_owner(slug, f"your round {rnd} review"):
+            if len(prs) != 1 or not self.take_owner(slug, f"your {what}"):
                 continue
-            if self.take_on_pr(slug, int(prs[0]), f"sent back with your round {rnd} review"):
+            t = self.take_on_pr(slug, int(prs[0]), f"sent back with your {what}")
+            if t:
+                self.add_user_findings(t, comment)
                 self.push(f":{ref}")
-                self.notice(f"{slug}: your round {rnd} review is on PR #{prs[0]}: a fix worker takes it on", slug=slug)
+                self.notice(f"{slug}: your {what} {'are' if comment else 'is'} on PR #{prs[0]}: a fix worker takes "
+                            f"{'them' if comment else 'it'} on", slug=slug)
 
     def sent_back(self):
-        """The rework requests on the remote, each as (ref, slug, round)."""
+        """The rework requests on the remote, each as (ref, slug, round, None), or (ref, slug, None, comment) for findings that
+        join a round no fix answered yet."""
         refs = [ref for _, ref in quietly(self.at(self.orch).ls_remote, REMOTE, f"{REWORK_REFS}*", retry=False, default=[])]
-        return [(ref, *ref[len(REWORK_REFS):].rsplit("/", 1)) for ref in refs]
+        found = []
+        for ref in refs:
+            slug, _, rest = ref[len(REWORK_REFS):].partition("/")
+            found.append((ref, slug, None, rest[len(FINDINGS_REF):]) if rest.startswith(FINDINGS_REF) else (ref, slug, rest, None))
+        return found
+
+    def add_user_findings(self, t, comment):
+        """Gives the next fix worker, and the re-review after it, the user's findings in a PR comment that isn't a review."""
+        if not comment or comment in t.setdefault("user_findings", []):
+            return  # None, or a request whose delete didn't land
+        t["user_findings"].append(comment)
+        where = f"the user's findings in PR comment {comment} (`sdd host comment-get {t['pr']} {comment}`)"
+        t["inbox"].append(f"{where}: fix every one; one that can't be done as asked, or looks wrong, is a hold, not a rejection")
+        t["for_review"].append(f"{where} are the user's review too: re-raise one the fixes don't do as asked")
+        self.save()  # no marker on the PR says it: lost if the driver died with the request deleted and this not saved
 
     def push(self, refspec, path=None, lease=None):
         """Pushes `refspec` from `path` (the orchestrator's worktree when not given), once: a push the remote turned back,
@@ -973,7 +994,9 @@ class Driver:
                 agent = None
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
+        final = t.get("final") or {}
         return {**lines, "agent": unread, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"),
+                "drop_reason": final.get("reason") if final.get("state") == "dropped" else t.get("drop_reason"),
                 "pushes": list(t.get("pushes") or ()),
                 "changed_on_main": dict(t.get("changed_on_main") or {})}
 
@@ -1373,7 +1396,7 @@ class Driver:
             cant = self.out_of_reach(slug)
             if not cant:
                 return None
-        elif not found and (take_on or slug in [s for _, s, _ in self.sent_back()]):
+        elif not found and (take_on or slug in [s for _, s, *_ in self.sent_back()]):
             return None
         return self.held_outside(slug, self.list[slug], cant=cant)["text"]
 
@@ -1621,7 +1644,7 @@ class Driver:
             # The run the lock or the claim names, said only as far as this machine can know it: a run with no state here
             # may be going in another clone.
             holder = self.lock_holder(self.owner_ref(slug))[0] or claim_run(task.get("claimed"))
-            verdict, why, _, _ = claim_verdict(self.runs(), slug, holder)
+            verdict, why, _ = claim_verdict(self.runs(), slug, holder)
             host_name, _, name = (holder or "").rpartition(":")
             by = (f"claimed by run {name} on {host_name}, which this machine can't check" if verdict == "unknown" else
                   f"claimed by run {name}, which has {NO_STATE}" if why == NO_STATE else
@@ -2003,6 +2026,10 @@ class Driver:
         # The review a fix of this pass answers, and so disputes: the user may post another before the judge decides (`rework`).
         t["disputed_review"] = reviews[-1] if reviews else None
         nxt = r["next"]
+        # For a fix that runs anyway: why the PR was dropped is no reason for one of its own.
+        if t.get("drop_reason") and (nxt in ("fix", "final-fix") or t["inbox"] or (t["for_fix"] and nxt == "approve")):
+            t["inbox"].append(f"an earlier attempt at this PR was dropped: {t['drop_reason']}: settle what caused it if it still holds")
+            t["drop_reason"] = None
         # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
         # waits to be applied (a hold, a judge's fix) lets the PR be approved.
         if (t["inbox"] and nxt not in ("fix", "final-fix")) or (t["for_fix"] and nxt == "approve"):
@@ -3488,39 +3515,69 @@ FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "drop
 def claim_verdict(runs, slug, holder):
     """Whether anyone works on a task in progress that the run `holder` (`<host>:<run>`, None for no run) has, from that run's
     state on this machine (`runs`, `Store.sibling_runs`'): (verdict, why, the question that run holds the task on). A report for whoever reads it: who takes
-    a task on is still decided by its lock and its claim (adr: 2026-11-25-runs-share-a-repo-through-git). A fourth value says
-    the run left the task to the user."""
+    a task on is still decided by its lock and its claim (adr: 2026-11-25-runs-share-a-repo-through-git)."""
     if not holder:
-        return "outside a run", "claimed outside a run", None, False
+        return "outside a run", "claimed outside a run", None
     host_name, _, name = holder.rpartition(":")
     if host_name != socket.gethostname():
-        return "unknown", "can't check from here", None, False
+        return "unknown", "can't check from here", None
     state = dict(runs).get(name) if RUN_NAME_RE.match(name) else None
     t =((state or {}).get("tasks") or {}).get(slug)
     left = slug in ((state or {}).get("left") or {}) or slug in ((state or {}).get("take_on") or [])
     # The run started again since: its earlier start's record says what became of the task.
     earlier = None if t is not None or left else ((state or {}).get("earlier") or {}).get(slug)
     if t is None and not left and earlier is None:
-        return "orphaned", NO_STATE, None, False
+        return "orphaned", NO_STATE, None
     record = earlier if earlier is not None else t or {}
     held = record.get("held")
     final = record.get("final")
     did = FINAL_WORDS.get(final.get("state"), "let it go") if final else None
-    yours = bool(final) and final.get("state") == "user"
     who = "its earlier start " if earlier else ""
     # What the run did with the task outlives the run: a PR it left to the user waits on them after it ended too.
     after = f", after {who or 'it '}{did}" if did else ""
     if state.get("finished"):
-        return "orphaned", "ended" + after, held, yours
+        return "orphaned", "ended" + after, held
     if not alive(state.get("pid")):
-        return "orphaned", "driver not running" + after, held, yours
+        return "orphaned", "driver not running" + after, held
     if t is None and earlier is None:
-        return "orphaned", "going, and takes its PR on once nothing holds it", None, False
+        return "orphaned", "going, and takes its PR on once nothing holds it", None
     if did:
-        return "orphaned", f"going, but {who}{did}", None, yours
+        return "orphaned", f"going, but {who}{did}", None
     if held:
-        return "orphaned", f"going, but holds it on question {held}", held, False
-    return "running", "running", None, False
+        return "orphaned", f"going, but holds it on question {held}", held
+    return "running", "running", None
+
+
+def orphan_hint(runs, slug, orphan, lock=None):
+    """The command that takes an orphaned task (`claim_verdict`) on in its state, as `add`, `start` and `rework` would find it,
+    or None when the run that has it goes on with it by itself. `runs`: the repo's `Runs`. `orphan`: its row in
+    `sdd orchestrate claims`. `lock`: who holds the lock of its PR."""
+    states, pr, q = runs.states(), orphan["pr"], orphan["question"]
+    release = f"`sdd release {slug}` puts it back for a run to take: it has no PR to go on with"
+    back = (f"`sdd orchestrate rework {slug} -m \"<finding>\"` sends PR #{pr} back with what to fix, or "
+            f"`sdd orchestrate add {slug}` takes it on as it stands, in a run that is going")
+    if orphan["why"] == NO_STATE:  # maybe another clone's, so nothing here takes its lock or its claim over
+        free = f"`git push {REMOTE} :{OWNER_REFS}{slug}` frees its lock, then " if lock and pr else ""
+        return f"if that run is gone, {free}{back if pr else release}"
+    name, state, t, going = newest_record(states, slug) or (None, {}, {}, False)
+    final = (t.get("final") or {}).get("state")
+    if final == "merged":
+        return f"`sdd done {slug}` finishes it: its PR is merged"
+    if final == "dropped" and not pr:
+        return (f"`sdd orchestrate add {slug}`, in a run that is going, prints what taking it back would override and changes nothing; "
+                "its `--force` takes it back, once the user agrees to that")
+    if final == "user" and pr:
+        return f"yours to merge, or {back}"
+    if final:
+        return back if pr else release
+    if going:
+        return None if pr or q else release
+    if state and not state.get("finished"):
+        return f"run {name or '(unnamed)'} still has it: {resume_hint(runs, name, state)}"
+    if state and pr:
+        return (f"`sdd orchestrate start --detach {slug}` takes PR #{pr} on{f' once question {q} is answered' if q else ''}, "
+                f"and so does `sdd orchestrate add {slug}` in a run that is going")
+    return back if pr else release
 
 
 def left_unfinished(state, named=()):
