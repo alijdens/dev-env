@@ -5,6 +5,7 @@ after: [dropped-task-work-kept-and-resumed]
 arch: [2026-11-25-runs-share-a-repo-through-git]
 rules: [2026-10-31-the-user-owns-the-decisions]
 spec: [sdd-orchestrate]
+claimed: 2026-12-20T13:25:28-03:00 axel.lijdens@gmail.com 79ca58 run=axel-Precision-5570:all-2
 ---
 
 ## Goal
