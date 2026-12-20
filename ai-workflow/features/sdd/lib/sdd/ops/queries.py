@@ -5,9 +5,9 @@ import os
 from ..errors import Error
 from ..ports import VcsError
 from ..project import (ADR, AGENT_FILES, CITE_MAX_BYTES, CITE_RE, GUIDANCE_RE, KINDS, DataFiles, Graph, LIVE_STATUSES, MARKER_RE, OPEN_STATES,
-                       PROJECT_DOCS, RULE, RULES_LISTED,STARTABLE, area_matches, consolidation_candidates, deferred, downstream, find_task, idea_state, idea_waiting,
-                       linked_records, not_ready, open_blockers, record_refs, split_sections, stale_question, task_specs, try_toplevel, unaccepted,
-                       unmet)
+                       PROJECT_DOCS, RULE, RULES_LISTED, STARTABLE, area_matches, consolidation_candidates, deferred, downstream, find_task, idea_state,
+                       idea_waiting, linked_records, not_ready, open_blockers, record_refs, split_sections, stale_question, task_specs, try_toplevel,
+                       unaccepted, unmet)
 from .common import REMOTE, default_branch, sync_with_main, text_at
 
 

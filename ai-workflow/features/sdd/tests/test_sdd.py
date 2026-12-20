@@ -1648,6 +1648,7 @@ def test_changes_tells_tasks_from_code_when_the_data_root_is_the_repo_top(top):
         return run("changes", f"{base}..HEAD", cwd=top).stdout.splitlines()
 
     (top / "tasks/todo/a.md").rename(top / "tasks/done/2026-11-18/a.md")
+    (top / "tasks/todo/.gitkeep").unlink()  # data too, though not Markdown
     commit_all(top)
     assert changes() == ["tasks", "  a"]
 
