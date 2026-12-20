@@ -681,7 +681,11 @@ class Driver:
             agent["pid"] = self.runner.find(agent["session"])
             if agent["pid"] is None and not self.store.agent_log_size(agent["log"]):
                 t["agents"].pop()
-                t["agent"], t["redo"] = None, redo_of(agent)
+                t["agent"] = None
+                if agent.get("step"):
+                    del t["attempts"][f"triage:{agent['step']}"]  # no triage ran: the step, failing again, gets one
+                else:
+                    t["redo"] = redo_of(agent)
 
     def agent_running(self, state, slug):
         """Whether the agent `state`, a run's, has on record for the task still runs, its driver gone or not."""
@@ -1411,7 +1415,7 @@ class Driver:
             self.store.write_text(f"agents/{name}", f"$ {' '.join(cmd)}\n{output}")
             log = self.store.agent_log_path(name)
             self.dispatch(slug, "triage", self.triage_prompt(slug, fn.__name__, cmd, log),
-                          cwd=t["worktree"] if self.vcs.is_dir(t["worktree"]) else self.orch)
+                          cwd=t["worktree"] if self.vcs.is_dir(t["worktree"]) else self.orch, step=fn.__name__)
 
     def refresh(self):
         old = self.run["main_seen"]
@@ -1645,9 +1649,9 @@ class Driver:
 
     # --- agents ------------------------------------------------------------------------------
 
-    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None):
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None, step=None):
         """`prompt_only` is the branch's head when the round has only findings that came in the prompt: what a
-        `noop=` report is checked against."""
+        `noop=` report is checked against. `step` is the failed step a triage looks at."""
         t = self.run["tasks"][slug]
         session = resume or str(uuid.uuid4())
         key = f"{role}:{rnd}" if rnd is not None else role
@@ -1661,7 +1665,7 @@ class Driver:
         lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": None, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
-                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only}
+                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only, "step": step}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
         # On record before the process starts: a driver dying in between finds it by its session (`recover_agents`)
