@@ -369,9 +369,15 @@ class Driver:
         args = [str(a) for a in args]  # as the command line gives them
         return self.call(["sdd", "host", verb, *args], getattr(self.host, verb.replace("-", "_")), *args)
 
-    def pr_find(self, slug):
-        """The numbers of the task branch's open PRs, as text."""
-        return [str(n) for n in self.hosted("pr-find", slug)]
+    def pr_find(self, slug, *which):
+        """The numbers of the task branch's PRs, as text: the open ones, or those `which` asks for (hosting.md)."""
+        return [str(n) for n in self.hosted("pr-find", slug, *which)]
+
+    def branch_pr(self, slug):
+        """The PR an earlier attempt left on the task's branch, for one no run record here names: the open one, else the
+        last closed without merging. None when there is none or the host can't say."""
+        prs = quietly(lambda: self.pr_find(slug) or self.pr_find(slug, "unmerged"), default=[], failing=Error)
+        return max(map(int, prs), default=None)
 
     def project(self):
         if self.proj is None:
@@ -2618,7 +2624,7 @@ class Driver:
         changed = self.changed_since_drop(slug, old)
         if changed:
             lines.append(f"Changed on main since then: {changed}.")
-        pr = (old.get("kept") or {}).get("pr") or old.get("pr")
+        pr = (old.get("kept") or {}).get("pr") or old.get("pr") or self.branch_pr(slug)
         state, failed = [], None
         if pr:
             try:

@@ -16,7 +16,7 @@ In its agent-file section, next to the `sdd:` line; `sdd init --host github --me
 | Verb | Arguments | Does, and prints |
 |---|---|---|
 | `pr-create` | `<base> <head> <title> <body-file>` | Opens a PR; prints its URL, whose last number is the PR's number. |
-| `pr-find` | `<branch>` | The numbers of the open PRs whose head is `<branch>`, one per line. |
+| `pr-find` | `<branch> [unmerged]` | The numbers of the open PRs whose head is `<branch>`, one per line; with `unmerged`, those closed without merging too. |
 | `pr-body` | `<pr>` | The PR's description. |
 | `pr-state` | `<pr>` | One line, starting with one of the states below. |
 | `pr-merge` | `<pr> [<head>]` | Asks the host to land the PR, the way the repo lands PRs: at once, once its checks pass, or through a queue. With `<head>`, only if that is still the PR's head. Fails when the host refuses. |

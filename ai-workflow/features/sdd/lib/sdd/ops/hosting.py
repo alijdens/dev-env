@@ -8,7 +8,7 @@ from ..errors import Error
 # Each verb's arguments; a trailing `?` marks an optional one.
 HOST_VERBS = {
     "pr-create": ("base", "head", "title", "body-file"),
-    "pr-find": ("branch",),
+    "pr-find": ("branch", "unmerged?"),
     "pr-body": ("pr",),
     "pr-state": ("pr",),
     "pr-merge": ("pr", "head?"),
