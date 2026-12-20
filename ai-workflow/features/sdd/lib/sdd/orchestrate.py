@@ -809,9 +809,14 @@ class Driver:
 
     def left_by(self, slug):
         """The run here that left the task in progress when it ended, this run's own earlier start included, as `run_having`
-        gives it; None when there is none, and for a stopped one's task that someone released and claimed since."""
+        gives it; None when there is none, and for a stopped one's task that someone released and claimed since, or that this
+        run's earlier start took on and let go."""
         found = self.last_left(slug)
-        return None if found and is_stopped(found[2]) and self.claimed_since(slug, found[0], found[2]) else found
+        if found and is_stopped(found[2]):
+            own = self.run.get("earlier", {}).get(slug) or {}
+            if self.claimed_since(slug, found[0], found[2]) or (is_let_go(own) and had_since(own) > had_since(found[2])):
+                return None
+        return found
 
     def last_left(self, slug):
         mine = self.run.get("left", {}).get(slug)
@@ -978,6 +983,8 @@ class Driver:
         task = self.taken_on(slug, wt, pr)
         if kept:
             task["kept_work"].append(kept)
+        # A PR that needs no fix merges with no agent told of it: the report names it either way.
+        task["report"] += [line for line in (f"kept={k}" for k in task["kept_work"]) if line not in task["report"]]
         return task
 
     def take_on_branch(self, slug, left):
@@ -1006,7 +1013,7 @@ class Driver:
 
     def stopped_work(self, slug, stopped):
         """What a stopped run (`stopped`, its record) kept of its last agent's work that the PR doesn't have (a WIP commit,
-        commits the run's setting kept here), as the line the next fix worker gets; None when there is nothing. It is
+        commits the run's setting kept here), as a line for the report and the next fix worker; None when there is nothing. It is
         archived, and the task's branch freed for the PR's head: a stop hands the work to the next run, so unlike a drop's
         it isn't the user's to settle."""
         head = (stopped.get("kept") or {}).get("head")
@@ -1018,8 +1025,7 @@ class Driver:
         if self.vcs.rev_parse(branch, check=False) == head and branch not in [ref for _, ref in self.worktrees()]:
             self.vcs.branch_delete(slug)
         return (f"the run that had this PR was stopped, and what its last agent left that isn't on the PR is kept as {archived} "
-                f"(`git log -p {on_pr[:12]}..{archived}`): take from it what still holds. It was never checked, and may hold what "
-                "mustn't leave the machine: leave that out of what you push")
+                f"(`git log -p {on_pr[:12]}..{archived}`)")
 
     def taken_on(self, slug, wt, pr=None):
         """The record of a task taken on where a run left it, once its lock is this run's."""
@@ -2188,7 +2194,8 @@ class Driver:
         """Why the PR was dropped, and where a stopped run's unfinished work is, for a fix that runs anyway. Never in the inbox:
         there it would start a fix of its own, and send a final fix small enough to land to a re-review."""
         dropped = [f"an earlier attempt at this PR was dropped: {why}: settle what caused it if it still holds" for why in carried["drop_reason"]]
-        return dropped + carried["kept_work"]
+        return dropped + [f"{kept}: take from it what still holds. It was never checked, and may hold what mustn't leave the machine: "
+                          "leave that out of what you push" for kept in carried["kept_work"]]
 
     def model(self, name):
         return self.settings["models"].get(name, self.settings["models"].get("default"))
@@ -2477,7 +2484,7 @@ class Driver:
 
     def may_have_pr(self, slug):
         """Whether the task's branch has an open PR, or the host can't say: a PR its worker never reported, at a drop or a
-        stop. Unsure, the branch isn't pushed."""
+        stop. Unsure, it counts as one: a drop doesn't push the branch, and a stop pushes its commits without the WIP one."""
         return bool(quietly(self.pr_find, slug, default=[None], failing=Error))
 
     def leave_for_next_run(self, slug, t):
@@ -3585,11 +3592,12 @@ def newest_record(runs, slug, but=None):
         t = (state.get("tasks") or {}).get(slug)
         if not t and slug in (state.get("take_on") or []):
             t = (state.get("left") or {}).get(slug)
+        has = bool(t)
         if not t:
-            t = (state.get("earlier") or {}).get(slug)  # let go by the run's earlier start, as its state had it before the restart
+            t = (state.get("earlier") or {}).get(slug)  # not this start's: let go by the run's earlier one, or stopped and someone's since
         if not t or (t.get("final") or {}).get("state") == "taken":
             continue
-        going = is_going(state) and not is_let_go(t)  # a run still stopping has its tasks: it may have a merge to withdraw
+        going = has and is_going(state) and not is_let_go(t)  # a run still stopping has its tasks: it may have a merge to withdraw
         found.append(((had_since(t), going, i), (name, state, t, going)))
     return max(found, key=lambda f: f[0])[1] if found else None
 
