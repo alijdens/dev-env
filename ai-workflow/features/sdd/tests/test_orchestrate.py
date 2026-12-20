@@ -1408,7 +1408,7 @@ def test_a_task_a_stop_left_that_someone_had_since_is_taken_on_by_no_run(world, 
     assert "left" not in again.run  # or it would take on a PR the session opened
 
 
-def started_again_waiting_for_bs_branch(world, monkeypatch):
+def started_again_waiting_for_bs_branch(world, monkeypatch, *argv):
     """Run r stopped with b in flight before its PR, then started again by name with b's branch checked out in a session's
     worktree. Returns the run's driver and that worktree."""
     world.plan(("b",))
@@ -1419,7 +1419,7 @@ def started_again_waiting_for_bs_branch(world, monkeypatch):
     world.clock.t += 1
     mine = os.path.join(world.backend.root, "mine")
     vcs(world.repo).worktree_add(mine, branch="b")
-    again = run_r(world, monkeypatch)
+    again = run_r(world, monkeypatch, *argv)
     assert again.run["take_on"] == ["b"] and again.run["tasks"] == {}
     return again, mine
 
@@ -1444,6 +1444,16 @@ def test_a_stopped_task_a_session_claims_while_the_run_started_again_waits_for_i
     world.clock.t += so.REFRESH_SECONDS + 1
     world.drive(again)
     assert world.final(again) == {"b": "merged"}
+
+
+def test_a_stopped_task_given_up_while_it_waits_leaves_the_scope_of_a_run_started_again_over_another_task(world, monkeypatch):
+    world.plan(("c",))
+    again, _ = started_again_waiting_for_bs_branch(world, monkeypatch, "c")
+    session_claims_b_anew(world)
+    world.runner.behaviours["worker"] = world.open_pr
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(again)
+    assert world.final(again) == {"c": "merged"} and again.run["finished"] and again.run["allowed"] == ["c"]
 
 
 def test_a_stopped_task_another_run_took_and_left_to_the_user_isnt_taken_back_by_a_run_resumed_waiting_for_it(world, monkeypatch):

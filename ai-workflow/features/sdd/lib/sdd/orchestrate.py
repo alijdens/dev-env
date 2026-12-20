@@ -447,7 +447,8 @@ class Driver:
                 # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
                 self.run["left"], self.run["take_on"] = left, list(left)
                 if self.run["allowed"] is not None:  # so one released meanwhile is the run's to start
-                    self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
+                    self.run["from_left"] = [s for s in left if s not in self.run["allowed"]]
+                    self.run["allowed"] += self.run["from_left"]
             # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
             self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
             forced, lines = self.taking_back([s for s in dict.fromkeys(given) if s in self.list], force, choice or {}, command)
@@ -1185,6 +1186,8 @@ class Driver:
             if self.had_by_others(slug, left[slug]):
                 self.run["take_on"].remove(slug)
                 self.run.setdefault("earlier", {})[slug] = left.pop(slug)
+                if slug in self.run.get("from_left", []) and slug in (self.run["allowed"] or []):
+                    self.run["allowed"].remove(slug)
 
     def let_go_since(self, slug, t):
         """Whether another run here took the task over since `t`, this run's record of it, and then let it go (left it to the
