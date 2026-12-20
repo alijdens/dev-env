@@ -5567,7 +5567,7 @@ def test_a_triage_the_limit_cut_short_runs_again_and_the_failed_merge_waits_for_
     with monkeypatch.context() as m:
         m.setattr(world.host, "pr_state", pr_state)
         world.host.wait = True
-        step_until(world, d, lambda: world.runner.roles().count("triage") == 2)
+        step_until(world, d, lambda: world.runner.roles().count("triage") == 2, ticks=40)  # the hour a limit without a reset waits
         step(world, d, so.REFRESH_SECONDS + 1)
         assert len(asked) == 1 and world.final(d) == {"a": None}
     first, again = [c for c in world.runner.calls if c.role == "triage"]
