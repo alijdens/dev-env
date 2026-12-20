@@ -3682,6 +3682,24 @@ def test_a_run_that_spent_its_budget_stays_blocked_and_once_stopped_reports_the_
     assert world.pings.sent == [*blocked_alerts(d), "run stopped: 1 merged, 0 held, 3 never started"]
 
 
+def test_a_resumed_driver_out_of_reach_holds_a_pr_on_a_question_only_main_has(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(worker=world.runs_on)
+    d = world.driver()
+    d.tick()
+    world.on_main(ask_q, "ask q")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()  # the last time the run reads main
+    worker = d.run["tasks"]["a"]["agent"]
+    world.ends(worker, world.push_pr(world.runner.calls[0]) + "\nheld=q")
+
+    again = world.make_driver()
+    world.cut_remote()
+    again.resume()
+    again.tick()
+    assert again.run["tasks"]["a"]["held"] == "q"
+
+
 def test_a_resumed_run_stopped_before_it_could_read_main_doesnt_report_its_tasks_as_gone_from_it(world):
     world.plan(("p",), ("b", "--after", "p"))
     world.until_blocked(world.driver(slugs=["b"], outside_ok=True))
