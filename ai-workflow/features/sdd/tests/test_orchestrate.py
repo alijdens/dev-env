@@ -1446,7 +1446,8 @@ def test_a_dropped_tasks_uncommitted_work_is_kept_on_its_branch_and_its_retake_r
     assert shown(world.repo, head, "draft.txt") == "half done"
     assert not world.at(d.worktree("c")).exists() and not remote_ref(world, "refs/heads/c")  # a WIP commit stays local by default
     assert d.run["tasks"]["c"]["kept"] == {"branch": "c", "head": head, "commits": 1, "wip": True, "pushed": None, "pr": None}
-    assert world.pings.sent[-1] == (f"c: dropped: {reason}; work kept on branch c (1 commit, WIP; local only); `sdd release c` re-plans it, "
+    assert world.pings.sent[-1] == (f"c: dropped: {reason}; work kept on branch c (1 commit, WIP; local only); "
+                                    "`sdd orchestrate add c --run state` shows what taking it back would do; `sdd release c` re-plans it, "
                                     "and the retake resumes from the branch: this run's when it is ready, if it is still going, or a new run's")
 
     move_on_main(world, "c", "in-progress", "todo")
@@ -1699,7 +1700,7 @@ def test_a_driver_that_dies_looking_at_a_retake_takes_it_again_after_a_restart(w
     move_on_main(world, "c", "in-progress", "todo")
     world.clock.t += so.REFRESH_SECONDS + 1
 
-    def dies(slug, act=True):
+    def dies(slug, act=True, choice=None):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(d, "resume_point", dies)
@@ -3759,6 +3760,7 @@ def test_a_dropped_task_with_an_open_pr_goes_on_with_it_by_the_command_its_notic
     world.clock.t += so.REFRESH_SECONDS + 1
     before = len(world.runner.calls)
     tick_until_merged(world, d, "a")
+    assert [e["state"] for e in d.run["tasks"]["a"]["earlier"]] == ["dropped"]
     roles = [c.role for c in world.runner.calls[before:] if "Task a," in c.prompt]
     assert roles == ["fix", "rereview"]
     fix = world.runner.calls[before].prompt
@@ -5185,3 +5187,359 @@ def test_resuming_a_died_pick_keeps_a_worktree_with_work_in_it(world, work):
     d.save()
     world.make_driver().resume()
     assert B.path(wt).is_dir()
+
+
+# --- taking back what a run dropped --------------------------------------------------------------
+
+
+def drops_claimed(world, slug, leave="half done\n"):
+    """A worker that claims as its run does, branches, leaves `leave` uncommitted and stops."""
+    def worker(call):
+        claim_on_main(world, slug, f"{so.socket.gethostname()}:r")
+        branch_off_main(call.cwd, slug)
+        if leave:
+            (world.at(call.cwd) / "draft.txt").write_text(leave)
+        return "stopped=needs re-planning: it overlaps a"
+    return worker
+
+
+def dropped_claimed(world, leave="half done\n", plan=(("c",),)):
+    """Run r, which dropped task c, claimed, with no PR."""
+    world.plan(*plan)
+    world.runner.behaviours["worker"] = [drops_claimed(world, "c", leave)]
+    d = world.driver(RUN_R, slugs=["c"])
+    world.until_blocked(d)
+    assert world.final(d) == {"c": "dropped"}
+    return d
+
+
+def takes_back(world, seen):
+    """A worker of a task claimed already: notes where it starts and builds."""
+    def worker(call):
+        slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
+        seen.update(branch=vcs(call.cwd).symbolic_ref("HEAD"), head=sha(call.cwd), prompt=call.prompt)
+        vcs(call.cwd).fetch("origin")
+        if not vcs(call.cwd).merge_base_is_ancestor("refs/remotes/origin/main", "HEAD"):
+            world.backend.merge(vcs(call.cwd), "refs/remotes/origin/main", "Merge origin/main")
+        return world.push_pr(call)
+    return worker
+
+
+def refusal(world, monkeypatch, *args):
+    with pytest.raises(SystemExit) as e:
+        orchestrate_add(world, monkeypatch, *args)
+    return str(e.value)
+
+
+def test_an_add_of_a_dropped_claimed_task_says_what_force_would_take_and_override_and_changes_nothing(world, monkeypatch, capsys):
+    d = dropped_claimed(world)
+    assert "`sdd orchestrate add c --run r` shows what taking it back would do; `sdd release c` re-plans it" in world.pings.sent[0]
+    head = sha(world.repo, "refs/heads/c")
+    text = refusal(world, monkeypatch, "c")
+    assert f"resumes branch c at {head[:12]}: 1 commit origin/main lacks, 1 WIP; local only" in text
+    assert "overrides: the drop by run r on " in text and "(worker stopped: needs re-planning: it overlaps a)" in text
+    assert f"the claim on main (2026-12-09T10:00:00+01:00 dev@example.com a1b2c3 run={so.socket.gethostname()}:r)" in text
+    assert "with --force: `sdd orchestrate add --run r c --force`; a session shows the user" in text and "`sdd release c`" in text
+    assert d.store.control() == {} and sha(world.repo, "refs/heads/c") == head
+
+    with pytest.raises(SystemExit, match="it takes --force") as e:
+        start_detached(world, monkeypatch, "c", "--run", "other")
+    assert "with --force: `sdd orchestrate start --detach --ui-port 0 c --run other --force`" in str(e.value)
+    assert world.backend.runs(os.path.join(world.backend.root, "repo/.git/sdd-orchestrate")).names() == ["r"]
+
+
+@pytest.mark.parametrize("taker", ["the run that dropped it", "another going run", "a new run"])
+def test_a_forced_take_resumes_a_dropped_claimed_task_without_a_release(world, monkeypatch, capsys, taker):
+    d = dropped_claimed(world, plan=(("c",), ("x",)))
+    head = sha(world.repo, "refs/heads/c")
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    if taker == "a new run":
+        start_detached(world, monkeypatch, "c", "--run", "new", "--force", "--merge", "all")
+        d = world.make_driver("repo/.git/sdd-orchestrate/new")
+        d.resume()
+    else:
+        if taker == "another going run":
+            world.runner.behaviours["worker"] = world.runs_on
+            d = world.driver("repo/.git/sdd-orchestrate/other", slugs=["x"], concurrency=2)
+            d.tick()
+            world.runner.behaviours["worker"] = takes_back(world, seen)
+        monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "--run", d.name, "c", "--force"])
+        cli.main()
+    assert f"takes over: resumes branch c at {head[:12]}" in capsys.readouterr().out
+    d.tick()
+    assert (seen["branch"], seen["head"]) == ("c", head)
+    assert "The task is already claimed by this run: don't claim it again." in seen["prompt"]
+    assert "That attempt ended (dropped): worker stopped: needs re-planning: it overlaps a" in seen["prompt"]
+    assert [e["reason"] for e in d.run["tasks"]["c"]["earlier"]] == ["worker stopped: needs re-planning: it overlaps a"]
+    assert any(t.startswith("c: forced by you over the drop (worker stopped") and t.endswith(f"resuming branch c at {head[:12]}") for t in texts(d))
+    tick_until_merged(world, d, "c")
+    assert not remote_ref(world, "refs/sdd/owner/c")
+
+
+@pytest.mark.parametrize("change", ["head", "claim", "pr"])
+def test_a_force_is_refused_when_what_it_printed_changed_before_the_drivers_pass(world, monkeypatch, change):
+    d = dropped_claimed(world)
+    orchestrate_add(world, monkeypatch, "c", "--force")
+    if change == "head":
+        pushed_branch(world, "c", "someone else's")
+        vcs(world.repo).branch_delete("c")
+    elif change == "claim":
+        def reclaim(p):
+            path = p / "docs/tasks/in-progress/c.md"
+            path.write_text(path.read_text().replace("a1b2c3", "ffffff"))
+        world.on_main(reclaim, "claim c again")
+    else:
+        world.host.found["c"] = [7]
+    d.tick()
+    said = {"head": "c: not forced, the head to resume changed", "claim": "c: not forced, its claim changed", "pr": "c: not forced, it has an open PR now (#7)"}
+    assert any(t.startswith(said[change]) for t in texts(d)) and world.runner.roles() == ["worker"]
+    assert world.final(d) == {"c": "dropped"} and not remote_ref(world, "refs/sdd/owner/c")
+
+
+@pytest.mark.parametrize("holder, said", [
+    ("a going run", "c belongs to run first, which is going"),
+    ("another machine's run", "as it is claimed by run far on elsewhere, which this machine can't check"),
+    ("a session", "as it is claimed outside a run"),
+    ("a run with no state", "as it is claimed by run gone, which has no state on this machine"),
+    ("a later claim of a run here", "as it was claimed again since the drop, by run first"),
+    ("a lock", "as it is locked by run far on elsewhere"),
+])
+def test_force_doesnt_take_what_someone_else_has(world, monkeypatch, holder, said):
+    d = dropped_claimed(world)
+    host = so.socket.gethostname()
+    by = {"another machine's run": "elsewhere:far", "a session": None, "a run with no state": f"{host}:gone", "a later claim of a run here": f"{host}:first"}
+
+    def reclaim(p):
+        path = p / "docs/tasks/in-progress/c.md"
+        stamp = "2026-12-10T10:00:00+01:00 dev@example.com ffffff" + (f" run={by[holder]}" if by[holder] else "")
+        path.write_text(path.read_text().replace(next(line for line in path.read_text().splitlines() if line.startswith("claimed:")), f"claimed: {stamp}"))
+
+    if holder == "a lock":
+        lock_from(world, "c", "elsewhere:far")
+    elif holder == "a going run":
+        world.store("repo/.git/sdd-orchestrate/first").write(
+            "run.json", {"pid": os.getpid(), "finished": None, "tasks": {"c": {"pr": None, "final": None, "started": world.clock.t + 1}}})
+    else:
+        if holder == "a later claim of a run here":
+            world.store("repo/.git/sdd-orchestrate/first").write("run.json", {"finished": True, "tasks": {}})
+        world.on_main(reclaim, "claim c again")
+    text = refusal(world, monkeypatch, "c", "--force")
+    assert said in text and d.store.control() == {}
+
+
+def test_force_keeps_what_makes_a_resume_wait_and_from_settles_diverged_heads(world, monkeypatch, capsys):
+    d = dropped_claimed(world)
+    local = sha(world.repo, "refs/heads/c")
+    pushed = pushed_branch(world, "c", "diverged")
+    assert "c waits for you: its branch c diverged" in refusal(world, monkeypatch, "c", "--force")
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    orchestrate_add(world, monkeypatch, "c", "--force", "--from", "local")
+    out = capsys.readouterr().out
+    assert f"resumes branch c at {local[:12]} (--from local)" in out and f"{pushed[:12]} is archived" in out and "deleted on origin" in out
+    d.tick()
+    assert seen["head"] == local
+    assert pushed in [sha(world.remote, name) for name, _ in vcs(world.remote).for_each_ref("refs/sdd/attempts/c/")]
+    world.drive(d)
+    assert world.final(d) == {"c": "merged"}
+
+
+@pytest.mark.parametrize("flag", ["--fresh", "--from"])
+def test_a_forced_take_starts_from_main_or_from_the_ref_the_user_names(world, monkeypatch, capsys, flag):
+    d = dropped_claimed(world)
+    head = sha(world.repo, "refs/heads/c")
+    if flag == "--from":
+        vcs(world.repo).branch_force("c-dropped", head)
+        vcs(world.repo).branch_delete("c")
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    orchestrate_add(world, monkeypatch, "c", "--force", *(["--fresh"] if flag == "--fresh" else ["--from", "c-dropped"]))
+    assert ("starts from origin/main (--fresh)" if flag == "--fresh" else f"resumes branch c at {head[:12]} (--from c-dropped)") in capsys.readouterr().out
+    d.tick()
+    assert seen["branch"] == "c"
+    assert sha(world.repo, "refs/sdd/attempts/c/1") == head
+    if flag == "--fresh":
+        assert seen["head"] == sha(world.remote, "refs/heads/main") and "don't build on an earlier attempt" in seen["prompt"]
+    else:
+        assert seen["head"] == head
+
+
+def test_an_ended_run_started_again_leaves_out_what_it_dropped_and_names_the_add_that_shows_the_force(world, monkeypatch, capsys):
+    d = dropped_claimed(world)
+    d.store.update_control(lambda c: c.update(stop=True))
+    assert d.tick()
+    start_detached(world, monkeypatch, "--run", "r")
+    d = world.make_driver(RUN_R)
+    d.resume()
+    assert "c: dropped by this run and still claimed, so left out: `sdd orchestrate add c --run r` shows what forcing it would do" in texts(d)
+    world.until_blocked(d)
+    assert world.runner.roles() == ["worker"]
+    assert "it takes --force" in refusal(world, monkeypatch, "c")
+
+
+@pytest.mark.parametrize("command", ["add", "start"])
+def test_a_force_after_the_run_was_started_again_resumes_with_what_the_earlier_start_recorded(world, monkeypatch, command):
+    d = dropped_claimed(world)
+    d.store.update_control(lambda c: c.update(stop=True))
+    assert d.tick()
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    start_detached(world, monkeypatch, "--run", "r", *(["c", "--force"] if command == "start" else []))
+    d = world.make_driver(RUN_R)
+    d.resume()
+    if command == "add":
+        orchestrate_add(world, monkeypatch, "c", "--force")
+    world.clock.t += 1
+    d.tick()
+    assert "That attempt ended (dropped): worker stopped: needs re-planning" in seen["prompt"]
+    assert [e["state"] for e in d.run["tasks"]["c"]["earlier"]] == ["dropped"]
+
+
+@pytest.mark.parametrize("flag", [["--fresh"], ["--from", "remote"]])
+def test_fresh_and_from_never_touch_the_branch_of_an_open_pr(world, monkeypatch, flag):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    world.host.found["c"] = [7]
+    with pytest.raises(SystemExit, match="c: it has an open PR"):
+        start_detached(world, monkeypatch, "c", "--run", "r", *flag)
+
+    del world.host.found["c"]
+    start_detached(world, monkeypatch, "c", "--run", "r", *flag)
+    world.host.found["c"] = [7]  # opened between the command and the pick
+    d = world.make_driver(RUN_R)
+    d.resume()
+    d.tick()
+    assert any(t.startswith("c: skipped, it has an open PR (#7)") for t in texts(d))
+    assert remote_ref(world, "refs/heads/c") == head and world.runner.roles() == []
+
+
+def test_an_add_sets_the_start_of_a_task_in_the_run_that_waits_on_diverged_heads(world, monkeypatch):
+    world.plan(("c",))
+    pushed_branch(world, "c", "pushed")
+    vcs(world.repo).branch_force("c", "refs/remotes/origin/main")
+    wt = str(world.repo) + "-local"
+    vcs(world.repo).worktree_add(wt, branch="c")
+    commit_aside(wt, "local")
+    local = sha(wt)
+    vcs(world.repo).worktree_remove(wt, force=True)
+    seen = {}
+    world.runner.behaviours["worker"] = lambda call: seen.update(head=sha(call.cwd)) or "RUNNING"
+    d = world.driver(RUN_R, slugs=["c"])
+    world.until_blocked(d)
+    assert "c" in d.run["obstructed"]
+
+    orchestrate_add(world, monkeypatch, "c", "--from", "local")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert seen["head"] == local and "the start you chose is set for c" in texts(d)
+
+
+@pytest.mark.parametrize("command", ["add", "start"])
+def test_a_from_that_names_nothing_to_resume_fails_the_command(world, monkeypatch, command):
+    world.plan(("c",), ("x",))
+    world.driver(RUN_R, slugs=["x"])
+    with pytest.raises(SystemExit, match="c: --from nope has no commits main lacks to resume"):
+        if command == "add":
+            orchestrate_add(world, monkeypatch, "c", "--from", "nope")
+        else:
+            start_detached(world, monkeypatch, "c", "--run", "other", "--from", "nope")
+
+
+def test_a_from_that_stops_naming_anything_is_told_once(world, monkeypatch):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    vcs(world.repo).fetch("origin")
+    vcs(world.repo).branch_force("c-dropped", head)
+    start_detached(world, monkeypatch, "c", "--run", "r", "--from", "c-dropped")
+    vcs(world.repo).branch_delete("c-dropped")
+    d = world.make_driver(RUN_R)
+    d.resume()
+    for _ in range(4):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert len([t for t in texts(d) if t.startswith("c: waits for you: --from c-dropped")]) == 1
+
+
+def test_fresh_on_a_task_the_run_is_working_on_fails_the_command(world, monkeypatch):
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    world.driver(RUN_R, slugs=["c"]).tick()
+    with pytest.raises(SystemExit, match="c: this run is working on it"):
+        orchestrate_add(world, monkeypatch, "c", "--fresh")
+
+
+@pytest.mark.parametrize("flag", [["--fresh"], ["--from", "local"]])
+def test_start_with_fresh_or_from_and_no_task_named_fails(world, monkeypatch, flag):
+    world.plan(("c",))
+    with pytest.raises(SystemExit, match="name the tasks or targets"):
+        start_detached(world, monkeypatch, *flag)
+
+
+def test_a_newer_force_replaces_one_still_waiting_for_a_slot(world, monkeypatch):
+    d = dropped_claimed(world, plan=(("c",), ("x",)))
+    world.runner.behaviours["worker"] = world.runs_on
+    orchestrate_add(world, monkeypatch, "x")
+    world.clock.t += 1
+    d.tick()
+    orchestrate_add(world, monkeypatch, "c", "--force")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    orchestrate_add(world, monkeypatch, "c", "--force", "--fresh")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["forced"]["c"]["choice"] == {"fresh": True}
+
+
+def test_a_task_dropped_before_its_claim_is_taken_again_once_its_file_changes_on_main(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: "Done!", lambda call: "Done!", world.open_pr]
+    d = world.until_blocked(world.driver())
+
+    def redefine(p):
+        path = p / "docs/tasks/todo/a.md"
+        path.write_text(path.read_text() + "\nmore detail\n")
+
+    world.on_main(redefine, "redefine a")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+    assert [e["state"] for e in d.run["tasks"]["a"]["earlier"]] == ["dropped"]
+
+
+def test_a_forced_take_of_a_task_with_nothing_kept_and_of_the_one_behind_it_needs_no_outside_prereqs_flag(world, monkeypatch, capsys):
+    d = dropped_claimed(world, leave=None, plan=(("c",), ("b", "--after", "c")))
+    seen = {}
+    world.runner.behaviours["worker"] = [takes_back(world, seen), world.open_pr]
+    orchestrate_add(world, monkeypatch, "b", "c", "--force")
+    assert "takes over: nothing was kept: it starts from origin/main" in capsys.readouterr().out
+    world.clock.t += 1
+    world.drive(d)
+    assert seen["branch"] == "c" and "An earlier attempt left nothing on its branch" in seen["prompt"]
+    assert "That attempt ended (dropped)" in seen["prompt"] and world.final(d) == {"c": "merged", "b": "merged"}
+
+
+@pytest.mark.parametrize("flag", ["--fresh", "--from"])
+def test_fresh_and_from_name_the_start_of_a_task_not_claimed(world, monkeypatch, flag):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    seen = {}
+
+    def worker(call):
+        seen.update(head=sha(call.cwd))
+        claim_on_main(world, "c")
+        if flag == "--fresh":
+            branch_off_main(call.cwd, "c")
+        else:
+            vcs(call.cwd).fetch("origin")
+            world.backend.merge(vcs(call.cwd), "refs/remotes/origin/main", "Merge origin/main")
+        return world.push_pr(call)
+
+    world.runner.behaviours["worker"] = worker
+    start_detached(world, monkeypatch, "c", "--run", "r", "--merge", "all", flag, *(["remote"] if flag == "--from" else []))
+    d = world.make_driver(RUN_R)
+    d.resume()
+    world.drive(d)
+    assert seen["head"] == (head if flag == "--from" else sha(world.remote, "refs/heads/main~2"))
+    assert sha(world.repo, "refs/sdd/attempts/c/1") == head == remote_ref(world, "refs/sdd/attempts/c/1")
+    assert world.final(d) == {"c": "merged"}

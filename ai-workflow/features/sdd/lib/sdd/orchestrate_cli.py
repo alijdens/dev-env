@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -279,8 +280,29 @@ def restart_line(name, args, driver, report):
             + (f"; its report is now {report}" if report else ""))
 
 
+def chosen_start(args):
+    """`--fresh` or `--from` as the driver takes them, or None."""
+    if args.fresh:
+        return {"fresh": True}
+    if not args.from_ref:
+        return None
+    if args.from_ref not in ("local", "remote") and len(set(args.slugs)) != 1:
+        raise Error(f"--from {args.from_ref} is one task's: give that task alone")
+    return {"from": args.from_ref}
+
+
+def given_command(args, run=None):
+    """The command as given, for the `--force` one the refusal prints."""
+    words = ["sdd", "orchestrate", *(a for a in sys.argv[1:] if a != "--force")]
+    return shlex.join(words + (["--run", run] if run and not args.run else []))
+
+
 def cmd_start(args):
     repo, runs = repo_and_runs()
+    choice = chosen_start(args)
+    given = list(dict.fromkeys(args.slugs + args.target))
+    if choice and not given:
+        raise Error("--fresh and --from apply to the tasks named with them: name the tasks or targets")
     name = new_run_name(runs, args)
     created = name not in {n for n, _ in runs.entries()}
     store = runs.store(name)
@@ -289,6 +311,8 @@ def cmd_start(args):
     if previous and not previous.get("finished"):
         if alive(previous.get("pid")) and previous.get("pid") != os.getpid():
             raise Error(f"run {name} is already going (pid {previous['pid']}); `sdd orchestrate status --run {name}` shows it")
+        if args.force or choice:
+            raise Error(f"run {name} didn't end: --force, --fresh and --from go on `sdd orchestrate add` once it is going again")
         print(f"resuming run {name} (its settings stand; `sdd orchestrate stop --run {name}` ends it)", file=sys.stderr)
         driver.resume()
     else:
@@ -332,14 +356,17 @@ def cmd_start(args):
                     "models": models, "review_areas": review_areas}
         try:
             # Read before `start` replaces the ended run's state: nothing else records these tasks.
-            driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs),
-                         left=left_unfinished(previous or {}, named=(args.target or []) + (args.slugs or [])),
-                         outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}), earlier=earlier_starts(previous or {}))
+            taken = driver.start(settings, added=added, stored=bool(previous) and not (args.target or args.slugs),
+                                 left=left_unfinished(previous or {}, named=(args.target or []) + (args.slugs or [])),
+                                 outside_ok=args.allow_outside_prereqs, let_go=let_go(previous or {}), earlier=earlier_starts(previous or {}),
+                                 given=given, force=args.force, choice=choice, command=given_command(args))
         except Error:
             if created:  # a leftover directory would take the run's name from the next start (`free_name`)
                 store.drop()
             raise
         store.remove("status.json")
+        if taken:
+            print("forcing:\n" + "\n".join(taken))
         if previous:
             print(restart_line(name, args, driver, keep_report(store)), file=sys.stderr)
     port = free_port(args.ui_port) if args.ui_port else None
@@ -474,19 +501,29 @@ def cmd_add(args):
     if unknown:
         raise Error(f"not tasks on main: {', '.join(unknown)}")
     slugs = list(dict.fromkeys(args.slugs))
+    choice = chosen_start(args)
+    driver = PORTS.driver(repo, store)
+    driver.list = on_main
+    forced, taken = driver.taking_back(slugs, args.force, choice or {}, given_command(args, name))
     if not args.allow_outside_prereqs:
-        refuse_outside_prereqs_of_add(repo, store, data, on_main, slugs)
+        refuse_outside_prereqs_of_add(repo, store, data, on_main, slugs, forced)
 
     def add(c):
         if c.get("stop") or c.get("stop_now"):
             raise Error(f"run {name} is stopping")
         c["add"] = list(dict.fromkeys(c.get("add", []) + slugs))
+        if forced:
+            c["force"] = {**c.get("force", {}), **forced}
+        if choice:
+            c["chosen"] = {**c.get("chosen", {}), **{s: choice for s in slugs if s not in forced}}
 
     store.update_control(add)
+    if taken:
+        print("forcing:\n" + "\n".join(taken))
     print(f"asked run {name} to add {', '.join(slugs)}; it takes them at its next pass")
 
 
-def refuse_outside_prereqs_of_add(repo, store, data, tasks, slugs):
+def refuse_outside_prereqs_of_add(repo, store, data, tasks, slugs, forced):
     """`Driver.refuse_outside_prereqs` for an add, from the run's saved state with the tasks taken in as `Driver.add`
     takes them, against main as it is now (`data`, its snapshot): one in progress is the run's only when it would take
     its PR on (`not_addable`, then `out_of_reach`). Nothing is saved: the driver decides the add on its own."""
@@ -497,8 +534,9 @@ def refuse_outside_prereqs_of_add(repo, store, data, tasks, slugs):
 
     def taken_on(s):
         # What a run here left, `left_to_others` checks itself, given or not.
-        return tasks[s]["state"] == "in-progress" and not d.holder(s) and not d.not_addable(s) and not d.out_of_reach(s)
+        return tasks[s]["state"] == "in-progress" and s not in forced and not d.holder(s) and not d.not_addable(s) and not d.out_of_reach(s)
 
+    run["forced"] = {**run.get("forced", {}), **forced}
     run["take_on"] = run.get("take_on", []) + [s for s in slugs if taken_on(s)]
     if run.get("targets"):
         run["targets"].update({s: {} for s in slugs})
@@ -704,6 +742,15 @@ def serve(store, port):
     return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
+def add_take_back_flags(parser):
+    parser.add_argument("--force", action="store_true", help="take back a task a run here dropped that is still claimed and has no open PR, over "
+                        "the drop and the claim; without it the command says what that would do. The user's call: a session shows them that and "
+                        "runs --force only once they say yes")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--fresh", action="store_true", help="archive an earlier attempt's work and start from origin/main")
+    start.add_argument("--from", dest="from_ref", metavar="REF", help="resume from this ref, or from the `local` or `remote` head of diverged ones")
+
+
 def main():
     p = argparse.ArgumentParser(prog="sdd orchestrate", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -730,6 +777,7 @@ def main():
     s.add_argument("--detach", action="store_true", help="set the run up, then leave it running in the background and return; output goes to driver.log in the run's state")
     s.add_argument("--ui-port", type=int, default=UI_PORT, help=f"port of the progress page the run serves, or the next free one after it (default {UI_PORT}; 0: none)")
     s.add_argument("--allow-outside-prereqs", action="store_true", help=ALLOW_OUTSIDE_HELP)
+    add_take_back_flags(s)
     s.add_argument("--push-dropped", choices=PUSH_DROPPED, help="what the run pushes of a dropped task's work to its branch: its commits, all of it "
                    "with the WIP commit of its uncommitted changes, or nothing (default: the repo's `sdd-push-dropped:`, else committed)")
     s.set_defaults(fn=cmd_start)
@@ -774,6 +822,7 @@ def main():
     s.add_argument("slugs", nargs="+", metavar="SLUG")
     s.add_argument("--run", metavar="NAME", help=run_help)
     s.add_argument("--allow-outside-prereqs", action="store_true", help=ALLOW_OUTSIDE_HELP)
+    add_take_back_flags(s)
     s.set_defaults(fn=cmd_add)
 
     s = sub.add_parser("ui", help="serve a run's progress page on its own (a run serves it too, unless started with --ui-port 0)")
