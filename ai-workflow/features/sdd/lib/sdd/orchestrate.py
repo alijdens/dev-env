@@ -208,6 +208,8 @@ class ClaudeRunner:
         return p.pid
 
     def alive(self, pid):
+        if pid is None:
+            return False
         if pid in self.procs:
             return self.procs[pid].poll() is None
         try:
@@ -235,6 +237,8 @@ class ClaudeRunner:
         return False
 
     def stop(self, pid):
+        if pid is None:
+            return
         with contextlib.suppress(OSError):
             os.killpg(pid, signal.SIGTERM)
 
@@ -909,7 +913,8 @@ class Driver:
             if did_its_step(agent["role"], report) and first(report, "noop") is None:
                 # A triage verdict is on a step its own run failed, and a worker's report of another PR is an earlier attempt's.
                 if agent["role"] != "triage" and (agent["role"] != "worker" or pr_number(first(report, "pr")) == pr):
-                    unread = {**agent, "probe_base": None}  # its probes were in the checkout its run had
+                    # Its pid may be another process's by now, and its probes were in the checkout its run had.
+                    unread = {**agent, "pid": None, "probe_base": None}
                 agent = None
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
@@ -1875,7 +1880,8 @@ class Driver:
     # --- moving a task on --------------------------------------------------------------------
 
     def advance(self, slug, t):
-        if t["held"] or t["queued"]:
+        # An agent still on the record has a report to reap first: one taken on with its PR (`unapplied`).
+        if t["held"] or t["queued"] or t["agent"]:
             return
         if t.get("holding"):
             self.hold(slug, t, t["holding"])
