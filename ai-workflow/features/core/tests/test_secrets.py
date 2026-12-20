@@ -21,8 +21,8 @@ from secrets_cli.config import load_config  # noqa: E402
 
 
 def minimal_env(tmp_path, env):
-    """So the developer's own variables and config never leak into a test."""
-    return {"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **(env or {})}
+    """So the developer's own variables, config and terminal width (argparse wraps `--help` to it) never leak into a test."""
+    return {"PATH": os.environ["PATH"], "COLUMNS": "80", "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **(env or {})}
 
 
 def within(timeout, call):
