@@ -1617,6 +1617,46 @@ def test_validate_checks_rules_and_the_code_citing_records(repo):
     assert f"u.md: unknown architecture decision {cap}" in out
 
 
+@pytest.fixture
+def top(tmp):
+    """A repo whose data root is its own top."""
+    repo = init_repo(tmp / "top")
+    run("init", ".", cwd=repo)
+    commit_all(repo, "set up task workflow")
+    return repo
+
+
+def test_validate_reads_citations_in_code_when_the_data_root_is_the_repo_top(top):
+    (top / "src").mkdir()
+    (top / "arch").mkdir(exist_ok=True)  # code may share a data directory's name
+    (top / "src/posts.py").write_text("# rule: 2020-01-01-gone\n")
+    (top / "arch/boot.c").write_text("// adr: 2020-01-01-gone-too\n")
+    (top / "goal.md").write_text("rule: 2020-01-01-in-a-data-doc\n")
+    (top / "tasks/todo/t.md").write_text("---\ntitle: T\nafter: []\narch: []\nrules: []\n---\nrule: 2020-01-01-in-a-task\n")
+    out = run("validate", cwd=top, check=False).stdout  # the one-line goal.md is an error of its own
+    assert "src/posts.py:1: cites rule: 2020-01-01-gone, which doesn't exist" in out
+    assert "arch/boot.c:1: cites adr: 2020-01-01-gone-too, which doesn't exist" in out
+    assert "cites rule: 2020-01-01-in-a" not in out
+
+
+def test_changes_tells_tasks_from_code_when_the_data_root_is_the_repo_top(top):
+    run("new", "a", "--title", "A", cwd=top)
+    commit_all(top, "base")
+    base = top.vcs.rev_parse("HEAD")
+
+    def changes():
+        return run("changes", f"{base}..HEAD", cwd=top).stdout.splitlines()
+
+    (top / "tasks/todo/a.md").rename(top / "tasks/done/2026-11-18/a.md")
+    commit_all(top)
+    assert changes() == ["tasks", "  a"]
+
+    (top / "arch").mkdir(exist_ok=True)
+    (top / "arch/boot.c").write_text("int boot;\n")
+    commit_all(top)
+    assert changes() == ["code", "  arch/boot.c"]
+
+
 def test_validate_warns_about_empty_feature_specs(repo):
     path = P(run("spec", "export", "--title", "Export", "--areas", "cli", "--feature", cwd=repo).stdout.strip())
     out = run("validate", cwd=repo).stdout
