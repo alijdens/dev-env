@@ -550,7 +550,8 @@ def test_orchestrate_is_handed_to_its_own_executable(repo):
 @pytest.mark.parametrize("flag", ["--help", "-h"])
 def test_orchestrate_help_is_the_drivers(repo, flag):
     for r in (execute("orchestrate", flag, cwd=repo), sdd_run("orchestrate", flag, cwd=repo)):
-        assert r.returncode == 0 and r.stdout.startswith("usage: sdd orchestrate [-h]")
+        # The `{start,...}` list is only the driver's: `sdd`'s own help for `orchestrate` starts the same way.
+        assert r.returncode == 0 and r.stdout.startswith("usage: sdd orchestrate [-h]") and "{start,status," in r.stdout
 
 
 @pytest.mark.parametrize("rest", [["--help"], ["--", "x"], ["-x", "--", "-h"], ["--dir", "docs", "--main"]])
