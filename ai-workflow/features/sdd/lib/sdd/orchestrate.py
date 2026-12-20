@@ -67,6 +67,7 @@ FIRST_KEY = {"worker": ("pr", "stopped", "taken", "unreachable"), "review": ("re
              "fix": ("checks", "stopped", "unreachable"), "final-fix": ("checks", "stopped", "unreachable"),
              "judge": ("decision",), "triage": ("retry", "drop", "user")}
 NETWORK_RE = errors.NETWORK_RE  # what git and gh print when the network failed, not the request
+PUSHING_ROLES = ("worker", "fix", "final-fix")
 UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
 PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A finding that comes in the prompt\"), and add source=prompt to the decisions marker:"
 ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
@@ -973,6 +974,7 @@ class Driver:
         for step in (t.get("redo"), agent):  # waiting to run again, or cut short with its run
             self.hand_back(lines, step or {})
         return {**lines, "agent": unread, "disputed_review": t.get("disputed_review"), "holding": t.get("holding"),
+                "pushes": list(t.get("pushes") or ()),
                 "changed_on_main": dict(t.get("changed_on_main") or {})}
 
     def worktree_to_take(self, slug):
@@ -1714,7 +1716,18 @@ class Driver:
             t["agents"][-1]["ended"] = self.clock()
         if t["agent"] and t["agent"].get("probe_base") and self.vcs.is_dir(t["worktree"]):
             self.undo_probes(slug, t, t["agent"])
+        if t["agent"] and t["agent"]["role"] in PUSHING_ROLES and self.vcs.is_dir(t["worktree"]):
+            self.note_push(slug, t)
         t["agent"] = None
+
+    def note_push(self, slug, t):
+        """Records the commits made in the task's worktree that are on its pushed branch, so those past an approved one
+        get a review instead of going to the user. Commit by commit: an agent's push can carry someone else's."""
+        wt = self.at(t["worktree"])
+        head = wt.rev_parse(f"{REMOTE}/{slug}", check=False)
+        if head:
+            pushed = set(wt.log(head, exclude=(f"{REMOTE}/{self.default_branch()}",))) & set(wt.commits_made())
+            t["pushes"] = sorted(pushed.union(t.get("pushes") or ()))
 
     def undo_probes(self, slug, t, agent):
         """A reviewer restores each mutant itself, but one stopped mid-probe can't, and a mutant left behind would go
@@ -1978,8 +1991,10 @@ class Driver:
             self.dispatch(slug, "worker", f"Follow {self.docs}/role-worker.md. Task {slug}, worktree {cwd}.{claimed}{resume}", cwd, model=model)
             return
         self.forward_changes(slug, t)
+        # What came in the prompt is fixed first, in the round it came in, and that fix's review covers what was pushed too.
+        pushes = None if t["inbox"] or t["for_fix"] else t.get("pushes")
         r = plain(self.call(["sdd", "round", slug, "--pr", str(t["pr"])], ops.review_round, self.data().files, self.at(self.orch), self.host,
-                            slug, pr=int(t["pr"])))
+                            slug, pr=int(t["pr"]), pushes=pushes))
         reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
         if t["disputed"]:
             self.dispatch(slug, "judge", self.judge_prompt(slug, t, t.get("disputed_review") or (reviews[-1] if reviews else "?"),
@@ -2838,6 +2853,7 @@ class Driver:
                 self.skip(slug, f"its worktree {wt} couldn't be created: {e.detail}")
                 return True
         task = self.new_task(slug, wt)
+        task["pushes"] = list((earlier or {}).get("pushes") or ())
         if resume:
             task["resume"] = resume
         resuming = f", resuming branch {slug} at {head[:12]}" if head else ", starting from main" if fresh or forced else ""

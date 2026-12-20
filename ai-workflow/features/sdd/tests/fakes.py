@@ -321,6 +321,7 @@ class _Worktree:
     index: dict = field(default_factory=dict)  # path -> (mode, blob)
     conflicts: set = field(default_factory=set)  # what a merge left unmerged
     fetch_head: list = field(default_factory=list)  # commits, the first one what FETCH_HEAD names
+    made: list = field(default_factory=list)  # the commits made here, as `commits_made` has them
 
 
 @dataclass
@@ -406,6 +407,7 @@ class World:
             raise VcsError(f"merge {rev} failed:\nAutomatic merge failed; fix conflicts and then commit the result.")
         sha = vcs._new_commit(repo, vcs._store_tree(repo, wt.index), (head, other), message)
         vcs._set_head(repo, wt, sha)
+        wt.made.insert(0, sha)
         return sha
 
     def write_bytes(self, path, data, mode=FILE):
@@ -1558,7 +1560,12 @@ class FakeVcs:
             lines.pop()
         if not lines:
             raise VcsError("Aborting commit due to empty commit message.")
-        self._set_head(repo, wt, self._new_commit(repo, self._store_tree(repo, wt.index), (head,) if head else (), "\n".join(lines) + "\n"))
+        sha = self._new_commit(repo, self._store_tree(repo, wt.index), (head,) if head else (), "\n".join(lines) + "\n")
+        self._set_head(repo, wt, sha)
+        wt.made.insert(0, sha)
+
+    def commits_made(self):
+        return list(self._repo(worktree=True)[1].made)
 
     def checkout_paths(self, rev, *paths):
         repo, wt = self._repo(worktree=True)

@@ -101,13 +101,14 @@ class Backend:
         resolved by hand. Its commit."""
         if self.world:
             return self.world.merge(vcs.path, rev, message, edit)
-        r = subprocess.run(["git", "merge", "-q", "--no-ff", "--no-commit", rev], cwd=vcs.path, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        how = ["--no-commit"] if edit else ["-m", message]  # a clean merge as agents run it: git's reflog tells the two apart
+        r = subprocess.run(["git", "merge", "-q", "--no-ff", *how, rev], cwd=vcs.path, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if r.returncode and not edit:
             raise fakes.VcsError(f"merge {rev} failed:\n{r.stdout}{r.stderr}")
         if edit:
             edit(vcs)
-        self._git("add", "-A", cwd=vcs.path)
-        self._git("commit", "-q", "-m", message, cwd=vcs.path)
+            self._git("add", "-A", cwd=vcs.path)
+            self._git("commit", "-q", "-m", message, cwd=vcs.path)
         return vcs.rev_parse("HEAD")
 
     def write_bytes(self, vcs, path, data, executable=False):

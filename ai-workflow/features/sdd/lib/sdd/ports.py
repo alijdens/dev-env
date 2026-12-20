@@ -96,6 +96,9 @@ class Vcs(Protocol):
     def log(self, rev, fmt="%H", exclude=(), not_on_remote=None, limit=None, path=None) -> list[str]:
         """A line per commit of `rev`, newest first, in git's `--format` `fmt`: without the commits of `exclude`, nor, with
         `not_on_remote`, those any of that remote's branches has; at most `limit`; only those changing `path` when given."""
+    def commits_made(self) -> list[str]:
+        """The commits made in this worktree by committing, merging or reverting, as its HEAD's reflog has them: not those
+        HEAD only moved onto (a fetched commit fast-forwarded to, a checkout, a reset)."""
     def merge_tree(self, ours, theirs) -> "tuple[str | None, list[str]]":
         """The tree git merges the two to on its own, and the paths in conflict; no tree when git can't tell."""
     def hash_object(self, path) -> str: ...
@@ -348,6 +351,10 @@ class GitVcs:
         if exclude or not_on_remote:
             args += ["--not", *exclude, *([f"--remotes={not_on_remote}"] if not_on_remote else [])]
         return self._git(*args, *(["--", path] if path else [])).splitlines()
+
+    def commits_made(self):
+        entries = (line.partition("\t") for line in self._git("log", "-g", "--format=%H%x09%gs", "HEAD").splitlines())
+        return [sha for sha, _, action in entries if re.match(r"commit( \([^)]*\))?: |revert: |(merge|pull)\b[^:]*: Merge made by ", action)]
 
     def merge_tree(self, ours, theirs):
         r = self._run("merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", ours, theirs)  # git 2.38 on

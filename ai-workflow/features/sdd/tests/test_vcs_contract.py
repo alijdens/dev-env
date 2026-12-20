@@ -192,6 +192,22 @@ def test_revisions(b):
     assert detached.symbolic_ref("HEAD") is None and detached.rev_parse("HEAD") == c1
 
 
+def test_commits_made_leaves_out_what_head_only_moved_onto(b):
+    vcs, _, _ = b()
+    base = vcs.rev_parse("HEAD")
+    for name in ("theirs", "mine"):
+        vcs.worktree_add(at(b, name), base)
+    theirs, mine = vcs.for_path(at(b, "theirs")), vcs.for_path(at(b, "mine"))
+    fetched = commit(theirs, {"t.md": "t\n"})
+    assert mine.commits_made() == []
+    mine.merge_ff_only(fetched)
+    made = commit(mine, {"m.md": "m\n"})
+    merged = b.merge(mine, commit(theirs, {"u.md": "u\n"}), "merge theirs")
+    resolved = b.merge(mine, commit(theirs, {"v.md": "v\n"}), "merge again", edit=lambda v: None)
+    mine.reset_hard(fetched)
+    assert set(mine.commits_made()) == {made, merged, resolved}
+
+
 def test_a_commit_another_clone_made_is_missing_until_fetched(b):
     vcs, host, _ = b()
     other = b.clone(host.remote, at(b, "other"))
