@@ -440,13 +440,15 @@ class Driver:
                 if added:
                     self.run["added"] = list(added)  # as `add` keeps them: their `needs` don't skip them
             left = {s: t for s, t in (left or {}).items() if self.list.get(s, {}).get("state") == "in-progress"
-                    and (not t.get("left_to_user") or self.still_mine(s))}
+                    and (not t.get("left_to_user") or self.still_mine(s))
+                    and not self.had_by_others(s, t)}
             if left:
                 # Started again by its name, the run goes on with the PRs it left: `adopt` takes each on, now or once
                 # nothing holds it, as `add` keeps a task in progress (adr: 2026-11-25-runs-share-a-repo-through-git).
                 self.run["left"], self.run["take_on"] = left, list(left)
                 if self.run["allowed"] is not None:  # so one released meanwhile is the run's to start
-                    self.run["allowed"] = list(dict.fromkeys(self.run["allowed"] + list(left)))
+                    self.run["from_left"] = [s for s in left if s not in self.run["allowed"]]
+                    self.run["allowed"] += self.run["from_left"]
             # What the earlier start let go stays on record, so what it did with a task outlives the state this start replaces.
             self.run["earlier"] = {s: t for s, t in (earlier or {}).items() if s not in left and self.list.get(s, {}).get("state") == "in-progress"}
             forced, lines = self.taking_back([s for s in dict.fromkeys(given) if s in self.list], force, choice or {}, command)
@@ -512,8 +514,7 @@ class Driver:
             return f"is claimed by {describe_holder(by)}, which this machine can't check"
         if run_name not in dict(self.every_run()):
             return f"is claimed by run {run_name}, which has {NO_STATE}"
-        before = self.claim_at_drop(slug, record)
-        if claimed != before if before else by != run_id(name):
+        if self.claimed_since(slug, name, record, claimed):
             return f"was claimed again since the drop, by run {run_name}"
         return None
 
@@ -808,6 +809,17 @@ class Driver:
         return self.store.sibling_runs()
 
     def left_by(self, slug):
+        """The run here that left the task in progress when it ended, this run's own earlier start included, as `run_having`
+        gives it; None when there is none, and for a stopped one's task that someone released and claimed since, or that this
+        run's earlier start took on and let go."""
+        found = self.last_left(slug)
+        if found and is_stopped(found[2]):
+            own = self.run.get("earlier", {}).get(slug) or {}
+            if self.claimed_since(slug, found[0], found[2]) or (is_let_go(own) and had_since(own) > had_since(found[2])):
+                return None
+        return found
+
+    def last_left(self, slug):
         mine = self.run.get("left", {}).get(slug)
         if mine is None or slug in self.run["tasks"]:
             return left_by_ended_run(self.runs(), slug, self.name)
@@ -858,8 +870,10 @@ class Driver:
         if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"]:
             return "waits", "for a free slot"
         held = left[2].get("held") if left else None
+        # An answer the stopped run had already isn't news: sent again, it would start a fix round ahead of the PR's own next step.
+        settled = (left[2].get("final") or {}).get("settled", []) if left else []
         answered = [held] if held and self.questions.get(held, {}).get("state") == "answered" else [
-            q for q, info in self.questions.items() if info["state"] == "answered" and slug in info["blocks"]]
+            q for q in self.answered_for(slug) if q not in settled]
         ended = left and ("which ended" if left[1].get("finished") else "which is going" if left[3] else "whose driver isn't running")
         why = (f"held on {', '.join(answered)}, now answered" if answered else
                f"left in progress by run {left[0] or '(unnamed)'}, {ended}" if left else "added to the run by you")
@@ -867,28 +881,39 @@ class Driver:
             prs = self.pr_find(slug)
         except Error:
             return "later", None
-        if len(prs) != 1:
+        if len(prs) != 1 and (prs or not stopped_before_pr(left)):
             return "not", self.cant_take(slug, no_single_pr(prs), say=say)
         taken = self.take_owner(slug, why)
         if taken is None:
             return "later", None
         if not taken:
-            return "not", self.cant_take(slug, f"{describe_holder(self.holders[slug])} holds the lock of PR #{prs[0]}", say=say)
-        task = self.take_on_pr(slug, int(prs[0]), why)
+            return "not", self.cant_take(slug, self.locked_by(self.holders[slug], prs), say=say)
+        try:
+            task = self.take_on_pr(slug, int(prs[0]), why) if prs else self.take_on_branch(slug, left[2])
+        except errors.Unreachable:
+            return "later", None  # the lock is this run's, so the next refresh goes on from here
         if not task:
             return "waits", f"on its worktree: {self.run['cant_take'][slug]}"
         task["inbox"] += [self.answer_line(q) for q in answered]
         if slug in self.run.get("take_on", []):
             self.run["take_on"].remove(slug)
-        self.notice(f"{slug}: PR #{task['pr']} was {why}: resuming it", slug=slug)
+        self.notice(f"{slug}: PR #{task['pr']} was {why}: resuming it" if prs else f"{slug}: {why}: a worker goes on from its branch", slug=slug)
         return "taken", task["pr"]
+
+    def answered_for(self, slug):
+        return [q for q, info in self.questions.items() if info["state"] == "answered" and slug in info["blocks"]]
+
+    @staticmethod
+    def locked_by(holder, prs):
+        return f"{describe_holder(holder)} holds the lock of {f'PR #{prs[0]}' if prs else 'the task'}"
 
     def cant_take(self, slug, why, blocking=False, say=True):
         """Says once why the run can't take a task's PR on; each pass tries again."""
         if self.run.setdefault("cant_take", {}).get(slug) != why:
             self.run["cant_take"][slug] = why
             if say:
-                self.notice(f"{slug}: this run can't take its PR on: {why}", slug=slug, blocking=blocking)
+                what = "it" if stopped_before_pr(self.left_by(slug)) else "its PR"
+                self.notice(f"{slug}: this run can't take {what} on: {why}", slug=slug, blocking=blocking)
         return why
 
     def take_reworks(self):
@@ -948,11 +973,63 @@ class Driver:
         """Takes an open PR on in this run, after its lock (`take_owner`) is this run's; None, with a notice, when the
         task's worktree can't be had."""
         quietly(self.vcs.fetch, REMOTE, slug, retry=False)
+        left = (newest_record(self.every_run(), slug) or (None, None, {}))[2]
+        stopped = left if is_stopped(left) else {}
+        if stopped.get("merging"):
+            self.cancel_merge(pr)  # asked under the stopped run's policy: this one's decides, and a fix pushed now mustn't land unreviewed
+        kept = quietly(self.stopped_work, slug, stopped, failing=Error)
         wt, problem = self.worktree_to_take(slug)
         if problem:
-            self.push(f":{self.owner_ref(slug)}")
-            self.cant_take(slug, problem, blocking=True)
+            return self.not_taken(slug, problem)
+        task = self.taken_on(slug, wt, pr)
+        if kept:
+            task["kept_work"].append(kept)
+        # A PR that needs no fix merges with no agent told of it: the report names it either way.
+        task["report"] += [line for line in (f"kept={k}" for k in task["kept_work"]) if line not in task["report"]]
+        return task
+
+    def take_on_branch(self, slug, left):
+        """Takes on a task a stopped run left before its PR was opened, `left` being its record, after the task's lock is
+        this run's: a worker goes on from the task's branch, as a retake of a dropped one does (`resume_point`), with the
+        claim as it is. None, with a notice, when the branch or its worktree waits for the user."""
+        try:
+            point, problem = self.resume_point(slug)
+            if problem:
+                return self.not_taken(slug, problem)
+            if point:
+                resume = self.resume_lines(slug, point["head"], self.resume_on(slug, point), left)
+            else:
+                resume = self.branch_at_main(slug, False, left)
+        except errors.Unreachable:
+            raise
+        except FAILED as e:
+            return self.not_taken(slug, f"its earlier attempt couldn't be resumed: {str(e).splitlines()[0]}")
+        task = self.taken_on(slug, self.worktree(slug))
+        task["resume"] = resume
+        return task
+
+    def not_taken(self, slug, problem):
+        self.push(f":{self.owner_ref(slug)}")
+        self.cant_take(slug, problem, blocking=True)
+
+    def stopped_work(self, slug, stopped):
+        """What a stopped run (`stopped`, its record) kept of its last agent's work that the PR doesn't have (a WIP commit,
+        commits the run's setting kept here), as a line for the report and the next fix worker; None when there is nothing. It is
+        archived, and the task's branch freed for the PR's head: a stop hands the work to the next run, so unlike a drop's
+        it isn't the user's to settle."""
+        head = (stopped.get("kept") or {}).get("head")
+        on_pr = self.vcs.rev_parse(f"refs/remotes/{REMOTE}/{slug}", check=False)
+        if not head or not on_pr or not self.vcs.rev_parse(f"{head}^{{commit}}", check=False) or self.is_ancestor(head, on_pr):
             return None
+        archived, branch = self.archive(slug, head), f"refs/heads/{slug}"
+        # Moved since, or checked out somewhere, it is someone's: `worktree_to_take` says what it waits for.
+        if self.vcs.rev_parse(branch, check=False) == head and branch not in [ref for _, ref in self.worktrees()]:
+            self.vcs.branch_delete(slug)
+        return (f"the run that had this PR was stopped, and what its last agent left that isn't on the PR is kept as {archived} "
+                f"(`git log -p {on_pr[:12]}..{archived}`)")
+
+    def taken_on(self, slug, wt, pr=None):
+        """The record of a task taken on where a run left it, once its lock is this run's."""
         old = self.run["tasks"].get(slug)
         task = self.new_task(slug, wt)
         if old:
@@ -980,7 +1057,7 @@ class Driver:
         t = max(records, key=lambda t: ((t.get("final") or {}).get("state") != "taken", had_since(t)), default={})
         if t.get("pr") not in (None, pr):
             return {}  # an earlier attempt's PR
-        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed", "drop_reason")}
+        lines = {k: list(t.get(k) or []) for k in ("inbox", "for_fix", "for_review", "disputed", "drop_reason", "kept_work")}
         agent, unread = t.get("agent"), None
         if agent:
             # It may have outlived its driver and done its step, which `reap` then applies as its own run would have;
@@ -1089,12 +1166,41 @@ class Driver:
             prs = self.pr_find(slug)
         except Error:
             return None
-        if len(prs) != 1:
+        if len(prs) != 1 and (prs or not stopped_before_pr(self.left_by(slug))):
             return no_single_pr(prs)
         holder = self.lock_holder(self.owner_ref(slug))[0]
         if not holder or holder == self.me or self.lock_left(holder, slug):
             return None
-        return f"{describe_holder(holder)} holds the lock of PR #{prs[0]}"
+        return self.locked_by(holder, prs)
+
+    def had_by_others(self, slug, t):
+        """Whether `t`, this run's record of the task, is of one its stop left for the next run that isn't any more: someone
+        released and claimed it since, or another run took it on and let it go."""
+        return is_stopped(t) and (self.let_go_since(slug, t) or self.claimed_since(slug, self.name, t))
+
+    def give_up_waiting(self):
+        """What this run's earlier start left stopped and others had while it waited to be taken on (for a slot, for its branch)
+        isn't the run's any more, as if `start` had found it so. One the run had since waits because the user added it."""
+        left = self.run.get("left", {})
+        for slug in [s for s in self.run.get("take_on", []) if s in left and s not in self.run["tasks"]]:
+            if self.had_by_others(slug, left[slug]):
+                self.run["take_on"].remove(slug)
+                self.run.setdefault("earlier", {})[slug] = left.pop(slug)
+                if slug in self.run.get("from_left", []) and slug in (self.run["allowed"] or []):
+                    self.run["allowed"].remove(slug)
+
+    def let_go_since(self, slug, t):
+        """Whether another run here took the task over since `t`, this run's record of it, and then let it go (left it to the
+        user, dropped it)."""
+        newest = newest_record(self.runs(), slug, self.name)
+        return bool(newest) and had_since(newest[2]) > had_since(t) and is_let_go(newest[2])
+
+    def claimed_since(self, slug, name, t, claimed=None):
+        """Whether main's claim of the task (`claimed`, else as last refreshed) isn't the one it had when run `name`'s part in it
+        ended, `t` being that run's record: someone released it and claimed it, which before its PR only the claim says."""
+        claimed = claimed or self.list.get(slug, {}).get("claimed")
+        before = self.claim_at_drop(slug, t)
+        return bool(claimed) and (claimed != before if before else claim_run(claimed) != run_id(name))
 
     def still_mine(self, slug):
         """Whether a task this run's earlier start left to the user is still this run's: main's claim names it, and its lock
@@ -1157,7 +1263,7 @@ class Driver:
 
     def new_task(self, slug, wt):
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
-                "for_review": [], "disputed": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
+                "for_review": [], "disputed": [], "kept_work": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
                 "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
                 "held_since": None, "user_seconds": 0, "changed_on_main": {},
                 "after": sorted(self.list[slug]["after"]) if slug in self.list else None}
@@ -1380,7 +1486,8 @@ class Driver:
         """The run here other than this one that has the task (`run_having`), else the ended run that left it (`left_by`)."""
         # A PR this run's earlier start left goes by the newer of its record and another run's, as adopting it does.
         mine = slug in self.run.get("left", {}) and slug not in self.run["tasks"]
-        return self.left_by(slug) if mine else run_having(self.runs(), slug, self.name) or self.left_by(slug)
+        found = None if mine else run_having(self.runs(), slug, self.name)
+        return found if found and found[3] else self.left_by(slug)
 
     def left_to_others(self, slug):
         """What `held_outside` says of a task in progress the run leaves to whoever has it: a run going here, or none here
@@ -1475,6 +1582,7 @@ class Driver:
             orch.clean(os.path.join(rel, "questions"))
         self.run["main_seen"] = new
         self.load_data()
+        self.give_up_waiting()  # ahead of the adds: one of such a task has the run take it on all the same
         self.apply_control()
         obstructed = self.run.get("obstructed", {})
         for slug, old in list(obstructed.items()):
@@ -1657,12 +1765,13 @@ class Driver:
         name, state, t, going = found
         who = "this run's earlier start" if name == self.name else f"run {name}" if name else "an unnamed run"
         where = who + (f" (PR #{t['pr']})" if t.get("pr") else "")
+        what = "it" if stopped_before_pr(found) else "its PR"
         if going:
             return {"text": f"belongs to {where}, which is going: this run leaves it to that one", "blocking": False}
         ended = "which ended" if state.get("finished") else "whose driver isn't running"
         if cant:
             # Whatever else it waits on: covering it, or an answer to its question, wouldn't get this run the PR.
-            return {"text": f"was left in progress by {where}, {ended}: this run can't take its PR on: {cant}", "blocking": True}
+            return {"text": f"was left in progress by {where}, {ended}: this run can't take {what} on: {cant}", "blocking": True}
         covered = self.covers(slug)
         if not covered and not state.get("finished"):
             return {"text": f"belongs to {where}, whose driver isn't running: {resume_hint(self.store.runs(), name, state)}", "blocking": True}
@@ -1671,16 +1780,16 @@ class Driver:
         when = f" once question {q} is answered" if q else ""
         cant = self.run.get("cant_take", {}).get(slug)
         if not covered:
-            how = f"`sdd orchestrate start --detach {slug}` takes its PR on{when}"
+            how = f"`sdd orchestrate start --detach {slug}` takes {what} on{when}"
         elif ending:
             # What holds the PR comes first: a restart takes it on only once that is out of the way.
-            restart = f"`sdd orchestrate start --detach --run {self.name}` takes its PR on"
+            restart = f"`sdd orchestrate start --detach --run {self.name}` takes {what} on"
             how = (f"question {q} waits for your answer; once it's answered, {restart}" if q else
-                   f"this run couldn't take its PR on: {cant}; once that's cleared, {restart}" if cant else restart)
+                   f"this run couldn't take {what} on: {cant}; once that's cleared, {restart}" if cant else restart)
         elif cant and not q:
-            how = f"this run can't take its PR on: {cant}"
+            how = f"this run can't take {what} on: {cant}"
         else:
-            how = f"this run takes its PR on{when}"
+            how = f"this run takes {what} on{when}"
         return {"text": f"was left in progress by {where}, {ended}: {how}", "blocking": not how.startswith("this run takes")}
 
     @property
@@ -2015,10 +2124,7 @@ class Driver:
             self.dispatch(slug, "worker", f"Follow {self.docs}/role-worker.md. Task {slug}, worktree {cwd}.{claimed}{resume}", cwd, model=model)
             return
         self.forward_changes(slug, t)
-        # What came in the prompt is fixed first, in the round it came in, and that fix's review covers what was pushed too.
-        pushes = None if t["inbox"] or t["for_fix"] else t.get("pushes")
-        r = plain(self.call(["sdd", "round", slug, "--pr", str(t["pr"])], ops.review_round, self.data().files, self.at(self.orch), self.host,
-                            slug, pr=int(t["pr"]), pushes=pushes))
+        r = self.next_round(slug, t)
         reviews, decisions = r.get("reviews", "").split(), r.get("decisions", "").split()
         if t["disputed"]:
             self.dispatch(slug, "judge", self.judge_prompt(slug, t, t.get("disputed_review") or (reviews[-1] if reviews else "?"),
@@ -2030,7 +2136,7 @@ class Driver:
         # A review no fix answered yet takes what came in with its own fix, so neither is left aside; nothing that still
         # waits to be applied (a hold, a judge's fix) lets the PR be approved.
         if (t["inbox"] and nxt not in ("fix", "final-fix")) or (t["for_fix"] and nxt == "approve"):
-            carried = self.carry(t, "inbox", "for_fix", "drop_reason")
+            carried = self.carry(t, "inbox", "for_fix", "drop_reason", "kept_work")
             lines = carried["inbox"] + carried["for_fix"] + self.drop_lines(carried)
             if not r.get("reviews"):
                 lines.append("The PR has no review yet: post no decisions comment, the first review covers this fix.")
@@ -2043,7 +2149,7 @@ class Driver:
             return
         extra, carried = "", {}
         if nxt in ("fix", "final-fix"):
-            carried = self.carry(t, "inbox", "for_fix", "drop_reason")
+            carried = self.carry(t, "inbox", "for_fix", "drop_reason", "kept_work")
             extra = "".join(f"\n{line}" for line in carried["for_fix"] + self.drop_lines(carried))
             if r.get("decisions") and any(line.startswith("decision=") for line in carried["for_fix"]):
                 extra = f"\ndecisions: {r['decisions']}" + extra
@@ -2072,6 +2178,27 @@ class Driver:
         elif nxt == "stop":
             self.hand_to_user(slug, f"{r['round']} rounds with findings still open")
 
+    def next_round(self, slug, t):
+        """What `sdd round` says of the task's PR."""
+        # What came in the prompt is fixed first, in the round it came in, and that fix's review covers what was pushed too.
+        pushes = None if t["inbox"] or t["for_fix"] else t.get("pushes")
+        return plain(self.call(["sdd", "round", slug, "--pr", str(t["pr"])], ops.review_round, self.data().files, self.at(self.orch), self.host,
+                               slug, pr=int(t["pr"]), pushes=pushes))
+
+    def step_of(self, slug, t):
+        """The step a task with no agent is on, as `advance` would go on with it: worker, review, fix or merge; None when the
+        host can't tell. It is for the reader: whoever takes the task on finds its step again from the PR."""
+        if not t["pr"]:
+            return "worker"
+        if t["queued"] or t.get("merging"):
+            return "merge"
+        if t["inbox"] or t["disputed"]:
+            return "fix"
+        r = None if self.run.get("unreachable") else quietly(self.next_round, slug, t, failing=Error)
+        if not r:
+            return None
+        return "review" if r["next"] == "review" else "merge" if r["next"] == "approve" and not t["for_fix"] else "fix"
+
     @staticmethod
     def carry(t, *keys):
         """Takes the task's lines under `keys` for one agent's prompt; `failed_attempt` hands them back."""
@@ -2082,9 +2209,11 @@ class Driver:
 
     @staticmethod
     def drop_lines(carried):
-        """Why the PR was dropped, for a fix that runs anyway. Never in the inbox: there it would start a fix of its own, and
-        send a final fix small enough to land to a re-review."""
-        return [f"an earlier attempt at this PR was dropped: {why}: settle what caused it if it still holds" for why in carried["drop_reason"]]
+        """Why the PR was dropped, and where a stopped run's unfinished work is, for a fix that runs anyway. Never in the inbox:
+        there it would start a fix of its own, and send a final fix small enough to land to a re-review."""
+        dropped = [f"an earlier attempt at this PR was dropped: {why}: settle what caused it if it still holds" for why in carried["drop_reason"]]
+        return dropped + [f"{kept}: take from it what still holds. It was never checked, and may hold what mustn't leave the machine: "
+                          "leave that out of what you push" for kept in carried["kept_work"]]
 
     def model(self, name):
         return self.settings["models"].get(name, self.settings["models"].get("default"))
@@ -2373,17 +2502,31 @@ class Driver:
 
     def may_have_pr(self, slug):
         """Whether the task's branch has an open PR, or the host can't say: a PR its worker never reported, at a drop or a
-        stop. Unsure, the branch isn't pushed."""
+        stop. Unsure, it counts as one: a drop doesn't push the branch, and a stop pushes its commits without the WIP one."""
         return bool(quietly(self.pr_find, slug, default=[None], failing=Error))
 
-    def keep_work(self, slug, t, reason, pr=None):
+    def leave_for_next_run(self, slug, t):
+        """A stop's end of a task in flight: its work is pushed and it stays in progress, for any run over it to take on at its
+        next step (`left_by`). Stopping a run isn't handing its work to the user, so nothing pings them."""
+        if not t["pr"]:
+            t["pr"] = self.open_pr(slug)  # opened by a worker that was stopped before it reported it
+        step, merging = self.step_of(slug, t), bool(t.get("merging"))
+        self.finalize(slug, "stopped", "left for the next run" + (f", at its {step} step" if step else ""), keep_worktree=not merging,
+                      keep_merge=merging)
+        t["final"].update(step=step, settled=self.answered_for(slug))
+        # A merging PR's head is pushed, and the host may delete the branch once merged: pushing it again would bring it back.
+        if not merging:
+            self.keep_work(slug, t, "the run stopped before this task's next step", stopped=True)
+
+    def keep_work(self, slug, t, reason, pr=None, stopped=False):
         """Keeps what a dropped or stopped attempt did in git, where a retake resumes from it (`resume_point`): uncommitted
         changes as a WIP commit on the task's branch, the branch kept here and pushed as the run's setting says, the worktree
         removed. Most drops aren't the task's fault (main broken, the machine overloaded), and starting over loses the work.
-        The branch of an open PR (`pr`, else the task's, else one the host finds or can't rule out) isn't pushed: what goes
-        on the PR is the user's to settle before the run takes it on again (`worktree_to_take`). A worktree with unmerged
-        paths is left as it is, and they are returned."""
-        t["kept"] = None
+        A drop doesn't push the branch of an open PR (`pr`, else the task's, else one the host finds or can't rule out): what
+        goes on the PR is the user's to settle before the run takes it on again (`worktree_to_take`). A stop (`stopped`) does,
+        as the next run goes on with it, but never a WIP commit, which a review of the PR would take for finished work. A
+        worktree with unmerged paths is left as it is, and they are returned."""
+        t["kept"], made = None, set()
         pr = pr or t["pr"]
         wt = t["worktree"]
         try:
@@ -2404,6 +2547,7 @@ class Driver:
                 elif quietly(at.log, "HEAD", exclude=(f"{REMOTE}/{self.default_branch()}",), limit=1):
                     if not self.onto_branch(wt, slug):  # commits on a detached HEAD, which removing the worktree would orphan
                         t["report"].append(f"kept={self.archive(slug, at.rev_parse('HEAD'))}: commits left off the branch {slug}")
+                made = set(quietly(at.commits_made, default=[]))
                 try:
                     self.vcs.worktree_remove(wt, force=False)
                 except VcsError as e:
@@ -2413,7 +2557,11 @@ class Driver:
             if not commits:
                 self.vcs.branch_delete(slug)  # nothing on it that main doesn't have
                 return
-            pushed = None if pr or self.may_have_pr(slug) else self.push_kept(slug, commits)
+            on_pr = bool(pr) or self.may_have_pr(slug)
+            pushed = None if on_pr and not stopped else self.push_kept(slug, commits, wip=not on_pr)
+            if pushed:  # as `note_push` records an agent's: past an approved commit, they get a review
+                shas = [sha for sha, _ in commits]
+                t["pushes"] = sorted(made.intersection(shas[shas.index(pushed):]).union(t.get("pushes") or ()))
             t["kept"] = {"branch": slug, "head": head, "commits": len(commits), "wip": wip or commits[0][1].startswith(WIP_SUBJECT),
                          "pushed": pushed, "pr": pr}
             t["report"].append(f"kept={self.kept_line(slug, t['kept'])}")
@@ -2450,20 +2598,22 @@ class Driver:
         lines = quietly(self.vcs.log, head, fmt="%H %s", exclude=(f"{REMOTE}/{self.default_branch()}",), default=[])
         return [tuple(line.split(" ", 1)) if " " in line else (line, "") for line in lines]
 
-    def pushable(self, commits, remote=None):
+    def pushable(self, commits, remote=None, wip=True):
         """The newest of `commits` (`ahead_of_main`'s) the run's `push_dropped` lets leave the machine, or None: the WIP ones
         on top only with `all`, since uncommitted work may hold what was never meant to leave it (a secret not ignored), and
-        any already in `remote`, the branch's pushed head."""
+        any already in `remote`, the branch's pushed head. Without `wip`, not even with `all`."""
         policy = self.settings.get("push_dropped", PUSH_DROPPED[0])
+        if policy == "all" and not wip:
+            policy = "committed"
         wip_on_top = sum(1 for _ in itertools.takewhile(lambda c: c[1].startswith(WIP_SUBJECT), commits))
         for i, (sha, _) in enumerate(commits):
             if policy == "all" or (policy == "committed" and i >= wip_on_top) or (remote and self.is_ancestor(sha, remote)):
                 return sha
         return None
 
-    def push_kept(self, slug, commits):
+    def push_kept(self, slug, commits, wip=True):
         """Pushes the kept branch up to what `pushable` allows. Returns the commit pushed, or None."""
-        sha = self.pushable(commits)
+        sha = self.pushable(commits, wip=wip)
         if not sha:
             return None
         return None if self.push(f"{sha}:refs/heads/{slug}", self.repo) else sha
@@ -2664,6 +2814,14 @@ class Driver:
             raise failed
         return refs
 
+    def branch_at_main(self, slug, reuse, earlier):
+        """The worktree of a claimed task whose earlier attempt left nothing to resume: on the task's branch at main, as its
+        worker makes none. Returns what the worker is told."""
+        main, final = f"{REMOTE}/{self.default_branch()}", (earlier or {}).get("final") or {}
+        self.put_on_branch(slug, self.vcs.rev_parse(main), reuse)
+        lines = [f"An earlier attempt left nothing on its branch: the worktree is on branch {slug} at {main}."]
+        return lines + ([f"That attempt ended ({final['state']}): {final['reason']}"] if final else [])
+
     def fresh_on(self, slug, point, claimed):
         """The task's worktree for a `--fresh` start: on the branch at main for a claimed task, whose worker doesn't make
         one; else detached, with no branch, as a first pick's. Returns the archive refs of what it leaves behind."""
@@ -2800,7 +2958,7 @@ class Driver:
 
     def finalize(self, slug, state, reason, keep_worktree=False, keep_merge=False):
         t = self.run["tasks"][slug]
-        if (t["queued"] or t.get("merging")) and state in ("user", "dropped") and not keep_merge:
+        if (t["queued"] or t.get("merging")) and state in ("user", "dropped", "stopped") and not keep_merge:
             # Nothing watches it from here on, so a commit pushed later would land unreviewed. `queued` alone: the merge
             # may have been asked by a driver that died before saving it.
             self.withdraw_merge(t["pr"])
@@ -2899,10 +3057,7 @@ class Driver:
                 if not forced:
                     self.vcs.worktree_add(wt, f"{REMOTE}/{self.default_branch()}")
                 else:  # claimed, so its worker makes no branch
-                    self.put_on_branch(slug, self.vcs.rev_parse(f"{REMOTE}/{self.default_branch()}"), bool(point and point["reuse"]))
-                    resume = [f"An earlier attempt left nothing on its branch: the worktree is on branch {slug} at {REMOTE}/{self.default_branch()}."]
-                    final = (earlier or {}).get("final") or {}
-                    resume += [f"That attempt ended ({final['state']}): {final['reason']}"] if final else []
+                    resume = self.branch_at_main(slug, bool(point and point["reuse"]), earlier)
             except VcsError as e:
                 self.skip(slug, f"its worktree {wt} couldn't be created: {e.detail}")
                 return True
@@ -3201,14 +3356,7 @@ class Driver:
         movable = [s for s, t in self.tasks() if not t["held"]]
         if self.stopping():
             for slug in movable:
-                t = self.run["tasks"][slug]
-                if t.get("merging"):
-                    # Its head is pushed, and the host may delete the branch once merged: pushing it again would bring it back.
-                    self.finalize(slug, "user", f"the run stopped while the host merges PR #{t['pr']}", keep_merge=True)
-                    continue
-                reason = "the run stopped before this task's next step"
-                self.finalize(slug, "user", reason, keep_worktree=True)
-                self.keep_work(slug, t, reason)
+                self.leave_for_next_run(slug, self.run["tasks"][slug])
             return self.end("stopped")
         if self.last_refresh is None:
             return False  # a merge just made more ready, which only the next refresh sees
@@ -3269,7 +3417,7 @@ class Driver:
                 elif t and t["held"]:
                     reasons.append(f"prerequisite {p} is held on question {t['held']}")
                 elif t and t["final"] and t["final"]["state"] != "taken":
-                    words = {"user": "is left to you", "dropped": "was dropped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
+                    words = {"user": "is left to you", "dropped": "was dropped", "stopped": "was stopped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
                     reasons.append(f"prerequisite {p} {words} in this run")
                 elif pre["state"] == "in-progress":
                     reasons.append(f"prerequisite {p} {self.held_outside(p, pre, ending=ending)['text']}")
@@ -3436,7 +3584,21 @@ def run_having(runs, slug, but=None):
     while it is going. A run started again keeps a PR it left in `left` until it takes it on. A run that gave the task up
     as taken by another doesn't count: its state may be saved after the one that took it. `runs`: `Store.sibling_runs`'."""
     newest = newest_record(runs, slug, but)
-    return newest if newest and not newest[2].get("final") else None
+    return newest if newest and not is_let_go(newest[2]) else None
+
+
+def is_stopped(t):
+    """Whether a run's record of a task is of one its stop left in flight, for any run over it to take on."""
+    return (t.get("final") or {}).get("state") == "stopped"
+
+
+def is_let_go(t):
+    return bool(t.get("final")) and not is_stopped(t)
+
+
+def stopped_before_pr(found):
+    """Whether `found` (`run_having`'s) is a task its run's stop left before its PR was opened: it goes on from its branch."""
+    return bool(found) and is_stopped(found[2]) and not found[2].get("pr")
 
 
 def newest_record(runs, slug, but=None):
@@ -3448,11 +3610,12 @@ def newest_record(runs, slug, but=None):
         t = (state.get("tasks") or {}).get(slug)
         if not t and slug in (state.get("take_on") or []):
             t = (state.get("left") or {}).get(slug)
+        has = bool(t)
         if not t:
-            t = (state.get("earlier") or {}).get(slug)  # let go by the run's earlier start, as its state had it before the restart
+            t = (state.get("earlier") or {}).get(slug)  # not this start's: let go by the run's earlier one, or stopped and someone's since
         if not t or (t.get("final") or {}).get("state") == "taken":
             continue
-        going = is_going(state) and not t.get("final")
+        going = has and is_going(state) and not is_let_go(t)  # a run still stopping has its tasks: it may have a merge to withdraw
         found.append(((had_since(t), going, i), (name, state, t, going)))
     return max(found, key=lambda f: f[0])[1] if found else None
 
@@ -3512,7 +3675,8 @@ def claim_run(claimed):
 
 
 NO_STATE = "no state on this machine"
-FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "dropped it", "taken": "gave it up to another run"}
+FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "dropped it", "taken": "gave it up to another run",
+               "stopped": "left it for the next run"}
 
 
 def claim_verdict(runs, slug, holder):
@@ -3571,14 +3735,14 @@ def orphan_hint(runs, slug, orphan, lock=None):
                 "its `--force` takes it back, once the user agrees to that")
     if final == "user" and pr:
         return f"yours to merge, or {back}"
-    if final:
+    if is_let_go(t):
         return back if pr else release
     if going:
-        return None if pr or q else release
+        return None if pr or q or final else release
     if state and not state.get("finished"):
         return f"run {name or '(unnamed)'} still has it: {resume_hint(runs, name, state)}"
-    if state and pr:
-        return (f"`sdd orchestrate start --detach {slug}` takes PR #{pr} on{f' once question {q} is answered' if q else ''}, "
+    if state and (pr or (final and not t.get("pr"))):
+        return (f"`sdd orchestrate start --detach {slug}` takes {f'PR #{pr}' if pr else 'it'} on{f' once question {q} is answered' if q else ''}, "
                 f"and so does `sdd orchestrate add {slug}` in a run that is going")
     return back if pr else release
 
@@ -3590,7 +3754,7 @@ def left_unfinished(state, named=()):
     run's again (`Driver.start` checks its claim and lock)."""
     tasks, earlier = state.get("tasks") or {}, state.get("left") or {}
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
-    left.update({s: t for s, t in tasks.items() if not t.get("final")})
+    left.update({s: t for s, t in tasks.items() if not is_let_go(t)})
     gone = {**(state.get("earlier") or {}), **tasks}
     left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") == "user"})
     return left
