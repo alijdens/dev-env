@@ -677,6 +677,8 @@ class Driver:
             if not self.vcs.is_dir(self.orch):
                 raise
             self.unreachable(e)
+        # `tick` reaps even when its refresh fails: agents are judged against main as last fetched, never against nothing.
+        self.load_data()
         # Another run's fresh worker leaves its worktree just as unused, and may outlive that run's driver.
         if picking and not self.run_elsewhere(picking) and not any(self.agent_running(state, picking) for _, state in self.runs()):
             self.remove_unused_worktree(picking)
@@ -3278,12 +3280,11 @@ class Driver:
         if self.run.get("withdrawals"):  # nothing would retry them after the run
             return self.moving()
         self.run["blocked"] = None
-        if self.list:  # empty when a resumed run stops before it could read main
-            # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The
-            # PRs it waited to take on are in it too.
-            with contextlib.suppress(Error):
-                self.run["never_started"] = self.unstarted((self.run["allowed"] or []) + [s for s in self.run.get("take_on", [])
-                                                                                        if s not in self.run["targets"]], ending=True)
+        # For the report and the end's ping. A run with targets has no list: the report says what holds each target. The
+        # PRs it waited to take on are in it too.
+        with contextlib.suppress(Error):
+            self.run["never_started"] = self.unstarted((self.run["allowed"] or []) + [s for s in self.run.get("take_on", [])
+                                                                                    if s not in self.run["targets"]], ending=True)
         self.run["finished"] = {"at": self.clock(), "how": how}
         escalations = []
         with contextlib.suppress(Error):
