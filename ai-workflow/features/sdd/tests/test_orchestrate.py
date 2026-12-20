@@ -5436,6 +5436,14 @@ def step(world, d, seconds=0):
     assert not d.tick(), "the run ended"
 
 
+def step_until(world, d, done, ticks=20):
+    for _ in range(ticks):
+        if done():
+            return
+        step(world, d, so.REFRESH_SECONDS + 1)
+    raise AssertionError(f"not there after {ticks} passes; agents so far: {world.runner.roles()}")
+
+
 def test_the_usage_limit_makes_the_run_wait_for_its_reset_and_go_on_with_the_same_steps_one_first(world, monkeypatch, capsys):
     world.plan(("a",), ("b",), ("c",))
     reset = world.clock.t + 1800
@@ -5559,8 +5567,7 @@ def test_a_triage_the_limit_cut_short_runs_again_and_the_failed_merge_waits_for_
     with monkeypatch.context() as m:
         m.setattr(world.host, "pr_state", pr_state)
         world.host.wait = True
-        while world.runner.roles().count("triage") < 2:
-            step(world, d, so.REFRESH_SECONDS + 1)
+        step_until(world, d, lambda: world.runner.roles().count("triage") == 2)
         step(world, d, so.REFRESH_SECONDS + 1)
         assert len(asked) == 1 and world.final(d) == {"a": None}
     first, again = [c for c in world.runner.calls if c.role == "triage"]
@@ -5581,8 +5588,7 @@ def test_a_step_that_fails_while_the_limit_holds_gets_its_triage_once_it_is_over
 
     world.runner.behaviours.update(worker=worker, triage=lambda call: "retry=transient")
     d = world.driver(concurrency=2)
-    while world.requested() != [1]:
-        step(world, d, so.REFRESH_SECONDS + 1)
+    step_until(world, d, lambda: world.requested() == [1])
     with monkeypatch.context() as m:
         m.setattr(world.host, "pr_state", lambda pr: "no idea")
         world.ends(d.run["tasks"]["b"]["agent"], on_limit())
