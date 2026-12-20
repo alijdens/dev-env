@@ -1,33 +1,72 @@
 import base64
 import hashlib
+import io
 import json
+import multiprocessing
 import os
 import random
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-SECRETS = Path(__file__).resolve().parent.parent / "bin" / "secrets"
+FEATURE = Path(__file__).resolve().parent.parent
+SECRETS = FEATURE / "bin" / "secrets"
+sys.path.insert(0, str(FEATURE / "lib"))
+
+import secrets_cli  # noqa: E402
+from secrets_cli.config import load_config  # noqa: E402
+
+
+def minimal_env(tmp_path, env):
+    """So the developer's own variables and config never leak into a test."""
+    return {"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **(env or {})}
+
+
+def within(timeout, call):
+    """What `call` returns, from a fork: a signal or a thread can't interrupt a long regex search or read, killing can."""
+    fork = multiprocessing.get_context("fork")
+    receiver, sender = fork.Pipe(duplex=False)
+    child = fork.Process(target=lambda: sender.send(call()))
+    child.start()
+    sender.close()  # leaves the child's end as the only one, so a child that dies ends the wait
+    try:
+        assert receiver.poll(timeout), f"took over {timeout}s"
+        return receiver.recv()
+    finally:
+        child.kill()
+        child.join()
 
 
 @pytest.fixture
-def run(tmp_path):
+def run(tmp_path, monkeypatch):
+    """Runs `secrets` through its library; what only the executable shows is TestEntrypoint's."""
     def _run(*args, env=None, stdin="", cwd=None, timeout=None):
-        # A minimal environment, so the developer's own variables and config never leak into a test.
-        full_env = {"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **(env or {})}
-        return subprocess.run(
-            [sys.executable, str(SECRETS), *args],
-            input=stdin,
-            capture_output=True,
-            text=True,
-            env=full_env,
-            cwd=cwd or tmp_path,
-            timeout=timeout,
-        )
+        if timeout is not None:
+            return within(timeout, lambda: _run(*args, env=env, stdin=stdin, cwd=cwd))
+        raw = {"stdin": io.BytesIO(stdin.encode()), "stdout": io.BytesIO(), "stderr": io.BytesIO()}
+        streams = {name: io.TextIOWrapper(data, encoding="utf-8", write_through=True) for name, data in raw.items()}
+        load_config.cache_clear()
+        with monkeypatch.context() as patch, mock.patch.dict(os.environ, minimal_env(tmp_path, env), clear=True):
+            patch.chdir(cwd or tmp_path)
+            for name, stream in streams.items():
+                patch.setattr(sys, name, stream)
+            code = secrets_cli.main(list(args))
+        return subprocess.CompletedProcess(args, code, raw["stdout"].getvalue().decode(), raw["stderr"].getvalue().decode())
 
     return _run
+
+
+@pytest.fixture
+def execute(tmp_path):
+    def _execute(*args, env=None, stdin=""):
+        return subprocess.run(
+            [sys.executable, str(SECRETS), *args], input=stdin, capture_output=True, text=True, env=minimal_env(tmp_path, env), cwd=tmp_path, timeout=30,
+        )
+
+    return _execute
 
 
 def write(tmp_path, name, text):
@@ -50,6 +89,27 @@ def sections(out):
         elif line and current is not None:
             current.append(line)
     return result
+
+
+class TestEntrypoint:
+    def test_help(self, execute):
+        r = execute("--help")
+        assert (r.returncode, r.stderr) == (0, "") and r.stdout.startswith("usage: secrets ")
+
+    def test_redact_reads_a_real_stdin(self, execute, tmp_path):
+        write(tmp_path, ".env", "API_TOKEN=tok-abcdefghij\n")
+        r = execute("redact", stdin="ünïcode ✓ tok-abcdefghij\n")
+        assert (r.returncode, r.stdout, r.stderr) == (0, "ünïcode ✓ [REDACTED:API_TOKEN]\n", "")
+
+    def test_an_invalid_config_exits_1(self, execute, tmp_path):
+        r = execute("redact", env=config(tmp_path, "{not json"), stdin="text")
+        assert (r.returncode, r.stdout) == (1, "") and r.stderr.startswith("secrets: can't read config")
+
+
+def test_a_usage_error_is_returned_not_raised(run):
+    for args in ((), ("nope",), ("has",), ("list", "--nope")):
+        r = run(*args)
+        assert r.returncode == 2 and r.stdout == "" and r.stderr.startswith("usage: secrets ")
 
 
 class TestHelp:

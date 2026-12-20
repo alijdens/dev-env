@@ -4,6 +4,7 @@ feature and adds a `demo` one with every part, so the tests don't depend on whic
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -231,6 +232,26 @@ def test_bytecode_caches_are_not_rendered_and_do_not_clash(setup):
     rendered = wf / ".rendered"
     assert (rendered / "bin/demo").is_file() and (rendered / "lib/demo_pkg/__init__.py").is_file()
     assert not [*rendered.glob("bin/**/__pycache__"), *rendered.glob("lib/**/__pycache__")]
+
+
+def test_the_installed_secrets_runs_the_library_installed_with_it_whatever_pythonpath_says(setup):
+    wf, home, env = setup
+    install(wf, env, "claude")
+    rendered, checkout = wf / ".rendered", wf / "features/core"
+    (checkout / "lib/secrets_cli/__init__.py").write_text("def main(argv):\n    print('checkout')\n    return 0\n")
+    link = home / "secrets"
+    link.symlink_to(rendered / "bin/secrets")
+
+    other = {**env, "PYTHONPATH": str(checkout / "lib")}
+    for script in (rendered / "bin/secrets", link):
+        assert sh(script, "has", "--env", "PYTHONPATH", cwd=home, env=other) == "PYTHONPATH: set in env\n"
+    assert sh(checkout / "bin/secrets", cwd=home, env={**env, "PYTHONPATH": str(rendered / "lib")}) == "checkout\n"
+
+    # With lib/ ahead of the standard library, as the entrypoint puts it.
+    code = "import secrets, secrets_cli; print(secrets.__file__, secrets_cli.__file__, sep='\\n')"
+    stdlib, package = sh(sys.executable, "-c", code, cwd=home, env={**env, "PYTHONPATH": str(rendered / "lib")}).splitlines()
+    assert Path(stdlib).parent == Path(os.__file__).parent
+    assert Path(package).resolve() == (rendered / "lib/secrets_cli/__init__.py").resolve()
 
 
 # MIGRATION(feature-dirs): remove with the migration code in install.sh.

@@ -1,0 +1,2 @@
+class SecretsError(Exception):
+    pass
