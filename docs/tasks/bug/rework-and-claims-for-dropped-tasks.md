@@ -16,9 +16,9 @@ Found on 2026-12-14 in turnos: PR #2684 (`confirmation-names-conflict-dismiss`) 
 ## Acceptance criteria
 
 - `rework <slug> -m ...` on a PR whose last round is unanswered goes through: the user's findings join that round's findings for the next fix worker (as inbox findings), or, if that can't be made consistent with the round bookkeeping, `rework` says that `sdd orchestrate add <slug>` resumes it. The drop reason reaches the next fix worker as an inbox line.
-- `claims` names, for each orphaned or dropped task, a command that takes it on in its state (with `dropped-task-retaken-without-release`, `add <slug>`), and `orchestrating.md` "Finding orphaned claims" and "Sending a PR back" agree with the code.
+- `claims` names, for each orphaned or dropped task, a command that takes it on in its state, and for a dropped one with no PR `add <slug>`, saying that it prints what taking it back would override and that `--force` does it once the user agrees (`dropped-task-retaken-without-release`); `claims` doesn't print the `--force` command itself. `orchestrating.md` "Finding orphaned claims" and "Sending a PR back" agree with the code.
 - The bug text of `held-pr-dropped-on-transient-error` says `rework` refuses a dropped task as "in flight"; the check (around line 2620) has excluded tasks with `final` since 2026-11-28 (`16e76c3e`). Check which is right and correct that task's text if it is stale.
-- Tests: `rework` on a dropped PR with an unanswered round is taken on (or points to `add`); `claims` prints a command that works for a dropped task with no PR.
+- Tests: `rework` on a dropped PR with an unanswered round is taken on (or points to `add`); `claims` names, for a dropped task with no PR, the `add` that leads to taking it back, and not a `start --detach` or an `add` that just refuses it.
 
 ## Notes
 
