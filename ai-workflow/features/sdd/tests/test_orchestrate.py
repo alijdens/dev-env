@@ -5219,7 +5219,8 @@ def takes_back(world, seen):
         slug = call.prompt.split("Task ", 1)[1].split(",", 1)[0]
         seen.update(branch=vcs(call.cwd).symbolic_ref("HEAD"), head=sha(call.cwd), prompt=call.prompt)
         vcs(call.cwd).fetch("origin")
-        world.backend.merge(vcs(call.cwd), "refs/remotes/origin/main", "Merge origin/main")
+        if not vcs(call.cwd).merge_base_is_ancestor("refs/remotes/origin/main", "HEAD"):
+            world.backend.merge(vcs(call.cwd), "refs/remotes/origin/main", "Merge origin/main")
         return world.push_pr(call)
     return worker
 
