@@ -484,7 +484,14 @@ class Driver:
         forced, lines, refused = {}, [], []
         for slug in slugs:
             info = self.list.get(slug)
-            if not info or info["state"] != "in-progress":
+            if not info:
+                continue
+            if choice:
+                why = self.choice_refusal(slug, choice)
+                if why:
+                    refused.append(f"{slug}: {why}")
+                    continue
+            if info["state"] != "in-progress":
                 continue
             dropped = self.dropped_record(slug)
             if not dropped:
@@ -497,8 +504,6 @@ class Driver:
                     refused.append(f"{slug}: --fresh and --from apply to a task not started, or one a run dropped that has no open PR")
                 continue
             if self.pr_find(slug):
-                if choice:
-                    refused.append(f"{slug}: it has an open PR, which --fresh and --from don't apply to")
                 continue
             name, record = dropped
             claimed = self.claim_now(slug)
@@ -522,6 +527,18 @@ class Driver:
                         f"\nwith --force: `{command} --force`; a session shows the user the above and asks before it runs that.\n"
                         f"or re-plan first: {alternative}")
         return forced, lines
+
+    def choice_refusal(self, slug, choice):
+        """Why `--fresh` or `--from` can't apply to the task, whatever its state on main; None when it can."""
+        t = ((self.run or {}).get("tasks") or {}).get(slug)
+        if t and not t["final"]:
+            return "this run is working on it, so --fresh and --from don't apply"
+        if self.pr_find(slug):
+            return "it has an open PR, which --fresh and --from don't apply to"
+        if choice.get("from"):
+            local = self.vcs.rev_parse(f"refs/heads/{slug}", check=False)
+            return self.chosen_point(slug, choice, local, self.remote_head(slug), False)[1]
+        return None
 
     @staticmethod
     def point_key(point):
@@ -852,7 +869,7 @@ class Driver:
         task = self.new_task(slug, wt)
         if old:
             task["earlier"] = old.get("earlier", []) + ([old["final"]] if old["final"] else [])
-        task.update(pr=pr,seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
+        task.update(pr=pr, seen_in_progress=True, owner_ref=self.owner_ref(slug), report=old["report"] if old else [], taken_at=self.clock())
         if old:
             # Held on a question, dropped or left to the user: the wait since then was on the user, and the task goes on from where it was.
             since = old.get("held_since") or (old["final"] or {}).get("at")
@@ -1185,9 +1202,18 @@ class Driver:
         if self.stopping():
             self.notice(f"not added, the run is stopping: {', '.join(slugs)}")
             return
-        added, refused, waiting = [], [], []
+        added, refused, waiting, rechosen = [], [], [], []
         for slug in slugs:
             why = self.not_addable(slug)
+            # In the run and not started: the add only says where it starts.
+            if why and chosen and slug in chosen and slug not in self.run["tasks"] and self.list.get(slug, {}).get("state") in ("todo", "tech-debt", "bug"):
+                self.run.setdefault("chosen", {})[slug] = chosen[slug]
+                rechosen.append(slug)
+                continue
+            if why and forced and slug in forced and slug in self.run.get("forced", {}):
+                self.run["forced"][slug] = forced[slug]  # still waiting for a slot: the newer confirmation stands
+                rechosen.append(slug)
+                continue
             if why:
                 refused.append(f"{slug} {why}")
                 continue
@@ -1217,6 +1243,8 @@ class Driver:
             added.append(slug)
         kind = (" as targets" if len(added) > 1 else " as a target") if self.run["targets"] else ""
         lines = [f"added {', '.join(added)}{kind}"] if added else []
+        if rechosen:
+            lines.append(f"the start you chose is set for {', '.join(rechosen)}")
         if waiting:
             lines.append(f"waiting: {'; '.join(waiting)}")
         if refused:
@@ -1356,7 +1384,7 @@ class Driver:
                 del obstructed[slug]  # no longer the user's to clear: the pick skips it
                 continue
             try:
-                why = self.resume_point(slug, act=False)[1]
+                why = self.resume_point(slug, act=False, choice=self.run.get("chosen", {}).get(slug))[1]
             except errors.Unreachable:
                 raise
             except FAILED as e:
@@ -2687,9 +2715,14 @@ class Driver:
         wt, old = self.worktree(slug), self.run["tasks"].get(slug)
         choice = forced["choice"] if forced else self.run.get("chosen", {}).get(slug)
         fresh = bool(choice) and bool(choice.get("fresh"))
-        # An earlier attempt of another run here, when this run has none.
-        earlier = old or (newest_record(self.runs(), slug, self.name) or (None, None, None))[2]
+        # An earlier attempt of another run here, or of this run's earlier start, when this run has none.
+        earlier = old or (newest_record(self.every_run(), slug) or (None, None, None))[2]
         try:
+            prs = self.pr_find(slug) if choice else []
+            if prs:  # the chosen start would delete or leave behind the PR's branch
+                self.skip(slug, f"it has an open PR (#{', #'.join(prs)}), which --fresh and --from don't apply to: close it for the run "
+                          "to start the task as you chose", blocking=True)
+                return True
             try:
                 point, why = self.resume_point(slug, choice=choice)
             except errors.Unreachable:

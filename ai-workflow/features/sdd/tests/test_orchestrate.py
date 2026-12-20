@@ -5378,6 +5378,119 @@ def test_an_ended_run_started_again_leaves_out_what_it_dropped_and_names_the_add
     assert "it takes --force" in refusal(world, monkeypatch, "c")
 
 
+@pytest.mark.parametrize("command", ["add", "start"])
+def test_a_force_after_the_run_was_started_again_resumes_with_what_the_earlier_start_recorded(world, monkeypatch, command):
+    d = dropped_claimed(world)
+    d.store.update_control(lambda c: c.update(stop=True))
+    assert d.tick()
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    start_detached(world, monkeypatch, "--run", "r", *(["c", "--force"] if command == "start" else []))
+    d = world.make_driver(RUN_R)
+    d.resume()
+    if command == "add":
+        orchestrate_add(world, monkeypatch, "c", "--force")
+    world.clock.t += 1
+    d.tick()
+    assert "That attempt ended (dropped): worker stopped: needs re-planning" in seen["prompt"]
+    assert [e["state"] for e in d.run["tasks"]["c"]["earlier"]] == ["dropped"]
+
+
+@pytest.mark.parametrize("flag", [["--fresh"], ["--from", "remote"]])
+def test_fresh_and_from_never_touch_the_branch_of_an_open_pr(world, monkeypatch, flag):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    world.host.found["c"] = [7]
+    with pytest.raises(SystemExit, match="c: it has an open PR"):
+        start_detached(world, monkeypatch, "c", "--run", "r", *flag)
+
+    del world.host.found["c"]
+    start_detached(world, monkeypatch, "c", "--run", "r", *flag)
+    world.host.found["c"] = [7]  # opened between the command and the pick
+    d = world.make_driver(RUN_R)
+    d.resume()
+    d.tick()
+    assert any(t.startswith("c: skipped, it has an open PR (#7)") for t in texts(d))
+    assert remote_ref(world, "refs/heads/c") == head and world.runner.roles() == []
+
+
+def test_an_add_sets_the_start_of_a_task_in_the_run_that_waits_on_diverged_heads(world, monkeypatch):
+    world.plan(("c",))
+    pushed_branch(world, "c", "pushed")
+    vcs(world.repo).branch_force("c", "refs/remotes/origin/main")
+    wt = str(world.repo) + "-local"
+    vcs(world.repo).worktree_add(wt, branch="c")
+    commit_aside(wt, "local")
+    local = sha(wt)
+    vcs(world.repo).worktree_remove(wt, force=True)
+    seen = {}
+    world.runner.behaviours["worker"] = lambda call: seen.update(head=sha(call.cwd)) or "RUNNING"
+    d = world.driver(RUN_R, slugs=["c"])
+    world.until_blocked(d)
+    assert "c" in d.run["obstructed"]
+
+    orchestrate_add(world, monkeypatch, "c", "--from", "local")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert seen["head"] == local and "the start you chose is set for c" in texts(d)
+
+
+@pytest.mark.parametrize("command", ["add", "start"])
+def test_a_from_that_names_nothing_to_resume_fails_the_command(world, monkeypatch, command):
+    world.plan(("c",), ("x",))
+    world.driver(RUN_R, slugs=["x"])
+    with pytest.raises(SystemExit, match="c: --from nope has no commits main lacks to resume"):
+        if command == "add":
+            orchestrate_add(world, monkeypatch, "c", "--from", "nope")
+        else:
+            start_detached(world, monkeypatch, "c", "--run", "other", "--from", "nope")
+
+
+def test_a_from_that_stops_naming_anything_is_told_once(world, monkeypatch):
+    world.plan(("c",))
+    head = pushed_branch(world, "c", "earlier work")
+    vcs(world.repo).fetch("origin")
+    vcs(world.repo).branch_force("c-dropped", head)
+    start_detached(world, monkeypatch, "c", "--run", "r", "--from", "c-dropped")
+    vcs(world.repo).branch_delete("c-dropped")
+    d = world.make_driver(RUN_R)
+    d.resume()
+    for _ in range(4):
+        d.tick()
+        world.clock.t += so.REFRESH_SECONDS + 1
+    assert len([t for t in texts(d) if t.startswith("c: waits for you: --from c-dropped")]) == 1
+
+
+def test_fresh_on_a_task_the_run_is_working_on_fails_the_command(world, monkeypatch):
+    world.plan(("c",))
+    world.runner.behaviours["worker"] = world.runs_on
+    world.driver(RUN_R, slugs=["c"]).tick()
+    with pytest.raises(SystemExit, match="c: this run is working on it"):
+        orchestrate_add(world, monkeypatch, "c", "--fresh")
+
+
+@pytest.mark.parametrize("flag", [["--fresh"], ["--from", "local"]])
+def test_start_with_fresh_or_from_and_no_task_named_fails(world, monkeypatch, flag):
+    world.plan(("c",))
+    with pytest.raises(SystemExit, match="name the tasks or targets"):
+        start_detached(world, monkeypatch, *flag)
+
+
+def test_a_newer_force_replaces_one_still_waiting_for_a_slot(world, monkeypatch):
+    d = dropped_claimed(world, plan=(("c",), ("x",)))
+    world.runner.behaviours["worker"] = world.runs_on
+    orchestrate_add(world, monkeypatch, "x")
+    world.clock.t += 1
+    d.tick()
+    orchestrate_add(world, monkeypatch, "c", "--force")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    orchestrate_add(world, monkeypatch, "c", "--force", "--fresh")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert d.run["forced"]["c"]["choice"] == {"fresh": True}
+
+
 def test_a_task_dropped_before_its_claim_is_taken_again_once_its_file_changes_on_main(world):
     world.plan(("a",))
     world.runner.behaviours["worker"] = [lambda call: "Done!", lambda call: "Done!", world.open_pr]

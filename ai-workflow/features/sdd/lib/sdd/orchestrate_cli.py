@@ -301,6 +301,8 @@ def cmd_start(args):
     repo, runs = repo_and_runs()
     choice = chosen_start(args)
     given = list(dict.fromkeys(args.slugs + args.target))
+    if choice and not given:
+        raise Error("--fresh and --from apply to the tasks named with them: name the tasks or targets")
     name = new_run_name(runs, args)
     created = name not in {n for n, _ in runs.entries()}
     store = runs.store(name)
@@ -750,7 +752,7 @@ def add_take_back_flags(parser):
 
 
 def main():
-    p =argparse.ArgumentParser(prog="sdd orchestrate", description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(prog="sdd orchestrate", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
 
     run_help = "the run (default: the only one going, else the last one)"
