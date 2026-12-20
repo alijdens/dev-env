@@ -65,8 +65,9 @@ class SimRunner:
         slug = named.group(1) if named else os.path.basename(cwd)
         stalled = self.sim.chaos and self.sim.rng.random() < 0.07
         self.running[pid] = types.SimpleNamespace(pid=pid, role=role, slug=slug, prompt=prompt, cwd=cwd, log=log, stalled=stalled,
-                                                  session=session or resume)
+                                                  session=session or resume, started=self.sim.clock.t)
         self.sim.log(f"start {role} {slug} pid={pid}{' (will stall)' if stalled else ''}")
+        self.sim.check_start(pid)
         log_path = re.search(r"its output is in (\S+\.log)", prompt)
         if role == "triage" and log_path:  # what failed, for the trace
             store = self.sim.backend.store(os.path.dirname(os.path.dirname(log_path[1])))
@@ -88,9 +89,14 @@ class SimRunner:
         if agent:
             self.sim.log(f"driver stops {agent.role} pid={pid}")
             self.sim.bad(agent.slug, "stopped by the driver")
+            if pid == self.sim.trying and agent.stalled:
+                self.sim.wait_until, self.sim.trying = None, None
 
     def result(self, log):
         return so.final_result(self.sim.backend.read_log(log))
+
+    def usage_limit(self, log):
+        return so.usage_limit(self.sim.backend.read_log(log))
 
 
 class VcsProxy:
@@ -171,6 +177,8 @@ class SimHarness:
         self.chaos, self.countdown, self.spurious = True, None, None
         self.fails, self.odd, self.moved, self.pushed, self.ci, self.other_claims, self.unreachables = {}, set(), set(), set(), set(), set(), {}
         self.hand_merged, self.released = set(), set()
+        self.limit_until, self.resets_at = 0, None  # the account's usage limit: agents that end before it lifts end on it
+        self.wait_until, self.trying = None, None  # until when the run may start no agent, then the one agent that tries the limit
         self.requested = {}  # PR -> the head the driver asked to merge
         self.tasks = {}  # slug -> what was planned
         self.runner = SimRunner(self)
@@ -281,7 +289,7 @@ class SimHarness:
         events = [(30, self.tick), (22, self.end_an_agent), (8, self.advance_clock), (3, self.commit_on_main), (3, self.conflict_on_main),
                   (4, self.push_to_a_pr), (2, self.merge_by_hand), (3, self.fail_ci), (3, self.pass_ci), (3, self.land_queued),
                   (5, self.answer), (3, self.release), (1, self.release_in_flight), (3, self.other_session), (4, self.outage),
-                  (5, self.restore), (5, self.arm_crash), (2, self.arm_odd_reply)]
+                  (5, self.restore), (5, self.arm_crash), (2, self.arm_odd_reply), (2, self.usage_limit)]
         event = self.rng.choices([e for _, e in events], [w for w, _ in events])[0]
         if event == self.tick:
             self.log("tick")
@@ -299,6 +307,14 @@ class SimHarness:
 
     def arm_odd_reply(self):
         self.spurious = self.rng.choice(("pr_state", "comment_list", "pr_merge"))
+
+    def usage_limit(self):
+        if self.wait_until is not None:
+            return
+        self.limit_until = self.clock.t + self.rng.choice((300, 1800, 3 * 3600))
+        # A reset is on time, unknown, or late.
+        self.resets_at = self.rng.choice((self.limit_until, None, self.clock.t + 60))
+        self.log(f"usage limit for {self.limit_until - self.clock.t:.0f}s")
 
     def outage(self):
         attempts = self.rng.choice((1, 2, 3, -1))
@@ -455,12 +471,41 @@ class SimHarness:
         if not ready:
             return
         agent = self.rng.choice(ready)
+        limited = self.clock.t < self.limit_until
         with self.calm_world():
-            report = self.act(agent)
-        self.log(f"{agent.role} {agent.slug} ends: {report.splitlines()[0] if report else 'nothing'}")
-        if report:
+            report = self.cut_short(agent) if limited else self.act(agent)
+        self.log(f"{agent.role} {agent.slug} ends{' on the usage limit' if limited else ''}: {report.splitlines()[0] if report else 'nothing'}")
+        if limited:
+            self.backend.append_log(agent.log, scenarios.log_lines(scenarios.on_limit(self.resets_at, said=report)))
+            reset = self.resets_at if self.resets_at and self.resets_at > agent.started else float("inf")
+            self.wait_until, self.trying = min(reset, self.clock.t + so.USAGE_LIMIT_RETRY_SECONDS), None
+        elif report:
             self.backend.append_log(agent.log, json.dumps({"type": "result", "result": report}) + "\n")
+        if not limited and agent.pid == self.trying:
+            self.wait_until, self.trying = None, None
         del self.runner.running[agent.pid]
+
+    def cut_short(self, agent):
+        """What an agent the usage limit ends had done: nothing, part of its work, or its step, reported or not."""
+        done = self.rng.choice(("nothing", "part", "step", "reported"))
+        if done == "part" and agent.role in ("worker", "fix"):
+            self.work(agent.cwd, agent.slug, push=False)
+        if done in ("step", "reported") and agent.role != "triage":
+            chaos, self.chaos = self.chaos, False  # its step done well: what else an agent may do has its own outcomes
+            try:
+                report = self.act(agent)
+            finally:
+                self.chaos = chaos
+            return report if done == "reported" else None
+        return None
+
+    def check_start(self, pid):
+        """Invariant 6: while the usage limit holds no agent starts, and then one at a time until one gets through it."""
+        if self.wait_until is None:
+            return
+        check(self.clock.t >= self.wait_until, f"an agent started {self.wait_until - self.clock.t:.0f}s before the usage limit is to be tried")
+        check(self.trying not in self.runner.running, "an agent started while another tries the usage limit")
+        self.trying = pid
 
     def act(self, agent):
         rng, slug, role = self.rng, agent.slug, agent.role
@@ -691,7 +736,7 @@ class SimHarness:
 
     def settle_down(self):
         """Faults stop, agents succeed, the user answers: the run must end, or block on what is left to them."""
-        self.chaos, self.countdown, self.spurious = False, None, None
+        self.chaos, self.countdown, self.spurious, self.limit_until = False, None, None, 0
         self.restore()
         for agent in self.runner.running.values():
             agent.stalled = False

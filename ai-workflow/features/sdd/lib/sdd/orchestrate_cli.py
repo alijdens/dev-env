@@ -21,7 +21,8 @@ from .ops.review import pr_markers, review_round
 from .ops.settings import PUSH_DROPPED, config, host_config
 from .orchestrate import (DEFAULT_MODELS, FINDINGS_REF, MERGE_POLICIES, OWNER_REFS, REPLAN_LIMIT, REWORK_REFS, RUN_NAME_RE, WAIT_DRIVER_GONE,
                           WAIT_ENDED, WAIT_NEEDS_YOU, ClaudeRunner, Driver, Notifier, alive, claim_run, claim_verdict, describe_holder,
-                          earlier_starts, every_task, free_name, left_by_ended_run, left_unfinished, let_go, orphan_hint, report, resume_hint, watch)
+                          duration, earlier_starts, every_task, free_name, left_by_ended_run, left_unfinished, let_go, local_time, orphan_hint, report,
+                          resume_hint, watch)
 from .ports import HOSTS, FileRuns, GitVcs, VcsError
 from .project import REMOTE, Project, RevProject
 
@@ -116,7 +117,8 @@ function drawGraph(el, g) {
 async function load() {
   let s; try { s = await (await fetch("/status.json")).json(); } catch { return; }
   if (!s.settings) { document.getElementById("head").textContent = "no run yet"; return; }
-  const st = s.finished ? "finished (" + s.finished.how + ")" : s.stopping ? "stopping" : "running";
+  const st = s.finished ? "finished (" + s.finished.how + ")" : s.stopping ? "stopping" : s.usage_limit && !s.blocked ? "waiting on the usage limit, " +
+    (s.usage_limit.trying ? "trying it again with " + s.usage_limit.trying : "until " + when(s.usage_limit.try_at)) : "running";
   const targets = Object.entries(s.targets || {}).map(([t, i]) => t + (i.reached ? " ✓" : i.paused ? " (paused)" : i.outside ? " (outside the run)" : "")).join(", ");
   const cmd = text => esc(text).replace(/`([^`]*)`/g, "<code>$1</code>");
   // A target paused before pauses carried their reason has `paused: true`.
@@ -428,6 +430,11 @@ def print_status(store, as_json):
         print(f"  blocked for {round((status['at'] - blocked['since']) / 60)} min, waiting on:")
         for slug, reasons in blocked["holds"].items():
             print(f"    {slug}: {'; '.join(reasons)}")
+    limit = status.get("usage_limit")
+    if limit and not blocked and not status["finished"]:
+        until = (f"one agent is trying it again ({limit['trying']})" if limit["trying"] else
+                 f"starts no agent until {local_time(limit['try_at'])}")
+        print(f"  waiting on the usage limit for {duration(status['at'] - limit['since'])} ({limit['message']}): {until}")
     for q in status["queue"][:10]:
         print(f"  next: {q['slug']}\t{q['waits']}")
     for d in status["done"]:

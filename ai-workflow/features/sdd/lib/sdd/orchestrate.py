@@ -69,6 +69,7 @@ FIRST_KEY = {"worker": ("pr", "stopped", "taken", "unreachable"), "review": ("re
              "judge": ("decision",), "triage": ("retry", "drop", "user")}
 NETWORK_RE = errors.NETWORK_RE  # what git and gh print when the network failed, not the request
 PUSHING_ROLES = ("worker", "fix", "final-fix")
+USAGE_LIMIT_RETRY_SECONDS = 60 * 60  # the account's usage limit is tried again this often: the user may raise it, and a reset may be late
 UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
 PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A finding that comes in the prompt\"), and add source=prompt to the decisions marker:"
 ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
@@ -266,17 +267,58 @@ class ClaudeRunner:
             return final_result(f.read())
         return None
 
+    @staticmethod
+    def usage_limit(log):
+        """The account's usage limit a stream-json log ended on: {message, resets_at (epoch seconds, or None)}; None when the
+        session ended any other way."""
+        with contextlib.suppress(FileNotFoundError), open(log) as f:
+            return usage_limit(f.read())
+        return None
 
-def final_result(stream):
-    """As `ClaudeRunner.result`, of the log's text."""
-    text = None
+
+def events(stream):
+    """The events of a stream-json log's text."""
     # Not `splitlines`: it also splits on U+2028 and others that JSON leaves unescaped inside a string.
     for line in (stream or "").split("\n"):
         with contextlib.suppress(ValueError):
             event = json.loads(line)
-            if isinstance(event, dict) and event.get("type") == "result":
-                text = event.get("result")
-    return text
+            if isinstance(event, dict):
+                yield event
+
+
+def on_usage_limit(event):
+    """Whether a `result` event is of a session the usage limit ended. Its `subtype` is `success` all the same."""
+    return bool(event.get("is_error")) and event.get("api_error") == "usage_limit_reached"
+
+
+def final_result(stream):
+    """As `ClaudeRunner.result`, of the log's text. One that ended on the usage limit has the limit's message there: the
+    agent's is then its last one with a report, if it gave one before a background task woke it into the limit."""
+    text, reported, limited = None, None, False
+    for event in events(stream):
+        said = []
+        if event.get("type") == "result":
+            text, limited = event.get("result"), on_usage_limit(event)
+            said = [text]
+        elif event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
+            content = (event.get("message") or {}).get("content")
+            said = [block.get("text") for block in content or [] if isinstance(block, dict) and block.get("type") == "text"]
+        reported = next((m for m in said if parse_report(m)), reported)
+    return reported if limited else text
+
+
+def usage_limit(stream):
+    """As `ClaudeRunner.usage_limit`, of the log's text."""
+    final, resets_at = {}, None
+    for event in events(stream):
+        if event.get("type") == "result":
+            final = event
+        elif event.get("type") == "rate_limit_event":
+            info = event.get("rate_limit_info") or {}
+            if info.get("status") == "rejected":
+                at = info.get("resetsAt")
+                resets_at = at if isinstance(at, (int, float)) else None
+    return {"message": final.get("result") or "usage limit reached", "resets_at": resets_at} if on_usage_limit(final) else None
 
 
 class Notifier:
@@ -702,7 +744,7 @@ class Driver:
                 if agent.get("step") not in (None, "reap"):  # a failed `reap` has no agent left to fail again on
                     del t["attempts"][f"triage:{agent['step']}"]  # no triage ran: the step, failing again, gets one
                 else:
-                    t["redo"] = redo_of(agent)
+                    self.keep_step(t, agent)
 
     def agent_running(self, state, slug):
         """Whether the agent `state`, a run's, has on record for the task still runs, its driver gone or not."""
@@ -867,7 +909,7 @@ class Driver:
         q = self.waits_on(slug, left)
         if q:
             return "waits", f"on question {q}: its PR is taken on once it's answered"
-        if self.stopping() or len(self.in_flight()) >= self.settings["concurrency"]:
+        if self.stopping() or not self.free_slot():
             return "waits", "for a free slot"
         held = left[2].get("held") if left else None
         # An answer the stopped run had already isn't news: sent again, it would start a fix round ahead of the PR's own next step.
@@ -1329,17 +1371,18 @@ class Driver:
                 self.unreachable(e)
         for slug, t in list(self.tasks()):
             self.guard(slug, self.reap, slug, t)
+        self.tell_usage_limit()
         for pr in list(self.run.get("withdrawals", [])):
             self.withdraw_merge(pr)
         for slug, t in list(self.tasks()):
-            if t.get("merging"):
+            if t.get("merging") and not self.in_triage(t):
                 self.guard(slug, self.check_merge, slug, t)
         if not self.stopping() and not self.run.get("unreachable"):
             for slug, t in list(self.tasks()):
                 if not t["agent"] and slug not in control.get("paused", []):
                     self.guard(slug, self.advance, slug, t)
             for slug, t in list(self.tasks()):
-                if t["queued"] and not t.get("merging"):
+                if t["queued"] and not t.get("merging") and not self.in_triage(t):
                     self.guard(slug, self.request_merge, slug, t)
             self.fill_slots()
         self.write_status()
@@ -1798,10 +1841,17 @@ class Driver:
 
     # --- agents ------------------------------------------------------------------------------
 
-    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None, step=None):
+    def dispatch(self, slug, role, prompt, cwd, model=None, resume=None, rnd=None, carried=None, prompt_only=None, step=None,
+                 cut_short=False):
         """`prompt_only` is the branch's head when the round has only findings that came in the prompt: what a
-        `noop=` report is checked against. `step` is the failed step a triage looks at."""
+        `noop=` report is checked against. `step` is the failed step a triage looks at. `cut_short`: the usage limit ended
+        the step's last agent. While that limit holds nothing starts, and the next pass finds the step again."""
         t = self.run["tasks"][slug]
+        if self.usage_limit_holds():
+            self.hand_back(t, {"carried": carried})
+            if role == "triage":  # found again only by the step failing again, which would drop the task
+                self.keep_step(t, {"role": role, "prompt": prompt, "cwd": cwd, "model": model, "round": rnd, "step": step})
+            return
         session = resume or str(uuid.uuid4())
         key = f"{role}:{rnd}" if rnd is not None else role
         nth = t["attempts"].get(key, 0) + t["attempts"].get(f"unreachable:{key}", 0) + 1
@@ -1811,10 +1861,11 @@ class Driver:
         # Decided at every start, a step run again included, so these lines aren't part of the prompt a redo repeats.
         probe_base = self.probe_base(slug, t) if role == "review" else None
         failed = t.get("failed", {}).get(key)
-        lines = (self.second_attempt(t, role, failed) if failed else "") + ("\nprobes=in-place" if probe_base else "")
+        lines = (self.second_attempt(t, role, failed, cut_short) if failed or cut_short else "") + ("\nprobes=in-place" if probe_base else "")
         t["agent"] = {"role": role, "round": rnd, "key": key, "model": model, "session": session, "pid": None, "log": log, "prompt": prompt,
                       "cwd": cwd, "resume": resume, "started": self.clock(), "last_change": self.clock(), "signature": self.signature(t, log),
-                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only, "step": step}
+                      "probe_base": probe_base, "carried": carried or {}, "prompt_only": prompt_only, "step": step,
+                      "cut_short": cut_short, "limit_try": bool(self.run.get("usage_limit"))}
         t.setdefault("agents", []).append({"role": role, "round": rnd, "model": model, "session": session, "resumed": bool(resume), "log": log,
                                            "started": self.clock(), "ended": None})
         # On record before the process starts: a driver dying in between finds it by its session (`recover_agents`)
@@ -1823,9 +1874,10 @@ class Driver:
         t["agent"]["pid"] = self.runner.start(prompt + lines, cwd, log, model=model, session=None if resume else session, resume=resume)
         self.save()
 
-    def second_attempt(self, t, role, failed):
-        """The line that tells a step's second agent why the first one ended and, where the step writes there, what it left in the worktree."""
-        line = f"\nThis is the 2nd attempt at this step: the first one {failed}."
+    def second_attempt(self, t, role, failed, cut_short=False):
+        """The line that tells a step's next agent why the earlier one ended and, where the step writes there, what it left in the worktree."""
+        line = "\n" + " ".join([f"This is the 2nd attempt at this step: the first one {failed}."] * bool(failed) +
+                               ["The agent before you on this step was cut short by the account's usage limit, not by a failure of the step."] * cut_short)
         if role not in ("worker", "fix", "final-fix"):
             return line
         base = f"{REMOTE}/{self.default_branch()}"
@@ -1911,10 +1963,19 @@ class Driver:
             if why:
                 self.runner.stop(agent["pid"])
                 self.agent_ended(slug, t)
+                self.usage_limit_over(agent)
                 self.failed_attempt(slug, t, agent, f"stalled: {why}")
             return
         self.agent_ended(slug, t)
         report = parse_report(self.runner.result(agent["log"]))
+        limit = self.runner.usage_limit(agent["log"])
+        if limit:
+            self.hit_usage_limit(agent, limit)
+            if not did_its_step(agent["role"], report):
+                self.keep_step(t, {**agent, "cut_short": True})
+                return
+        else:
+            self.usage_limit_over(agent)
         keys = {k for k, _ in report}
         if not keys & set(FIRST_KEY[agent["role"]]):
             self.failed_attempt(slug, t, agent, "ended without a usable report")
@@ -1936,10 +1997,52 @@ class Driver:
         if t["attempts"][key] > UNREACHABLE_REDOS:
             self.failed_attempt(slug, t, agent, f"stopped on the network {UNREACHABLE_REDOS} times, last: {why}")
             return
-        t["redo"] = redo_of(agent)
+        self.keep_step(t, agent)
         self.notice(f"{slug}: the {agent['role']} agent couldn't reach the remote ({why}): it runs again once the remote is back", slug=slug)
         self.unreachable(Unreachable([agent["role"]], why))
         self.last_refresh = None  # the next pass fetches, and so finds out whether it is back
+
+    def hit_usage_limit(self, agent, limit):
+        """The account's usage limit ended an agent: it would end any other, so the run starts none until a try gets through
+        (`usage_limit_holds`). It says nothing of the task, whose step runs again."""
+        now, held = self.clock(), self.run.get("usage_limit") or {"since": self.clock(), "told": False, "tried": 0}
+        tried, reset = max(held["tried"], agent["started"]), limit["resets_at"]
+        # A reset the last try started after is past, and the limit still there: it is late.
+        try_at = min(now + USAGE_LIMIT_RETRY_SECONDS, reset if reset and reset > tried else float("inf"))
+        self.run["usage_limit"] = {**held, "message": limit["message"], "tried": tried, "try_at": try_at}
+
+    def usage_limit_holds(self):
+        """Whether no agent may start: until the time of the next try, and then while the one agent that tries runs."""
+        limit = self.run.get("usage_limit")
+        return bool(limit) and (self.clock() < limit["try_at"] or self.trying_usage_limit() is not None)
+
+    def trying_usage_limit(self):
+        return next((slug for slug, t in self.tasks() if t["agent"] and t["agent"].get("limit_try")), None)
+
+    def usage_limit_over(self, agent):
+        """The end of `agent` by anything but the limit ends the wait, when it was the one trying it."""
+        limit = self.run.get("usage_limit")
+        if limit and agent.get("limit_try"):
+            self.run["usage_limit"] = None
+            self.notice(f"the usage limit is over after {duration(self.clock() - limit['since'])}: the run goes on")
+
+    def tell_usage_limit(self):
+        """One ping a wait, once every agent that ended was read, so it names all the tasks that wait."""
+        limit = self.run.get("usage_limit")
+        if not limit or limit["told"] or self.stopping():
+            return
+        limit["told"] = True
+        waiting = [slug for slug, t in self.tasks(active=True) if not t["agent"] and not t["queued"]]
+        running = [slug for slug, t in self.tasks() if t["agent"]]
+        when = "now" if limit["try_at"] <= self.clock() else f"at {local_time(limit['try_at'])}"
+        self.notice(f"the agents' account is at its usage limit ({limit['message']}): the run starts no agent, tries one again {when} and goes on by "
+                    "itself once the limit is over" + (f"; waiting: {', '.join(waiting)}" if waiting else "")
+                    + (f"; still running: {', '.join(running)}" if running else ""), blocking=True)
+
+    @staticmethod
+    def keep_step(t, agent):
+        """Keeps an agent's step for `advance` to run again. A triage's apart: the task may have a step of its own waiting."""
+        t["redo_triage" if agent["role"] == "triage" else "redo"] = redo_of(agent)
 
     @staticmethod
     def hand_back(t, agent):
@@ -2084,7 +2187,12 @@ class Driver:
 
     def advance(self, slug, t):
         # An agent still on the record has a report to reap first: one taken on with its PR (`unapplied`).
-        if t["held"] or t["queued"] or t["agent"]:
+        if t["held"] or t["agent"]:
+            return
+        if t.get("redo_triage"):  # ahead of the step that failed, a merge included
+            self.run_again(slug, t, "redo_triage")
+            return
+        if t["queued"]:
             return
         if t.get("holding"):
             self.hold(slug, t, t["holding"])
@@ -2110,10 +2218,7 @@ class Driver:
             t["owner_ref"] = self.owner_ref(slug)
             t.pop("owner_tried", None)
             t.pop("owner_blocked", None)
-        redo = t.pop("redo", None)
-        if redo:
-            self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"],
-                          carried=redo.get("carried"), prompt_only=redo.get("prompt_only"))
+        if t.get("redo") and self.run_again(slug, t):
             return
         cwd = t["worktree"]
         if not t["pr"]:
@@ -2177,6 +2282,27 @@ class Driver:
             self.approve(slug, t, r)
         elif nxt == "stop":
             self.hand_to_user(slug, f"{r['round']} rounds with findings still open")
+
+    @staticmethod
+    def in_triage(t):
+        """Whether a triage looks at the task's failed step, or waits to: the step doesn't run meanwhile."""
+        return bool(t.get("redo_triage")) or (t["agent"] or {}).get("role") == "triage"
+
+    def run_again(self, slug, t, kept="redo"):
+        """Starts the step `t[kept]` is of, unless the usage limit holds. False when the PR shows that step done (its agent was
+        cut short after posting its comment) or overtaken: the task then goes on from its PR."""
+        redo = t[kept]
+        if self.usage_limit_holds():
+            return True
+        if redo.get("cut_short") and redo["round"] is not None and not redo["prompt_only"]:
+            r = self.next_round(slug, t)
+            if (r["next"], r["round"]) != (redo["role"], redo["round"]):
+                self.hand_back(t, t.pop(kept))
+                return False
+        del t[kept]
+        self.dispatch(slug, redo["role"], redo["prompt"], redo["cwd"], model=redo["model"], resume=redo["resume"], rnd=redo["round"],
+                      carried=redo.get("carried"), prompt_only=redo.get("prompt_only"), step=redo.get("step"), cut_short=bool(redo.get("cut_short")))
+        return True
 
     def next_round(self, slug, t):
         """What `sdd round` says of the task's PR."""
@@ -2964,6 +3090,9 @@ class Driver:
             self.withdraw_merge(t["pr"])
             t["merging"] = None
         if t["agent"]:
+            limit = None if self.runner.alive(t["agent"]["pid"]) else self.runner.usage_limit(t["agent"]["log"])
+            if limit:  # ended unread: what it says of the account holds for the run's other tasks
+                self.hit_usage_limit(t["agent"], limit)
             self.runner.stop(t["agent"]["pid"])
             self.hand_back(t, t["agent"])
             self.agent_ended(slug, t)
@@ -2988,7 +3117,7 @@ class Driver:
 
     def fill_slots(self):
         self.take_on_waiting()
-        while len(self.in_flight()) < self.settings["concurrency"]:
+        while self.free_slot():
             slug = self.pick()
             if not slug:
                 return
@@ -3093,7 +3222,8 @@ class Driver:
         return True
 
     def free_slot(self):
-        return len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
+        return (len(self.in_flight()) < self.settings["concurrency"] and not self.run.get("unreachable")
+                and not self.usage_limit_holds())
 
     def resume_answered_holds(self, advance):
         """This run's own holds on a question now answered take the free slots before anything else the run takes on."""
@@ -3314,7 +3444,9 @@ class Driver:
         return {"run": self.name, "graph": self.graph(queue, flight, held, done), "ui": self.run.get("ui"), "at": self.clock(), "started": self.run["started"], "settings": self.settings, "pid": self.run["pid"], "finished": self.run["finished"],
                 "stopping": self.stopping(), "targets": self.run["targets"], "queue": queue, "in_flight": flight, "held": held, "done": done,
                 "conflicts": conflicts, "new_on_main": new_on_main, "add_new_on_main": add_new, "blocking_questions": blockers["blockers"], "raised_questions": self.raised_questions(),
-                "never_started": self.run.get("never_started") or {}, "blocked": self.run.get("blocked"), "notices": self.run["notices"][-50:]}
+                "never_started": self.run.get("never_started") or {}, "blocked": self.run.get("blocked"),
+                "usage_limit": self.run.get("usage_limit") and {**self.run["usage_limit"], "trying": self.trying_usage_limit()},
+                "notices": self.run["notices"][-50:]}
 
     def timing(self, t):
         """Seconds since the run picked the task up: its agents' by role, those it waited on the user (held, or left to them
@@ -3641,7 +3773,16 @@ def free_name(runs, stem):
 
 def redo_of(agent):
     """What `advance` starts an agent's step again from."""
-    return {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only")}
+    return {k: agent.get(k) for k in ("role", "prompt", "cwd", "model", "round", "resume", "carried", "prompt_only", "step", "cut_short")}
+
+
+def local_time(at):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
+
+
+def duration(seconds):
+    hours, minutes = divmod(round(seconds / 60), 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
 
 
 def alive(pid):
