@@ -424,10 +424,10 @@ COMMANDS = (
     CommandSpec("changes", ops.changes, (
         ArgSpec(("range",), "rev_range", help="A..B, or A for A..HEAD: e.g. <commit the checks ran on>..HEAD, or $(git merge-base origin/main HEAD)..origin/main"),
         ArgSpec(("--docs",), "docs", nargs="+", action="extend", metavar="PATHSPEC",
-                help="paths outside the data root that no check reads, as git pathspecs from the repo root (README.md '*/README.md'); "
+                help="paths outside the task data that no check reads,as git pathspecs from the repo root (README.md '*/README.md'); "
                      "never Markdown that code reads, such as a prompt or a template"),
     ), lambda c, out, err: write_lines(out, ["\n  ".join([c["kind"], *c["items"]])]),
-        help="what a range of commits changed, to tell which checks to run again: code (with the files), tasks (only the data root and --docs paths, "
+        help="what a range of commits changed, to tell which checks to run again: code (with the files), tasks (only the task data and --docs paths,"
              "but tasks left todo, tech-debt, bug or in-progress: finished, deleted or renamed) or docs"),
     CommandSpec("new", ops.new, (
         ArgSpec(("slug",), "slug"),

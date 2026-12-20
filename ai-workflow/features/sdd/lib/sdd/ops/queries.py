@@ -4,10 +4,10 @@ import os
 
 from ..errors import Error
 from ..ports import VcsError
-from ..project import (ADR, AGENT_FILES, CITE_MAX_BYTES, CITE_RE, GUIDANCE_RE, KINDS, Graph, LIVE_STATUSES, MARKER_RE, OPEN_STATES, PROJECT_DOCS, RULE,
-                       RULES_LISTED, STARTABLE, area_matches, consolidation_candidates, deferred, downstream, find_task, idea_state, idea_waiting,
-                       linked_records, not_ready, open_blockers, record_refs, split_sections, stale_question, task_specs, try_toplevel, unaccepted,
-                       unmet)
+from ..project import (ADR, AGENT_FILES, CITE_MAX_BYTES, CITE_RE, GUIDANCE_RE, KINDS, DataFiles, Graph, LIVE_STATUSES, MARKER_RE, OPEN_STATES,
+                       PROJECT_DOCS, RULE, RULES_LISTED, STARTABLE, area_matches, consolidation_candidates, deferred, downstream, find_task, idea_state,
+                       idea_waiting, linked_records, not_ready, open_blockers, record_refs, split_sections, stale_question, task_specs, try_toplevel,
+                       unaccepted, unmet)
 from .common import REMOTE, default_branch, sync_with_main, text_at
 
 
@@ -237,9 +237,18 @@ def areas(proj):
     return dict(sorted(counts.items()))
 
 
+def data_excludes(rel):
+    """git pathspecs, from a repo's top, that leave out the task data of a data root at `rel`."""
+    if rel != ".":
+        return [f":(exclude){rel}"]
+    # The root is the whole repo, so only the data's own files: code may use the same directory names, such as `arch/`.
+    files = [doc[0] for doc in PROJECT_DOCS.values()] + [f"{d}/*{end}" for d in DataFiles.DIRS for end in (".md", ".gitkeep")]
+    return [f":(exclude){f}" for f in files]
+
+
 def citations(vcs, paths, skip=None):
     """(prefix, name, file, line) for each `adr: <name>` or `rule: <name>` in the text files under `paths`, leaving out
-    binaries, what git ignores, and `skip` (the data root, whose files mention records by design)."""
+    binaries, what git ignores, and the data under `skip` (the data root, whose files mention records by design)."""
     out = []
     for path in paths:
         if not vcs.exists(path):
@@ -257,7 +266,7 @@ def grep_citations(repo, top, skip):
     # large repos. The pattern is a coarse ERE that works on any platform's regex engine; CITE_RE filters exactly.
     spec = [os.path.relpath(top, repo.path)]
     if skip and not os.path.relpath(skip, repo.path).startswith(".."):
-        spec.append(f":(exclude){os.path.relpath(skip, repo.path)}")
+        spec += data_excludes(os.path.relpath(skip, repo.path))
     return [(os.path.join(repo.path, path), lineno, line)
             for path, lineno, line in repo.grep(r"(adr|rule):[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}-", *spec)]
 
@@ -431,7 +440,7 @@ def doc(proj, action, name=None, force=False):
 
 
 def open_slugs(repo, rev, rel):
-    files = repo.list_files(*(f"{rel}/tasks/{s}/" for s in OPEN_STATES), rev=rev)
+    files = repo.list_files(*(os.path.normpath(os.path.join(rel, "tasks", s)) + "/" for s in OPEN_STATES), rev=rev)
     return {os.path.basename(p)[:-3] for p in files if p.endswith(".md")}
 
 
@@ -445,7 +454,7 @@ def marker_at(repo, rev):
 
 def changes(proj, code_repo, rev_range, docs=()):
     """What a range of commits of `code_repo` changed, so a project can tell which of its checks to run again: `code` when
-    a file outside the data root and the `docs` paths changed, or the `sdd:` line that tells code where the data is;
+    a file outside the task data and the `docs` paths changed, or the `sdd:` line that tells code where the data is;
     `tasks` when only those changed but a task left the open states, for checks that read which tasks are open;
     `docs` otherwise. Markdown isn't docs by default: code may read it as a prompt or a template. {kind, items}."""
     old, _, new = rev_range.partition("..")
@@ -455,8 +464,8 @@ def changes(proj, code_repo, rev_range, docs=()):
     for rev in (old, new):
         code_repo.rev_parse(f"{rev}^{{commit}}")
     root, top = os.path.realpath(proj.root), os.path.realpath(code_repo.path)
-    rel = os.path.relpath(root, top) if root.startswith(top + os.sep) else None
-    excludes = [f":(exclude){p}" for p in ([rel] if rel else []) + list(docs)]
+    rel = os.path.relpath(root, top) if root == top or root.startswith(top + os.sep) else None
+    excludes = (data_excludes(rel) if rel else []) + [f":(exclude){p}" for p in docs]
     code = code_repo.diff_names(old, new, ".", *excludes, quoted=True)
     if marker_at(code_repo, old) != marker_at(code_repo, new):
         code.append("the `sdd:` line in " + " or ".join(AGENT_FILES))
