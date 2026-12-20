@@ -1745,6 +1745,8 @@ def test_a_driver_that_dies_once_its_pick_has_a_worktree_finds_the_task_after_a_
     again.resume()
     again.tick()
     assert [cwd for cwd in started if cwd] == [d.worktree("c")] and again.run["tasks"]["c"]["agent"]
+    # A worker that never started isn't a failed attempt.
+    assert not again.run["tasks"]["c"]["attempts"] and len(again.run["tasks"]["c"]["agents"]) == 1
     assert not any("waits for you" in p for p in world.pings.sent)
 
 
