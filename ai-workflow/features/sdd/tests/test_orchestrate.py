@@ -122,8 +122,32 @@ def role_of(prompt):
     raise AssertionError(f"unknown prompt: {prompt}")
 
 
+def ended(report):
+    """The final event of an agent that ends with `report`."""
+    return {"type": "result", "result": report}
+
+
+WEEKLY = "You've hit your weekly limit · resets 3am (America/Argentina/Buenos_Aires)"
+
+
+def on_limit(resets_at=None, said=None):
+    """The last events of an agent the account's usage limit ended, as Claude Code logged them on 2026-12-19; `said`: the
+    agent's last message before it."""
+    info = {"status": "rejected", "rateLimitType": "seven_day", **({"resetsAt": resets_at} if resets_at else {})}
+    return [*([{"type": "assistant", "message": {"content": [{"type": "text", "text": said}]}}] if said else []),
+            {"type": "rate_limit_event", "rate_limit_info": info},
+            {"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": WEEKLY}]}},
+            {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429, "api_error": "usage_limit_reached",
+             "terminal_reason": "api_error", "result": WEEKLY}]
+
+
+def log_lines(events):
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
 class Runner:
-    """Runs each agent's scripted behaviour at once; a behaviour returning None leaves no report. The logs are the
+    """Runs each agent's scripted behaviour at once; a behaviour returning None leaves no report, and one returning a list
+    ends its log with those events. The logs are the
     backend's, where the run's `Store` reads them."""
 
     def __init__(self, backend):
@@ -145,7 +169,7 @@ class Runner:
         if text == "RUNNING":
             self.running.add(pid)
         elif text is not None:
-            self.backend.append_log(log, json.dumps({"type": "system", "subtype": "init"}) + "\n" + json.dumps({"type": "result", "result": text}) + "\n")
+            self.backend.append_log(log, log_lines([{"type": "system", "subtype": "init"}, *(text if isinstance(text, list) else [ended(text)])]))
         return pid
 
     def find(self, session):
@@ -167,6 +191,9 @@ class Runner:
 
     def result(self, log):
         return so.final_result(self.backend.read_log(log))
+
+    def usage_limit(self, log):
+        return so.usage_limit(self.backend.read_log(log))
 
 
 def number(pr):
@@ -346,8 +373,8 @@ class World:
         branch_off_main(call.cwd, slug)
 
     def ends(self, agent, report):
-        """A running agent ends with `report` in its log."""
-        self.backend.append_log(agent["log"], json.dumps({"type": "result", "result": report}) + "\n")
+        """A running agent ends with `report` in its log, or with those events."""
+        self.backend.append_log(agent["log"], log_lines(report if isinstance(report, list) else [ended(report)]))
         self.runner.running.discard(agent["pid"])
 
     def runs_on(self, call):
@@ -5398,6 +5425,213 @@ def test_an_agent_that_keeps_stopping_on_the_network_while_fetches_work_counts_a
     assert world.runner.roles() == ["worker"] * (so.UNREACHABLE_REDOS + 2)
     assert world.final(d) == {"a": "dropped"}
     assert any(p.startswith("a: dropped: ") for p in world.pings.sent)  # its claim and branch wait on the user now
+
+
+def limit_pings(world):
+    return [p for p in world.pings.sent if "usage limit" in p]
+
+
+def step(world, d, seconds=0):
+    world.clock.t += seconds
+    assert not d.tick(), "the run ended"
+
+
+def test_the_usage_limit_makes_the_run_wait_for_its_reset_and_go_on_with_the_same_steps_one_first(world, monkeypatch, capsys):
+    world.plan(("a",), ("b",), ("c",))
+    reset = world.clock.t + 1800
+
+    def cut_short(call):
+        world.claim_and_branch(call)
+        commit_aside(call.cwd, "half of it")
+        (world.at(call.cwd) / "half.txt").write_text("x\n")
+        return on_limit(reset)
+
+    world.runner.behaviours["worker"] = [cut_short, lambda call: on_limit(reset), lambda call: "RUNNING", world.open_pr, world.open_pr]
+    d = world.driver(concurrency=2)
+    step(world, d)
+    step(world, d, 1)
+    when = so.local_time(reset)
+    assert limit_pings(world) == [f"the agents' account is at its usage limit ({WEEKLY}): the run starts no agent, tries one again at {when} and goes on "
+                                  "by itself once the limit is over; waiting: a, b"]
+    while world.clock.t + so.REFRESH_SECONDS + 1 < reset:
+        step(world, d, so.REFRESH_SECONDS + 1)
+    assert world.runner.roles() == ["worker"] * 2
+    status = d.store.read("status.json")
+    assert (status["usage_limit"]["try_at"], status["usage_limit"]["trying"], status["blocked"]) == (reset, None, None)
+    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "status"])
+    cli.print_status(d.store, False)
+    assert f"waiting on the usage limit for {round((world.clock.t - 1_000_001) / 60)} min ({WEEKLY}): starts no agent until {when}\n" in capsys.readouterr().out
+
+    world.clock.t = reset
+    step(world, d)
+    step(world, d, 60)
+    a, b, again = world.runner.calls
+    assert again.prompt == (f"{a.prompt}\nThe agent before you on this step was cut short by the account's usage limit, not by a failure of the step. "
+                            f"The worktree holds its work, to continue from: uncommitted files: 1, commits since origin/main: {sha(a.cwd)[:7]} half of it.")
+    assert again.cwd == a.cwd and d.store.read("status.json")["usage_limit"]["trying"] == "a"
+    (world.at(a.cwd) / "half.txt").unlink()
+    world.ends(d.run["tasks"]["a"]["agent"], world.push_pr(a))
+    step(world, d)
+    assert [c.role for c in world.runner.calls[3:]] == ["review", "worker"]
+    assert world.runner.calls[4].prompt.startswith(b.prompt) and world.runner.calls[4].cwd == b.cwd
+    assert "the usage limit is over after 31 min: the run goes on" in [n["text"] for n in d.run["notices"]]
+    world.drive(d)
+    assert world.final(d) == {"a": "merged", "b": "merged", "c": "merged"}
+    assert not any("worker" in t["attempts"] for t in d.run["tasks"].values())
+    assert len(limit_pings(world)) == 1 and d.store.read("status.json")["usage_limit"] is None
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["no reset time", "a reset that is late"])
+def test_a_limit_that_still_holds_is_tried_again_every_hour_however_often(world, late):
+    world.plan(("a",))
+    tries, started = so.ATTEMPTS + so.UNREACHABLE_REDOS + 2, []
+
+    def worker(call):
+        started.append(world.clock.t)
+        return on_limit(1_000_000 if late else None) if len(started) <= tries else world.open_pr(call)
+
+    world.runner.behaviours["worker"] = worker
+    d = world.driver()
+    world.drive(d, ticks=800, step=60)
+    assert world.final(d) == {"a": "merged"}
+    waits = [b - a for a, b in zip(started, started[1:])]
+    assert len(waits) == tries and all(so.USAGE_LIMIT_RETRY_SECONDS <= w <= so.USAGE_LIMIT_RETRY_SECONDS + 120 for w in waits)
+    assert len(limit_pings(world)) == 1 and len([n for n in d.run["notices"] if "usage limit" in n["text"]]) == 2
+
+
+def test_while_the_limit_holds_running_agents_and_merges_go_on_and_no_next_step_starts(world):
+    world.plan(("a",), ("b",), ("c",), ("d",))
+    world.host.wait = True
+    world.runner.behaviours["worker"] = lambda call: world.open_pr(call) if "Task a," in call.prompt else world.runs_on(call)
+    d = world.driver(concurrency=3)
+    for _ in range(3):
+        step(world, d, so.REFRESH_SECONDS + 1)
+    assert world.requested() == [1]
+    world.ends(d.run["tasks"]["b"]["agent"], on_limit())
+    step(world, d)
+    assert limit_pings(world)[0].endswith("; waiting: b; still running: c")
+    c = d.run["tasks"]["c"]["agent"]
+    world.ends(c, world.push_pr(next(call for call in world.runner.calls if call.session == c["session"])))
+    world.land(1)
+    started = len(world.runner.calls)
+    for _ in range(5):
+        step(world, d, so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "merged", "b": None, "c": None}  # d, next in line, isn't picked
+    assert len(world.runner.calls) == started and d.run["tasks"]["c"]["pr"] == 2 and d.run["usage_limit"]
+
+
+def test_a_fix_worker_the_limit_cut_short_runs_again_with_what_it_carried(world):
+    world.plan(("a",))
+    world.runner.behaviours.update(review=world.review("0/0/1/0", extra="\nhold=which key?"), fix=[lambda call: on_limit(), world.fix()])
+    d = world.driver()
+    world.drive(d, ticks=120)
+    first, again = [c for c in world.runner.calls if c.role == "fix"]
+    assert "hold=which key?" in first.prompt and again.prompt.startswith(first.prompt + "\nThe agent before you on this step was cut short")
+    assert world.final(d) == {"a": "merged"}
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_an_agent_that_did_its_step_before_the_limit_ended_it_has_done_it(world, reported):
+    world.plan(("a",))
+
+    def review(call):
+        report = world.review("0/0/1/0", extra="\nnote=seen")(call)
+        return on_limit(said=report if reported else None)
+
+    world.runner.behaviours.update(review=review, fix=world.fix())
+    d = world.driver()
+    world.drive(d, ticks=120)
+    assert world.runner.roles() == ["worker", "review", "fix", "rereview"]
+    assert ("note=seen" in d.run["tasks"]["a"]["report"]) == reported
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_triage_the_limit_cut_short_runs_again_and_the_failed_merge_waits_for_it(world, monkeypatch):
+    world.plan(("a",))
+    asked = []
+
+    def pr_state(pr):
+        asked.append(world.clock.t)
+        return "no idea"
+
+    world.runner.behaviours["triage"] = [lambda call: on_limit(), lambda call: "RUNNING"]
+    d = world.driver()
+    with monkeypatch.context() as m:
+        m.setattr(world.host, "pr_state", pr_state)
+        world.host.wait = True
+        while world.runner.roles().count("triage") < 2:
+            step(world, d, so.REFRESH_SECONDS + 1)
+        step(world, d, so.REFRESH_SECONDS + 1)
+        assert len(asked) == 1 and world.final(d) == {"a": None}
+    first, again = [c for c in world.runner.calls if c.role == "triage"]
+    assert again.prompt == first.prompt + "\nThe agent before you on this step was cut short by the account's usage limit, not by a failure of the step."
+    world.land(1)
+    world.ends(d.run["tasks"]["a"]["agent"], "retry=the host was confused")
+    world.drive(d)
+    assert world.final(d) == {"a": "merged"}
+
+
+def test_a_step_that_fails_while_the_limit_holds_gets_its_triage_once_it_is_over(world, monkeypatch):
+    world.plan(("a",), ("b",))
+    world.host.wait = True
+
+    def worker(call):
+        again = "Task b," in call.prompt and world.runner.roles().count("worker") > 2
+        return world.open_pr(call) if "Task a," in call.prompt else world.push_pr(call) if again else world.runs_on(call)
+
+    world.runner.behaviours.update(worker=worker, triage=lambda call: "retry=transient")
+    d = world.driver(concurrency=2)
+    while world.requested() != [1]:
+        step(world, d, so.REFRESH_SECONDS + 1)
+    with monkeypatch.context() as m:
+        m.setattr(world.host, "pr_state", lambda pr: "no idea")
+        world.ends(d.run["tasks"]["b"]["agent"], on_limit())
+        for _ in range(5):
+            step(world, d, so.REFRESH_SECONDS + 1)
+        assert d.run["tasks"]["a"]["redo_triage"]
+    assert sorted(world.runner.roles()) == ["review", "worker", "worker"] and world.final(d) == {"a": None, "b": None}
+    world.host.wait = False
+    world.land(1)
+    world.drive(d)
+    assert world.runner.roles().count("triage") == 1 and world.final(d) == {"a": "merged", "b": "merged"}
+
+
+@pytest.mark.parametrize("ended_while_down", [False, True])
+def test_a_driver_restarted_at_the_usage_limit_waits_for_its_reset(world, ended_while_down):
+    world.plan(("a",))
+    reset = world.clock.t + 1800
+    world.runner.behaviours["worker"] = [lambda call: "RUNNING", world.open_pr]
+    d = world.driver()
+    step(world, d)
+    if not ended_while_down:
+        world.ends(d.run["tasks"]["a"]["agent"], on_limit(reset))
+        step(world, d)
+    else:
+        world.ends(d.run["tasks"]["a"]["agent"], on_limit(reset))
+    again = world.make_driver()
+    again.resume()
+    while world.clock.t + so.REFRESH_SECONDS + 1 < reset:
+        step(world, again, so.REFRESH_SECONDS + 1)
+    assert world.runner.roles() == ["worker"] and len(limit_pings(world)) == 1
+    world.clock.t = reset
+    world.drive(again)
+    assert world.final(again) == {"a": "merged"} and len(limit_pings(world)) == 1
+
+
+@pytest.mark.parametrize("log, limit, report", [
+    (on_limit(1797746400), {"message": WEEKLY, "resets_at": 1797746400}, None),
+    (on_limit(said="review=12\nfindings=0/0/0/0"), {"message": WEEKLY, "resets_at": None}, "review=12\nfindings=0/0/0/0"),
+    ([*on_limit(1797746400), ended("pr=1")], None, "pr=1"),
+    ([ended(f"stopped={WEEKLY} (usage_limit_reached)")], None, f"stopped={WEEKLY} (usage_limit_reached)"),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 5}},
+      {**ended("API Error: overloaded"), "subtype": "success", "is_error": True, "api_error_status": 529, "api_error": "overloaded_error"}],
+     None, "API Error: overloaded"),
+], ids=["limit", "limit after the report", "limit, then a result", "a report that mentions a limit", "another API error"])
+def test_the_usage_limit_is_read_from_the_final_event_of_an_agents_log(tmp_path, log, limit, report):
+    path = tmp_path / "log"
+    path.write_text(log_lines(log))
+    assert so.ClaudeRunner.usage_limit(str(path)) == limit
+    assert so.ClaudeRunner.result(str(path)) == report
 
 
 def test_a_merge_request_the_network_cut_off_waits_for_the_remote_instead_of_going_to_the_user(world):
