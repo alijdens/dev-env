@@ -5629,6 +5629,7 @@ def test_the_limit_of_an_agent_whose_task_leaves_the_run_before_its_log_is_read_
     world.runner.behaviours["worker"] = world.runs_on
     d = world.driver(concurrency=2)
     step(world, d)
+    step(world, d, so.REFRESH_SECONDS + 1)  # sees the claims, so a release is news
     world.ends(d.run["tasks"]["a"]["agent"], on_limit())
     world.on_main(lambda p: (p / "docs/tasks/in-progress/a.md").rename(p / "docs/tasks/todo/a.md"), "release a")
     step(world, d, so.REFRESH_SECONDS + 1)
