@@ -1563,9 +1563,9 @@ def test_a_resume_no_run_here_recorded_finds_the_branchs_closed_pr_on_the_host(w
     (["closed", "closed"], "up", "Its PR #2 was closed without merging: open a new one; the old one keeps the reviews it had."),
     (["open", "closed"], "up", "Its PR #1 is still open on the branch: push to it and report it as pr=, without opening another."),
     (["merged"], "up", None),
-    (["closed"], "down", None),
+    (["closed"], "refuses", None),
 ])
-def test_the_pr_looked_up_for_a_resume_is_the_open_one_else_the_last_closed_and_none_without_the_host(world, prs, host, line):
+def test_the_pr_looked_up_for_a_resume_is_the_open_one_else_the_last_closed_and_none_if_refused(world, monkeypatch, prs, host, line):
     world.plan(("c",))
     head = pushed_branch(world, "c", "earlier work")
     for number in range(1, len(prs) + 1):
@@ -1573,10 +1573,28 @@ def test_the_pr_looked_up_for_a_resume_is_the_open_one_else_the_last_closed_and_
         world.fake.close(number)
     for number, state in enumerate(prs, 1):
         world.fake.prs[number]["state"] = state
-    if host == "down":
-        world.fake.outage("pr_find")
+    if host == "refuses":
+        def refuse(*args):
+            raise Error("no such option")
+        monkeypatch.setattr(world.fake, "pr_find", refuse)
     lines = world.driver().resume_lines("c", head, "refs/sdd/attempts/c/1", None)
     assert [x for x in lines if "PR #" in x] == ([line] if line else [])
+
+
+def test_a_resume_whose_pr_lookup_finds_the_host_out_of_reach_is_picked_once_it_is_back(world):
+    world.plan(("c",))
+    pushed_branch(world, "c", "remote work")
+    world.fake.pr_create("main", "c", "C", "")
+    world.fake.close(1)
+    seen = {}
+    world.runner.behaviours["worker"] = [resumes(world, seen)]
+    world.fake.outage("pr_find")
+    d = world.driver()
+    d.tick()
+    assert not world.runner.calls
+    world.fake.restore()
+    world.drive(d)
+    assert CLOSED_PR_1 in seen["prompt"].splitlines()
 
 
 def test_a_task_whose_local_and_pushed_branches_diverged_waits_for_the_user(world):

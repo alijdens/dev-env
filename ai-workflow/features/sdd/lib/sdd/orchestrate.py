@@ -375,8 +375,14 @@ class Driver:
 
     def branch_pr(self, slug):
         """The PR an earlier attempt left on the task's branch, for one no run record here names: the open one, else the
-        last closed without merging. None when there is none or the host can't say."""
-        prs = quietly(lambda: self.pr_find(slug) or self.pr_find(slug, "unmerged"), default=[], failing=Error)
+        last closed without merging. None when there is none or the host refuses to list them; one out of reach raises, so
+        the pick is tried again."""
+        try:
+            prs = self.pr_find(slug) or self.pr_find(slug, "unmerged")
+        except errors.Unreachable:
+            raise
+        except Error:
+            return None
         return max(map(int, prs), default=None)
 
     def project(self):
