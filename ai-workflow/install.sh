@@ -86,6 +86,15 @@ if [[ "$refresh" == 1 && ( "$has_features_arg" == 1 || ${#tool_args[@]} -gt 0 ) 
   exit 1
 fi
 
+# One install at a time: they share the rendered copy, the tool links and the rc files, and the git
+# hooks start them concurrently. The lock is on fd 9, so it lasts until this process exits (flock(1)
+# would do, but macOS lacks it).
+if [[ "$list" == 0 ]]; then
+  mkdir -p "$(dirname "$RENDERED_DIR")"
+  exec 9>"$RENDERED_DIR.lock"
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+fi
+
 installed_features=()
 if [[ -f "$RENDERED_FEATURES" ]]; then
   while IFS= read -r name; do
@@ -193,7 +202,7 @@ RENDER_NEW="$RENDERED_DIR.new"
 RENDER_OLD="$RENDERED_DIR.old"
 
 render() {
-  local new="$RENDER_NEW" old="$RENDER_OLD" tmp file docs_dir feature src snippet
+  local new="$RENDER_NEW" old="$RENDER_OLD" link_tmp="$RENDERED_DIR.link" slot tmp file docs_dir feature src snippet
   # Escape sed's replacement specials, so a path with `#`, `&` or `\` renders verbatim.
   docs_dir="$(printf '%s' "$RENDERED_DOCS_DIR" | sed 's/[&#\\]/\\&/g')"
   rm -rf "$new" "$old"
@@ -249,10 +258,24 @@ render() {
   } > "$new/env.sh"
   printf '%s\n' ${features[@]+"${features[@]}"} > "$new/features"
   # Build the whole tree first and swap it in, so a session starting mid-render never sees a
-  # half-copied skills dir.
-  if [[ -d "$RENDERED_DIR" ]]; then mv "$RENDERED_DIR" "$old"; fi
-  mv "$new" "$RENDERED_DIR"
+  # half-copied skills dir. $RENDERED_DIR is a symlink to one of two slots, because renaming a
+  # symlink over another is atomic and replacing a directory isn't. Two fixed slots, not a dir per
+  # render: processes that resolved the link (sdd does) keep a path that goes on existing.
+  slot="$RENDERED_DIR.a"
+  if [[ "$(readlink "$RENDERED_DIR" || true)" == *.a ]]; then slot="$RENDERED_DIR.b"; fi
+  if [[ -d "$slot" ]]; then mv "$slot" "$old"; fi
+  mv "$new" "$slot"
   trap - EXIT
+  rm -rf "$link_tmp"
+  ln -s "$(basename "$slot")" "$link_tmp"
+  # MIGRATION(rendered-symlink): earlier versions rendered into a real directory, which a symlink
+  # can't be renamed over. Remove once every install has run this version.
+  if [[ -d "$RENDERED_DIR" && ! -L "$RENDERED_DIR" ]]; then
+    rm -rf "$old"
+    mv "$RENDERED_DIR" "$old"
+  fi
+  # Python because `mv` moves into a link to a directory, and only GNU's has -T to prevent it.
+  python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$link_tmp" "$RENDERED_DIR"
   rm -rf "$old"
 }
 
