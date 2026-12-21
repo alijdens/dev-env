@@ -1285,12 +1285,12 @@ class Driver:
     def check_claims(self):
         """A task this run works on with no PR yet that another run here took since (`free_left_claim`, while this run's
         driver wasn't running) is that run's now: it ends here as taken, its worktree left to that run, as `check_locks` does
-        for a PR. Before a PR, no lock says so, only that run's record of the task from after this pick (`picked_at`: a task
-        this run takes again keeps the `started` of its first pick)."""
+        for a PR. Before a PR, no lock says so, only that run's pick of the task being after this one (`picked_at`: a task
+        a run takes again keeps the `started` of its first pick)."""
         runs = self.runs()
         for slug, t in list(self.tasks()):
             other = None if t["pr"] else newest_record(runs, slug, self.name)
-            if other and had_since(other[2]) > t.get("picked_at", had_since(t)):
+            if other and other[2].get("picked_at", had_since(other[2])) > t.get("picked_at", had_since(t)):
                 who = f"run {other[0]}" if other[0] else "an unnamed run"
                 self.finalize(slug, "taken", f"{who} took it on while this run's driver wasn't running", keep_worktree=True)
                 self.notice(f"{slug}: {t['final']['reason']}", slug=slug)

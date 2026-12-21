@@ -1705,8 +1705,8 @@ def test_a_worker_stopped_with_its_claim_pr_open_leaves_the_task_to_the_next_run
     assert f"c: the claim PR run r on {so.socket.gethostname()} left unmerged is closed: the run claims the task anew" in texts(d)
 
 
-@pytest.mark.parametrize("two_merged", [False, True])
-def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_run_resumed_gives_the_task_up(world, two_merged):
+@pytest.mark.parametrize("two_merged, two_dropped_it_before", [(False, False), (True, False), (False, True)])
+def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_run_resumed_gives_the_task_up(world, two_merged, two_dropped_it_before):
     world.plan(("c",))
     host = so.socket.gethostname()
 
@@ -1716,22 +1716,30 @@ def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_
         return "RUNNING"
 
     world.runner.behaviours["worker"] = [claims_unmerged, world.open_pr if two_merged else lambda call: "RUNNING"]
+    if two_dropped_it_before:
+        world.runner.behaviours["worker"][:0] = [lambda call: "Done!", lambda call: "Done!"]
+        two = world.until_blocked(world.driver("two", budget={"tasks": 1}))
+        assert two.run["tasks"]["c"]["final"]["state"] == "dropped"
     one = world.driver("one", slugs=["c"])
     one.tick()
     world.runner.running.discard(one.run["tasks"]["c"]["agent"]["pid"])
     one.run["pid"] = one.run["tasks"]["c"]["agent"]["pid"] = None  # its driver and its agent died
     one.save()
     world.clock.t += 1
-    two = world.driver("two", slugs=["c"])
+    if two_dropped_it_before:
+        add(two, "c")
+    else:
+        two = world.driver("two", slugs=["c"])
     two.tick()
-    assert world.runner.roles() == ["worker", "worker"] and not remote_ref(world, "refs/heads/claim/c")
+    workers = 4 if two_dropped_it_before else 2
+    assert world.runner.roles() == ["worker"] * workers and not remote_ref(world, "refs/heads/claim/c")
     if two_merged:
         world.drive(two)
         assert world.final(two) == {"c": "merged"}
     again = world.make_driver("one")
     again.resume()
     again.tick()
-    assert again.run["tasks"]["c"]["final"]["state"] == "taken" and world.runner.roles().count("worker") == 2
+    assert again.run["tasks"]["c"]["final"]["state"] == "taken" and world.runner.roles().count("worker") == workers
     assert "c: run two took it on while this run's driver wasn't running" in texts(again)
     assert two_merged or world.at(two.run["tasks"]["c"]["worktree"]).is_dir() and two.run["tasks"]["c"]["agent"]["pid"] in world.runner.running
 
