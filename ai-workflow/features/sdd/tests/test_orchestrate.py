@@ -1732,6 +1732,28 @@ def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_
     assert world.at(two.run["tasks"]["c"]["worktree"]).is_dir() and two.run["tasks"]["c"]["agent"]["pid"] in world.runner.running
 
 
+def test_a_run_that_takes_again_a_task_whose_claim_pr_a_stopped_run_left_keeps_it(world):
+    world.plan(("c",))
+
+    def claims_unmerged(call):
+        claim_pr_open(world, "c", run=f"{so.socket.gethostname()}:two")
+        branch_off_main(call.cwd, "c")
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = [lambda call: "Done!", lambda call: "Done!", claims_unmerged, lambda call: "RUNNING"]
+    one = world.until_blocked(world.driver("one", budget={"tasks": 1}))
+    assert one.run["tasks"]["c"]["final"]["state"] == "dropped"
+    two = world.driver("two", slugs=["c"])
+    two.tick()
+    stop(world, two, now=True)
+    add(one, "c")
+    one.tick()
+    assert world.runner.roles() == ["worker"] * 4 and not remote_ref(world, "refs/heads/claim/c")
+    world.clock.t += so.REFRESH_SECONDS + 1
+    one.tick()
+    assert one.run["tasks"]["c"]["final"] is None and one.run["tasks"]["c"]["agent"]["pid"] in world.runner.running
+
+
 @pytest.mark.parametrize("holder", ["a run going here", "a run on another machine", "a run with no state here", "a session"])
 def test_a_claim_pr_of_a_run_that_may_still_have_the_task_or_of_a_session_is_left_alone(world, holder):
     world.plan(("c",), ("x",))
