@@ -5,6 +5,7 @@ after: []
 arch: [2026-11-28-a-deterministic-driver-runs-orchestration, 2026-12-17-ports-and-dst-for-sdd-testing]
 rules: []
 spec: [sdd-orchestrate]
+claimed: 2026-12-21T14:29:11-03:00 axel.lijdens@gmail.com 4cb7ff run=axel-Precision-5570:all-3
 ---
 
 ## Goal
