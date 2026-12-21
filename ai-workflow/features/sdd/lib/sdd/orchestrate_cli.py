@@ -290,7 +290,7 @@ def chosen_start(args):
         return {"fresh": True}
     if not args.from_ref:
         return None
-    if args.from_ref not in ("local", "remote") and len(set(args.slugs)) != 1:
+    if args.from_ref not in ("local", "remote") and len({*args.slugs, *(getattr(args, "target", None) or [])}) != 1:
         raise Error(f"--from {args.from_ref} is one task's: give that task alone")
     return {"from": args.from_ref}
 

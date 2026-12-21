@@ -17,7 +17,6 @@ SECRETS = FEATURE / "bin" / "secrets"
 sys.path.insert(0, str(FEATURE / "lib"))
 
 import secrets_cli  # noqa: E402
-from secrets_cli.config import load_config  # noqa: E402
 
 
 def minimal_env(tmp_path, env):
@@ -48,7 +47,6 @@ def run(tmp_path, monkeypatch):
             return within(timeout, lambda: _run(*args, env=env, stdin=stdin, cwd=cwd))
         raw = {"stdin": io.BytesIO(stdin.encode()), "stdout": io.BytesIO(), "stderr": io.BytesIO()}
         streams = {name: io.TextIOWrapper(data, encoding="utf-8", write_through=True) for name, data in raw.items()}
-        load_config.cache_clear()
         with monkeypatch.context() as patch, mock.patch.dict(os.environ, minimal_env(tmp_path, env), clear=True):
             patch.chdir(cwd or tmp_path)
             for name, stream in streams.items():
