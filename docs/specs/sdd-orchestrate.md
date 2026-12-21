@@ -33,9 +33,9 @@ Why: run `all-4` ended with two PRs held on questions; once both were answered, 
 
 ## A claim names its run
 
-A claim a run's worker makes names that run, and the lock of a PR names the run that took it on, so a task in progress on main can be traced to the run that has it, and an orphaned claim told from one a live run works on. What is said of that run is only what this machine can know from its state here: a run with no state here, or on another machine, isn't called ended. The report decides nothing: who takes a task on is still its lock's and its claim's. For each orphaned one it names a command that takes it on as it stands, never one that would refuse it.
+A claim a run's worker makes names that run, and the lock of a PR names the run that took it on, so a task in progress on main can be traced to the run that has it, and an orphaned claim told from one a live run works on. What is said of that run is only what this machine can know from its state here: a run with no state here, or on another machine, isn't called ended. A claim PR not merged yet whose claim names a run here that is gone holds the task for nobody: the next run over the task closes it and claims the task anew. One of a run going, of a run with no state here or on another machine, or of a session is left alone. The report decides nothing: who takes a task on is still its lock's and its claim's. For each orphaned one it names a command that takes it on as it stands, never one that would refuse it.
 
-Why: after a restart on 2026-12-09, three tasks were "in progress outside any run on this machine" with nothing naming the run that had them, and one of them, approved by a run that was then stopped, waited on the user without anything saying so.
+Why: after a restart on 2026-12-09, three tasks were "in progress outside any run on this machine" with nothing naming the run that had them, and one of them, approved by a run that was then stopped, waited on the user without anything saying so. A worker stopped between pushing its claim and merging it left a claim PR every later run took for someone else's, until the user closed it (found reading the code, 2026-12-21).
 
 ## A dropped task's work is kept, and its retake resumes it
 

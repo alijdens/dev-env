@@ -537,9 +537,7 @@ class Driver:
         if rel is None or not snap.get("main"):
             return snap.get("claim")
         path = os.path.join(rel, "tasks/in-progress", f"{slug}.md")
-        text = quietly(self.at(self.orch).read_file, path, rev=snap["main"], default="", failing=FileNotFoundError)
-        m = re.search(r"^claimed: (.*)$", text, re.M)
-        return m.group(1).strip() if m else None
+        return claimed_field(quietly(self.at(self.orch).read_file, path, rev=snap["main"], default="", failing=FileNotFoundError))
 
     def force_refusal(self, slug, name, record, claimed):
         """Why `--force` doesn't take back a task run `name` dropped, `claimed` being its claim on main; None when it does."""
@@ -3333,13 +3331,31 @@ class Driver:
 
     def claimed_elsewhere(self, slug):
         """Whether a claim of the task is pushed since the last refresh, as a claim branch or on main.
-        It narrows the window in which two runs pick the same task; the claim itself is the lock."""
+        It narrows the window in which two runs pick the same task; the claim itself is the lock. A claim branch a gone
+        run left is freed (`free_left_claim`), and doesn't count."""
         rel = self.data_rel()
         if rel is None:
             return False
-        if quietly(self.at(self.orch).ls_remote, REMOTE, f"refs/heads/claim/{slug}", retry=False):
+        listed = quietly(self.at(self.orch).ls_remote, REMOTE, f"refs/heads/claim/{slug}", retry=False)
+        if listed and not self.free_left_claim(slug, rel, listed[0][0]):
             return True
         return self.claimed_on_main(slug, rel)[0]
+
+    def free_left_claim(self, slug, rel, sha):
+        """Deletes the task's claim branch, at `sha`, which closes its PR, when its claim names a gone run of this machine
+        (`lock_left`), or this run, none of whose workers has a task it picks: a worker stopped before its claim merged
+        leaves it, nobody merges it, and the next worker's claim couldn't push past it. True once it is deleted."""
+        orch, ref = self.at(self.orch), f"refs/heads/claim/{slug}"
+        if quietly(orch.fetch, REMOTE, ref, retry=False, fetch_head=False, default=False) is False:
+            return False
+        text = quietly(orch.read_file, os.path.join(rel, "tasks/in-progress", f"{slug}.md"), rev=sha, default="", failing=FileNotFoundError)
+        holder = claim_run(claimed_field(text))
+        if not holder or (holder != self.me and not self.lock_left(holder, slug)):
+            return False
+        if self.push(f":{ref}", lease=(ref, sha)):
+            return False  # the next refresh looks again
+        self.notice(f"{slug}: the claim PR {describe_holder(holder)} left unmerged is closed: the run claims the task anew", slug=slug)
+        return True
 
     def claimed_on_main(self, slug, rel):
         """Whether the remote's main has the task in progress, and that main's commit; the run's own view of main
@@ -3847,6 +3863,12 @@ def claim_run(claimed):
     """The `<host>:<run>` a task's `claimed:` stamp names (`sdd start` run by a run's agent), or None."""
     m = re.search(r" run=(\S+)$", claimed or "")
     return m.group(1) if m else None
+
+
+def claimed_field(text):
+    """The `claimed:` stamp in a task file's text, or None."""
+    m = re.search(r"^claimed: (.*)$", text, re.M)
+    return m.group(1).strip() if m else None
 
 
 

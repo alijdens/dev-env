@@ -1666,6 +1666,60 @@ def test_a_worker_stopped_before_its_first_commit_is_followed_by_one_on_the_clai
     assert "An earlier attempt left nothing on its branch: the worktree is on branch b at origin/main." in world.runner.calls[1].prompt
 
 
+def claim_pr_open(world, slug, run=None):
+    """The task's claim pushed to its claim branch with its PR open, not merged, as `sdd start` leaves it before the
+    merge, by the run `run` (`<host>:<run>`) if given. Returns the PR's number."""
+    pull(world.planner)
+    world.planner.vcs.switch_create(f"claim/{slug}")
+    path = (world.planner / f"{world.data}/tasks/todo/{slug}.md").rename(world.planner / f"{world.data}/tasks/in-progress/{slug}.md")
+    stamp = "2026-12-21T10:00:00+01:00 dev@example.com d4e5f6" + (f" run={run}" if run else "")
+    path.write_text(path.read_text().replace("---\n", f"---\nclaimed: {stamp}\n", 1))
+    commit(world.planner, f"claim {slug}")
+    world.planner.vcs.push("origin", f"HEAD:refs/heads/claim/{slug}")
+    world.planner.vcs.switch_create("main", "refs/remotes/origin/main", force=True)
+    return int(number(world.fake.pr_create("main", f"claim/{slug}", f"Claim task {slug}", "")))
+
+
+@pytest.mark.parametrize("by", ["a fresh start naming it", "the run started again by name"])
+def test_a_worker_stopped_with_its_claim_pr_open_leaves_the_task_to_the_next_run_which_closes_that_pr_and_claims_it(world, monkeypatch, by):
+    world.plan(("c",))
+    prs = []
+
+    def claims_unmerged(call):
+        prs.append(claim_pr_open(world, "c", run=f"{so.socket.gethostname()}:r"))
+        return "RUNNING"
+
+    world.runner.behaviours["worker"] = [claims_unmerged, world.open_pr]
+    first = run_r(world, monkeypatch, "c", "--merge", "all")
+    first.tick()
+    stop(world, first, now=True)
+    if by.startswith("the run"):
+        d = run_r(world, monkeypatch)
+    else:
+        start_detached(world, monkeypatch, "c", "--run", "next", "--merge", "all")
+        d = world.make_driver("repo/.git/sdd-orchestrate/next")
+        d.resume()
+    world.drive(d)
+    assert world.final(d) == {"c": "merged"} and world.runner.roles().count("worker") == 2
+    assert not remote_ref(world, "refs/heads/claim/c") and world.fake.pr_find_quietly("claim/c") == [] and prs == [1]
+    assert f"c: the claim PR run r on {so.socket.gethostname()} left unmerged is closed: the run claims the task anew" in texts(d)
+
+
+@pytest.mark.parametrize("holder", ["a run going here", "a run on another machine", "a run with no state here", "a session"])
+def test_a_claim_pr_of_a_run_that_may_still_have_the_task_or_of_a_session_is_left_alone(world, holder):
+    world.plan(("c",), ("x",))
+    here = so.socket.gethostname()
+    if holder == "a run going here":
+        world.driver("other", slugs=["x"])
+    run = {"a run going here": f"{here}:other", "a run on another machine": "elsewhere:r", "a run with no state here": f"{here}:ghost"}.get(holder)
+    pr = claim_pr_open(world, "c", run=run)
+    d = world.driver("next", slugs=["c"])
+    d.tick()
+    assert "c" not in d.run["tasks"] and d.run["skipped"]["c"] == "claimed by another run or session"
+    assert remote_ref(world, "refs/heads/claim/c") and world.fake.pr_find_quietly("claim/c") == [pr]
+    assert world.runner.roles() == []
+
+
 def test_a_run_started_again_takes_on_a_pr_it_left_that_waited_only_for_a_slot_freed_without_a_merge(world, monkeypatch):
     world.plan(("a",))
 
