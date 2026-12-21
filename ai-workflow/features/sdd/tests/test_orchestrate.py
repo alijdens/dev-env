@@ -1705,8 +1705,8 @@ def test_a_worker_stopped_with_its_claim_pr_open_leaves_the_task_to_the_next_run
     assert f"c: the claim PR run r on {so.socket.gethostname()} left unmerged is closed: the run claims the task anew" in texts(d)
 
 
-@pytest.mark.parametrize("two_merged, two_dropped_it_before", [(False, False), (True, False), (False, True)])
-def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_run_resumed_gives_the_task_up(world, two_merged, two_dropped_it_before):
+@pytest.mark.parametrize("two_merged, dropped_it_before", [(False, ()), (True, ()), (False, ("two",)), (False, ("two", "three"))])
+def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_run_resumed_gives_the_task_up(world, two_merged, dropped_it_before):
     world.plan(("c",))
     host = so.socket.gethostname()
 
@@ -1716,22 +1716,22 @@ def test_a_claim_pr_whose_runs_driver_died_is_taken_by_another_run_and_the_dead_
         return "RUNNING"
 
     world.runner.behaviours["worker"] = [claims_unmerged, world.open_pr if two_merged else lambda call: "RUNNING"]
-    if two_dropped_it_before:
+    dropped = {}
+    for name in dropped_it_before:
         world.runner.behaviours["worker"][:0] = [lambda call: "Done!", lambda call: "Done!"]
-        two = world.until_blocked(world.driver("two", budget={"tasks": 1}))
-        assert two.run["tasks"]["c"]["final"]["state"] == "dropped"
+        dropped[name] = world.until_blocked(world.driver(name, budget={"tasks": 1}))
+        assert dropped[name].run["tasks"]["c"]["final"]["state"] == "dropped"
     one = world.driver("one", slugs=["c"])
     one.tick()
     world.runner.running.discard(one.run["tasks"]["c"]["agent"]["pid"])
     one.run["pid"] = one.run["tasks"]["c"]["agent"]["pid"] = None  # its driver and its agent died
     one.save()
     world.clock.t += 1
-    if two_dropped_it_before:
+    two = dropped.get("two") or world.driver("two", slugs=["c"])
+    if dropped:
         add(two, "c")
-    else:
-        two = world.driver("two", slugs=["c"])
     two.tick()
-    workers = 4 if two_dropped_it_before else 2
+    workers = 2 + 2 * len(dropped)
     assert world.runner.roles() == ["worker"] * workers and not remote_ref(world, "refs/heads/claim/c")
     if two_merged:
         world.drive(two)
