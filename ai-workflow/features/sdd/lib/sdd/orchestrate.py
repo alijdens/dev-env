@@ -1282,6 +1282,18 @@ class Driver:
                               keep_worktree=True)
                 self.notice(f"{slug}: {self.run['tasks'][slug]['final']['reason']}", slug=slug)
 
+    def check_claims(self):
+        """A task this run works on with no PR yet that another run here took since (`free_left_claim`, while this run's
+        driver wasn't running) is that run's now: it ends here as taken, its worktree left to that run, as `check_locks` does
+        for a PR. Before a PR, no lock says so, only that run's newer record of the task."""
+        runs = self.runs()
+        for slug, t in list(self.tasks()):
+            other = None if t["pr"] else newest_record(runs, slug, self.name)
+            if other and had_since(other[2]) > had_since(t):
+                who = f"run {other[0]}" if other[0] else "an unnamed run"
+                self.finalize(slug, "taken", f"{who} took it on while this run's driver wasn't running", keep_worktree=True)
+                self.notice(f"{slug}: {t['final']['reason']}", slug=slug)
+
     def release_owner(self, t):
         # `resume_ref`: the lock of a driver from before per-task locks, for a task in flight across the upgrade.
         # A delete that didn't land keeps the field, and `refresh` tries again: a lock left behind blocks the PR.
@@ -1646,6 +1658,7 @@ class Driver:
             if not self.run_elsewhere(slug):
                 del elsewhere[slug]  # let go before a claim: the pick takes it, a claim since then skips it
         self.check_locks()
+        self.check_claims()
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel, new)
         for slug, t in self.run["tasks"].items():
