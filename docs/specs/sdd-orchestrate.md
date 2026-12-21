@@ -49,6 +49,10 @@ Why: in turnos run `all-3` (2026-12-16), 12 of 17 drops were checks broken by ma
 
 The merge policy says up to which risk a reviewed PR merges unattended; above it, the PR is approved and left to the user. So is a PR in an area the user reviews, whatever its risk (spec `merge-review-areas`). What has to pass before a PR lands is the repo's (`2026-11-25-how-a-pr-lands-is-the-repos`). A PR that adds a proposed record may merge, but the report lists it as awaiting acceptance.
 
+A PR left to the user stays out of the run's hands, but the run follows what they did with it while it goes: merged once main has its task done, or closed once the host says so, which it asks of such a PR only now and then. Merged, it reads as a merge the run made; closed, as the user's decision, not a failure; still open, as waiting on them, apart from what failed. None of it pings.
+
+Why: in run `reading-writing-feedback` (2026-12-21), six PRs the owner had merged still read as left to them, in the colour of a dropped task, for as long as the run went on.
+
 What merges is what was reviewed: a merge the host is waiting on is withdrawn when the branch moves, and when the run drops the task or leaves it to the user. A stopped run's stays asked for, and is withdrawn when another run takes the PR on, whose own policy then decides. A withdrawal the host is out of reach for is tried again, and the run doesn't end before it gets through. A commit pushed between the run's looks at the branch can still land.
 
 ## A fix round resolves a conflict with main it finds

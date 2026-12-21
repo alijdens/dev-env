@@ -71,6 +71,7 @@ NETWORK_RE = errors.NETWORK_RE  # what git and gh print when the network failed,
 PUSHING_ROLES = ("worker", "fix", "final-fix")
 USAGE_LIMIT_RETRY_SECONDS = 60 * 60  # the account's usage limit is tried again this often: the user may raise it, and a reset may be late
 UNREACHABLE_PING_SECONDS = 60 * 60  # a flaky network pings once an hour, not on every outage
+USER_PR_CHECK_SECONDS = 10 * 60  # a PR left to the user is asked of the host this often whether they closed it
 PROMPT_FINDINGS = "Also apply these, which came in the prompt (role-fix.md, \"A finding that comes in the prompt\"), and add source=prompt to the decisions marker:"
 ROLE_FILE = {"worker": "role-worker.md", "review": "role-review.md", "rereview": "role-rereview.md", "fix": "role-fix.md", "final-fix": "role-fix.md"}
 DEFAULT_MODELS = {"light": "sonnet", "default": None, "stronger": "fable"}
@@ -1650,6 +1651,9 @@ class Driver:
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel, new)
         for slug, t in self.run["tasks"].items():
+            if (t["final"] or {}).get("state") in LEFT_TO_USER and t["pr"]:
+                self.follow_left_pr(slug, t)
+        for slug, t in self.run["tasks"].items():
             if t["final"] or t["held"]:
                 self.release_owner(t)
             if t.get("dropped_on") and self.list.get(slug, {}).get("state") == "in-progress":
@@ -2517,6 +2521,37 @@ class Driver:
         self.finalize(slug, "merged", f"PR #{t['pr']} merged at risk {t.get('risk')}")
         self.run["picked_merged"] = self.run.get("picked_merged", 0) + 1
         self.last_refresh = None  # dependents may be ready now
+
+    def follow_left_pr(self, slug, t):
+        """What the user did with a PR the run left to them, which stays out of the run's hands: main having the task done
+        says they merged it, with no host call, even one they closed first; whether they closed it is asked of the host,
+        every USER_PR_CHECK_SECONDS."""
+        final = t["final"]
+        if self.list.get(slug, {}).get("state") == "done":
+            self.merged_by_user(slug, t)
+            return
+        now = self.clock()
+        if final["state"] != "user" or now - final.get("checked", final["at"]) < USER_PR_CHECK_SECONDS:
+            return
+        final["checked"] = now
+        state = quietly(self.hosted, "pr-state", t["pr"], default="", failing=Error).split()[:1]
+        if state == ["merged"]:  # main doesn't have it done yet, or has its task data elsewhere
+            self.merged_by_user(slug, t)
+        elif state == ["closed"]:
+            final.update(state="closed", reason=f"by you (PR #{t['pr']})", left=final["reason"])
+
+    def merged_by_user(self, slug, t):
+        """Records the merge as one the run made would be, keeping when the run let the task go, and cleans up as `finalize`
+        would have: the branch once its worktree is gone, unless that worktree has changes nobody committed."""
+        final = t["final"]
+        t["final"] = {"state": "merged", "by": "user", "reason": f"by you (PR #{t['pr']})", "left": final.get("left", final["reason"]), "at": final["at"]}
+        t["dropped_on"] = None
+        if self.vcs.is_dir(t["worktree"]):
+            try:
+                self.vcs.worktree_remove(t["worktree"], force=False)
+            except VcsError:
+                return
+        self.vcs.branch_delete(slug)
 
     # --- ending a task -----------------------------------------------------------------------
 
@@ -3549,7 +3584,7 @@ class Driver:
                 elif t and t["held"]:
                     reasons.append(f"prerequisite {p} is held on question {t['held']}")
                 elif t and t["final"] and t["final"]["state"] != "taken":
-                    words = {"user": "is left to you", "dropped": "was dropped", "stopped": "was stopped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
+                    words = {"user": "is left to you", "closed": "had its PR closed by you", "dropped": "was dropped", "stopped": "was stopped"}.get(t["final"]["state"], f"ended {t['final']['state']}")
                     reasons.append(f"prerequisite {p} {words} in this run")
                 elif pre["state"] == "in-progress":
                     reasons.append(f"prerequisite {p} {self.held_outside(p, pre, ending=ending)['text']}")
@@ -3578,8 +3613,8 @@ class Driver:
             if self.list.get(slug, {}).get("state") in (None, "done") or state in ("merged", "taken"):
                 continue
             pr = f"its PR #{t['pr']}" if t["pr"] else "it"
-            holds[slug] = [f"{pr} is held on question {t['held']}" if not state else
-                           f"{pr} {'is left to you' if state == 'user' else 'was dropped'}: {t['final']['reason']}"]
+            done_with = {"user": "is left to you", "closed": "was closed"}.get(state, "was dropped")
+            holds[slug] = [f"{pr} is held on question {t['held']}" if not state else f"{pr} {done_with}: {t['final']['reason']}"]
             snap = t.get("dropped_on")
             if state and self.list[slug]["state"] != "in-progress" and not (snap and snap["claimed"] and self.predates(snap)):
                 released.append(slug)
@@ -3816,8 +3851,9 @@ def claim_run(claimed):
 
 
 NO_STATE = "no state on this machine"
-FINAL_WORDS = {"user": "left it to you", "merged": "merged it", "dropped": "dropped it", "taken": "gave it up to another run",
-               "stopped": "left it for the next run"}
+FINAL_WORDS = {"user": "left it to you", "closed": "left it to you, who closed its PR", "merged": "merged it", "dropped": "dropped it",
+               "taken": "gave it up to another run", "stopped": "left it for the next run"}
+LEFT_TO_USER = ("user", "closed")  # a PR the user closed stays theirs, as one left to them: the run doesn't take it back by itself
 
 
 def claim_verdict(runs, slug, holder):
@@ -3897,7 +3933,7 @@ def left_unfinished(state, named=()):
     left = {s: earlier.get(s) or {} for s in state.get("take_on", [])}
     left.update({s: t for s, t in tasks.items() if not is_let_go(t)})
     gone = {**(state.get("earlier") or {}), **tasks}
-    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") == "user"})
+    left.update({s: {**t, "final": None, "left_to_user": True} for s, t in gone.items() if s in named and (t.get("final") or {}).get("state") in LEFT_TO_USER})
     return left
 
 
@@ -3906,7 +3942,7 @@ def let_go(state):
     such a PR on later needs what no agent applied (`Driver.unapplied`), and the run started again replaces the state that has it."""
     tasks = state.get("tasks") or {}
     return {**{s: t for s, t in (state.get("let_go") or {}).items() if s not in tasks},
-            **{s: t for s, t in tasks.items() if (t.get("final") or {}).get("state") in ("dropped", "user")}}
+            **{s: t for s, t in tasks.items() if (t.get("final") or {}).get("state") in ("dropped", *LEFT_TO_USER)}}
 
 
 def earlier_starts(state):

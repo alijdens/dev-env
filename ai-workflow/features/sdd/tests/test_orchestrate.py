@@ -1185,17 +1185,24 @@ def run_r(world, monkeypatch, *argv):
     return d
 
 
-def left_two_prs_to_the_user(world, monkeypatch):
-    """Run r over a and b, ended with both PRs (#1, #2) approved and left to the user, as its merge policy says."""
+def left_two_prs_to_the_user(world, monkeypatch, left="user"):
+    """Run r over a and b, ended with both PRs (#1, #2) approved and left to the user, as its merge policy says. With
+    `left="closed"`, its record says the user closed them, though the host has them open again."""
     world.plan(("a",), ("b",))
     world.runner.behaviours["worker"] = opens_pr_for_r(world)
     first = world.drive_and_stop(run_r(world, monkeypatch, "a", "b", "--merge", "none", "--concurrency", "2"))
     assert world.final(first) == {"a": "user", "b": "user"} and sorted(world.runner.roles()) == ["review", "review", "worker", "worker"]
+    if left == "closed":
+        state = first.store.read("run.json")
+        for t in state["tasks"].values():
+            t["final"].update(state="closed", reason=f"by you (PR #{t['pr']})", left=t["final"]["reason"])
+        first.store.write("run.json", state)
     return first
 
 
-def test_an_ended_run_started_again_naming_the_prs_it_left_to_the_user_takes_them_on(world, monkeypatch):
-    left_two_prs_to_the_user(world, monkeypatch)
+@pytest.mark.parametrize("left", ["user", "closed"])
+def test_an_ended_run_started_again_naming_the_prs_it_left_to_the_user_takes_them_on(world, monkeypatch, left):
+    left_two_prs_to_the_user(world, monkeypatch, left)
     start_detached(world, monkeypatch, "a", "b", "--run", "r", "--merge", "all")
     again = world.make_driver(RUN_R)
     assert set(again.run["left"]) == {"a", "b"}
@@ -1219,17 +1226,18 @@ def test_a_pr_left_to_the_user_that_another_run_has_since_isnt_taken_back_by_the
     assert set(again.run["left"]) == {"b"} and again.run["earlier"]["a"]["final"]["state"] == "user"
 
 
-def test_an_ended_run_started_again_naming_neither_pr_it_left_to_the_user_leaves_both_and_says_what_its_earlier_start_did(world, monkeypatch):
-    left_two_prs_to_the_user(world, monkeypatch)
+@pytest.mark.parametrize("left, did", [("user", "left it to you"), ("closed", "left it to you, who closed its PR")])
+def test_an_ended_run_started_again_naming_neither_pr_it_left_to_the_user_leaves_both_and_says_what_its_earlier_start_did(world, monkeypatch, left, did):
+    left_two_prs_to_the_user(world, monkeypatch, left)
     world.plan(("c", "--after", "a"))
     start_detached(world, monkeypatch, "c", "--run", "r", "--allow-outside-prereqs")
     again = world.make_driver(RUN_R)
     again.resume()
     world.drive_and_stop(again)
     assert world.runner.roles()[4:] == [] and again.run["tasks"] == {}
-    assert blocked_alerts(again) == [BLOCKED + "  c: prerequisite a is in-progress, claimed by run r (going, but its earlier start left it to you): "
+    assert blocked_alerts(again) == [BLOCKED + f"  c: prerequisite a is in-progress, claimed by run r (going, but its earlier start {did}): "
                                      "this run leaves it to whoever has it"]
-    assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", "ended, after its earlier start left it to you", None)
+    assert so.claim_verdict(again.store.sibling_runs(), "b", f"{so.socket.gethostname()}:r") == ("orphaned", f"ended, after its earlier start {did}", None)
 
 
 def test_a_pr_left_to_the_user_is_taken_back_by_a_later_start_naming_it_after_one_that_didnt(world, monkeypatch):
@@ -4402,13 +4410,109 @@ def test_a_run_whose_only_pr_is_left_to_the_user_stays_until_they_merge_it_or_ta
     if user == "merges it":
         world.land(1)
         world.clock.t += so.REFRESH_SECONDS + 1
-        assert d.tick() and d.run["finished"]["how"] == "done" and world.final(d) == {"a": "user"}
+        assert d.tick() and d.run["finished"]["how"] == "done" and world.final(d) == {"a": "merged"}
         return
     move_on_main(world, "a", "in-progress", "todo")
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
     world.clock.t += so.REFRESH_SECONDS + 1
     assert not d.tick()
     assert d.run["blocked"] is None and d.run["tasks"]["a"]["agent"]["role"] == "worker"
+
+
+def left_to_user_twice(world, *more):
+    """A run with two PRs left to the user for their review, blocked on them: a's PR #1 and b's PR #2. `more`: tasks
+    planned with them, as `world.plan` takes them."""
+    world.plan(("a", "--user-review", "check the layout"), ("b", "--user-review", "try the deploy"), *more)
+    return world.until_blocked(world.driver())
+
+
+def done_rows(d):
+    return {r["slug"]: f"{r['state']}: {r['reason']}" for r in d.status()["done"]}
+
+
+def test_a_pr_left_to_the_user_that_main_has_done_reads_as_merged_by_them_with_no_host_call_and_leaves_their_review(world, capsys):
+    d = left_to_user_twice(world)
+    world.land(1)
+    # Past the check interval, so a refresh that asked the host before reading main would ask it of PR #1.
+    world.clock.t = d.run["tasks"]["a"]["final"]["at"] + so.USER_PR_CHECK_SECONDS + 1
+    d.tick()
+    assert ["pr-state", "1"] not in world.host_calls("pr-state")
+    assert world.final(d) == {"a": "merged", "b": "user"}
+    assert done_rows(d) == {"a": "merged: by you (PR #1)", "b": "user: approved; you review this task: try the deploy"}
+    assert d.vcs.rev_parse("refs/heads/a", check=False) is None and d.vcs.rev_parse("refs/heads/b", check=False)
+    d.write_status()
+    cli.print_status(d.store, False)
+    assert "  a\tmerged: by you (PR #1)\n" in capsys.readouterr().out
+    stop(world, d)
+    report = d.store.read_text("report.md")
+    assert "| a | #1 | low | merged: by you (PR #1) |" in report
+    assert "## Left for your review\n- b: try the deploy\n" in report
+
+
+def test_a_pr_left_to_the_user_that_they_closed_reads_as_closed_by_them_once_the_host_is_next_asked(world):
+    d = left_to_user_twice(world, ("c", "--after", "a"))
+    world.fake.close(1)
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + so.USER_PR_CHECK_SECONDS - 1)
+    assert world.final(d) == {"a": "user", "b": "user"}
+    world.tick_until(d, world.clock.t + so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "closed", "b": "user"}
+    assert done_rows(d)["a"] == "closed: by you (PR #1)"
+    asked = world.host_calls("pr-state").count(["pr-state", "1"])
+    world.tick_until(d, world.clock.t + so.USER_PR_CHECK_SECONDS + so.REFRESH_SECONDS + 1)
+    assert world.host_calls("pr-state").count(["pr-state", "1"]) == asked  # closed: only main says what follows
+    holds = d.blocked_on()
+    assert (holds["a"], holds["c"]) == (["its PR #1 was closed: by you (PR #1)"], ["prerequisite a had its PR closed by you in this run"])
+    stop(world, d)
+    assert "## Left for your review\n- b: try the deploy\n" in d.store.read_text("report.md")
+
+
+def test_a_pr_the_user_closed_and_then_merged_reads_as_merged_by_them_once_main_has_it_done(world):
+    d = left_to_user_twice(world)
+    world.fake.close(1)
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + so.USER_PR_CHECK_SECONDS + so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "closed", "b": "user"}
+    world.land(1)  # reopened and merged
+    world.tick_until(d, world.clock.t + so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "merged", "b": "user"}
+    assert d.run["tasks"]["a"]["final"]["left"] == "approved; you review this task: check the layout"
+    assert done_rows(d)["a"] == "merged: by you (PR #1)"
+
+
+def test_a_pr_the_host_says_the_user_merged_reads_as_merged_by_them_at_the_next_check_though_main_doesnt_have_it_done(world):
+    d = left_to_user_twice(world)
+    world.fake.prs[1]["state"] = "merged"  # merged without its task moving to done: task data kept elsewhere
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + so.USER_PR_CHECK_SECONDS - 1)
+    assert world.final(d) == {"a": "user", "b": "user"}
+    world.tick_until(d, world.clock.t + so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "merged", "b": "user"}
+    assert done_rows(d)["a"] == "merged: by you (PR #1)"
+    assert d.vcs.rev_parse("refs/heads/a", check=False) is None and d.vcs.rev_parse("refs/heads/b", check=False)
+
+
+def test_a_pr_still_open_stays_left_to_the_user_and_the_host_is_asked_of_it_once_every_check_interval(world):
+    d = left_to_user_twice(world)
+    # A check comes at the first pass once the interval is over, so each may come a pass late.
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + 3 * (so.USER_PR_CHECK_SECONDS + so.REFRESH_SECONDS + 1))
+    assert world.host_calls("pr-state").count(["pr-state", "1"]) == 3
+    assert world.final(d) == {"a": "user", "b": "user"}
+
+
+def page_rule(selector):
+    """The declarations of the progress page's CSS rule whose selector list has `selector`."""
+    for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", cli.UI_PAGE.split("<style>")[1].split("</style>")[0]):
+        if selector in [s.strip() for s in selectors.split(",")]:
+            return body.strip()
+    raise AssertionError(f"no rule for {selector}")
+
+
+@pytest.mark.parametrize("state, colour, legend", [("merged", "--ok", "merged"), ("user", "--warn", "left to you"),
+                                                   ("closed", "--muted", "closed by you"), ("dropped", "--bad", "ended otherwise")])
+def test_the_progress_page_colours_each_outcome_in_the_done_table_and_the_graph(state, colour, legend):
+    # The Done table's cell and the graph's node take their class from the final state; a merge by the user is `merged`.
+    assert page_rule(f".{state}") == f"color: var({colour});"
+    node = "ended" if state == "dropped" else state
+    assert f"stroke: var({colour});" in page_rule(f".node.{node} rect")
+    assert re.search(rf'<i style="border-color: var\({colour}\)[^"]*"></i>{legend}<', cli.UI_PAGE)
 
 
 def test_a_task_whose_pr_the_run_took_on_from_an_ended_run_and_left_to_the_user_is_taken_again_once_released(world):

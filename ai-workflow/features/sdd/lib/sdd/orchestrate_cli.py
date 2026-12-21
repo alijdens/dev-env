@@ -46,12 +46,13 @@ h1 { font-size: 18px; margin: 0 0 4px; } h2 { font-size: 13px; text-transform: u
 .meta { color: var(--muted); } .blocking { border-left: 3px solid var(--warn); }
 table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
 td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); vertical-align: top; } th { border-top: 0; color: var(--muted); font-weight: 500; }
-.merged { color: var(--ok); } .dropped, .user { color: var(--bad); } code { font-size: 12px; }
+.merged { color: var(--ok); } .user { color: var(--warn); } .closed { color: var(--muted); } .dropped { color: var(--bad); } code { font-size: 12px; }
 .wrap { overflow-x: auto; } ul { margin: 0; padding-left: 18px; }
 #graph { background: var(--card); border: 1px solid var(--line); padding: 8px; } #graph svg { display: block; }
 .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; } .node text { fill: var(--fg); font-size: 12px; } .node .sub { fill: var(--muted); font-size: 11px; }
 .node.ready rect { stroke: var(--muted); } .node.flight rect { stroke: var(--run); stroke-width: 2.5; } .node.held rect { stroke: var(--warn); stroke-width: 2.5; }
-.node.merged rect { stroke: var(--ok); } .node.ended rect { stroke: var(--bad); } .node.blocked { opacity: .65; }
+.node.merged rect { stroke: var(--ok); } .node.user rect { stroke: var(--warn); } .node.closed rect { stroke: var(--muted); stroke-dasharray: 4 3; }
+.node.ended rect { stroke: var(--bad); } .node.blocked { opacity: .65; }
 .edge { fill: none; stroke: var(--muted); stroke-width: 1.2; opacity: .7; } #arrow path { fill: var(--muted); }
 .legend span { margin-right: 12px; } .legend i { display: inline-block; width: 10px; height: 10px; border: 2px solid; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 </style></head><body><main>
@@ -60,6 +61,7 @@ td, th { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); 
 <h2>In flight</h2><div class="wrap"><table id="flight"></table></div>
 <h2>Graph</h2><div class="meta legend"><span><i style="border-color: var(--run)"></i>in flight</span><span><i style="border-color: var(--warn)"></i>held</span>
 <span><i style="border-color: var(--muted)"></i>next to start</span><span><i style="border-color: var(--line)"></i>waiting</span><span><i style="border-color: var(--ok)"></i>merged</span>
+<span><i style="border-color: var(--warn)"></i>left to you</span><span><i style="border-color: var(--muted); border-style: dashed"></i>closed by you</span>
 <span><i style="border-color: var(--bad)"></i>ended otherwise</span></div><div class="wrap" id="graph"></div>
 <h2>Queue</h2><div class="wrap"><table id="queue"></table></div>
 <h2>Questions raised during the run</h2><ul id="raised"></ul>
@@ -102,7 +104,7 @@ function drawGraph(el, g) {
   const cut = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
   const sub = n => { const w = (n.state || "").split("; ");  // the arrows already say which prerequisites
     return w.every(x => x.startsWith("prerequisite ")) ? "waits on " + w.length + (w.length > 1 ? " tasks" : " task") : n.state || ""; };
-  const kind = n => n.kind === "done" ? (n.state === "merged" ? "merged" : "ended") : n.kind === "queue" ? (n.state === "next free slot" ? "ready" : "blocked") : n.kind;
+  const kind = n => n.kind === "done" ? (["merged", "user", "closed"].includes(n.state) ? n.state : "ended") : n.kind === "queue" ? (n.state === "next free slot" ? "ready" : "blocked") : n.kind;
   const edges = g.edges.map(([a, b]) => {
     const x1 = px(pos[a]) + W + 1, y1 = py(pos[a]) + H / 2 + 1, x2 = px(pos[b]) - 1, y2 = py(pos[b]) + H / 2 + 1, m = (x1 + x2) / 2;
     return "<path class=edge marker-end='url(#arrow)' d='M" + x1 + "," + y1 + " C" + m + "," + y1 + " " + m + "," + y2 + " " + x2 + "," + y2 + "'/>";
