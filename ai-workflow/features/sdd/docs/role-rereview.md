@@ -4,7 +4,7 @@ A round after fixes verifies the fixes and reviews what they changed, not the PR
 
 ## Read
 
-- `sdd brief <slug> --review`: the brief, every earlier review and decisions comment, oldest first, and the commit range of the fixes. They hold everything the round needs, so the PR's other comments don't need reading. Outside an orchestrated run, the earlier findings and what the worker did with each come with the request instead.
+- `sdd brief <slug> --review`: the brief, every earlier review and decisions comment, oldest first, and the commit range of the fixes. A `range:` in the prompt replaces that one: it also covers commits pushed past an approval, which no review has seen, so review all of it. They hold everything the round needs, so the PR's other comments don't need reading. Outside an orchestrated run, the earlier findings and what the worker did with each come with the request instead.
 - Of `reviewing.md`, "Report", and of "Checks" only the sections the changed hunks fall under (its headings name them). `../testing.md`, "Prove a test can fail", when a test or a guard the round changed needs a probe. Not `overview.md` or the whole of `reviewing.md`.
 
 ## Re-review

@@ -120,6 +120,7 @@ def build_parser():
 
 def main(argv):
     """Runs `secrets <argv>` and returns its exit code, so a Python caller isn't exited."""
+    load_config.cache_clear()  # kept for one command: the next may have another environment or config file
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as e:  # argparse's own way out: 0 after --help, 2 on a usage error

@@ -1400,6 +1400,26 @@ def test_a_pr_stopped_while_the_host_merges_it_goes_to_the_next_runs_merge_polic
     assert world.requested() == []  # the merge the first run asked for would land it against this run's policy
 
 
+def test_a_merge_a_stopped_run_asked_for_stands_while_the_next_run_cant_take_its_pr_on(world):
+    world.plan(("a",))
+    world.host.wait = True
+    base = "repo/.git/sdd-orchestrate"
+    first = world.driver(f"{base}/first", slugs=["a"])
+    for _ in range(3):
+        first.tick()
+    stop(world, first)
+    mine = world.tmp / "mine"
+    vcs(world.repo).worktree_add(mine.path, "origin/a")
+    vcs(mine).switch_create("a", "HEAD", force=True)
+    d = world.driver(f"{base}/next", slugs=["a"])
+    d.tick()
+    assert "its branch is checked out in" in d.run["cant_take"]["a"] and world.requested() == [1]
+    vcs(world.repo).worktree_remove(mine.path)
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert world.host_calls("pr-cancel-merge") == [["pr-cancel-merge", "1"]] and "a" in d.run["tasks"]
+
+
 def test_a_question_answered_before_the_stop_doesnt_start_a_fix_ahead_of_the_review_still_to_come(world):
     world.plan(("a",))
     world.on_main(ask_q, "ask q")
@@ -4403,14 +4423,25 @@ def test_claims_names_for_a_dropped_task_with_no_pr_the_add_that_shows_what_taki
         d.store.update_control(lambda c: c.update(stop=True))
         assert d.tick()
     hint = claims_next(world, monkeypatch, capsys)["c"]
-    assert hint == ("`sdd orchestrate add c`, in a run that is going, prints what taking it back would override and changes nothing; "
-                    "its `--force` takes it back, once the user agrees to that")
-    if ended:
-        world.runner.behaviours["worker"] = world.runs_on
-        d = world.driver("repo/.git/sdd-orchestrate/other", slugs=["x"])
-    monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "c", "--run", d.name])
+    assert hint == ("`sdd orchestrate add c` in a run that is going, or `sdd orchestrate start --detach c` for a new one, prints what taking it "
+                    "back would override and changes nothing; its `--force` takes it back, once the user agrees to that")
     with pytest.raises(SystemExit, match="it takes --force to take back what a run dropped"):
-        cli.main()
+        if ended:
+            start_detached(world, monkeypatch, "c", "--run", "other")
+        else:
+            monkeypatch.setattr(sys, "argv", ["sdd-orchestrate", "add", "c", "--run", d.name])
+            cli.main()
+
+
+@pytest.mark.parametrize("state", ["at work before its PR", "held on a question since answered"])
+def test_claims_names_no_release_of_a_task_a_going_run_goes_on_with_by_itself(world, monkeypatch, capsys, state):
+    world.plan(("a",))
+    claim_on_main(world, "a", run=f"{so.socket.gethostname()}:first")
+    base = "repo/.git/sdd-orchestrate"
+    world.store(f"{base}/first").write("run.json", {"pid": None, "finished": {"how": "stopped"}, "tasks": {"a": {"started": 1, "final": {"state": "stopped"}}}})
+    held = "q" if state.startswith("held") else None
+    world.store(f"{base}/second").write("run.json", {"pid": os.getpid(), "finished": None, "tasks": {"a": {"started": 2, "final": None, "held": held}}})
+    assert claims_next(world, monkeypatch, capsys) == {"a": None}
 
 
 @pytest.mark.parametrize("state", ["dropped", "merged"])
@@ -5047,6 +5078,10 @@ def test_the_users_findings_are_saved_before_their_request_is_deleted_and_given_
     d.take_reworks()
     d.take_reworks()
     assert len(saved) == 2 and saved[0] == saved[1] and len(saved[0]) == 1 and "PR comment 777" in saved[0][0]
+    d.drop("a", "its reviewer failed")
+    d.take_reworks()  # takes the PR on again, by the same request
+    t = d.run["tasks"]["a"]
+    assert not t["final"] and len(t["inbox"]) == 1 and len(t["for_review"]) == 1
 
 
 def test_why_a_pr_was_dropped_waits_for_the_next_fix_and_starts_none_of_its_own(world):
@@ -5841,6 +5876,36 @@ def test_a_driver_restarted_at_the_usage_limit_waits_for_its_reset(world, ended_
     world.clock.t = reset
     world.drive(again)
     assert world.final(again) == {"a": "merged"} and len(limit_pings(world)) == 1
+
+
+@pytest.mark.parametrize("later", [None, 7200], ids=["no reset time", "a later reset"])
+def test_another_agent_that_ends_on_the_limit_doesnt_postpone_the_next_try(world, later):
+    world.plan(("a",), ("b",))
+    world.runner.behaviours["worker"] = world.runs_on
+    d = world.driver(concurrency=2)
+    step(world, d)
+    reset = world.clock.t + 1800
+    world.ends(d.run["tasks"]["a"]["agent"], on_limit(reset))
+    step(world, d, 60)
+    world.ends(d.run["tasks"]["b"]["agent"], on_limit(later and world.clock.t + later))
+    step(world, d, 60)
+    assert d.run["usage_limit"]["try_at"] == reset
+
+
+def test_a_driver_down_past_the_hour_after_a_try_that_hit_the_limit_tries_again_at_once(world):
+    world.plan(("a",))
+    world.runner.behaviours["worker"] = [lambda call: on_limit(), lambda call: "RUNNING", world.open_pr]
+    d = world.driver()
+    step(world, d)
+    step(world, d, 1)
+    step(world, d, so.USAGE_LIMIT_RETRY_SECONDS)
+    world.ends(d.run["tasks"]["a"]["agent"], on_limit())
+    world.clock.t += so.USAGE_LIMIT_RETRY_SECONDS + 1
+    again = world.make_driver()
+    again.resume()
+    step(world, again)
+    step(world, again, 1)
+    assert world.runner.roles()[:3] == ["worker"] * 3
 
 
 def test_the_limit_of_an_agent_whose_task_leaves_the_run_before_its_log_is_read_holds_for_the_others(world):
@@ -6735,10 +6800,11 @@ def test_a_driver_that_dies_while_shipping_a_holds_question_holds_the_pr_after_a
         m.setattr(world.host, "pr_create", die_on_the_ship)
         with pytest.raises(KeyboardInterrupt):
             tick_apart(world, d, 2)
+    world.cut_remote()
     again = world.make_driver()
     again.resume()
-    again.refresh()
-    assert "q" not in again.questions  # the copy made for the ship isn't taken for main's
+    assert again.run["unreachable"] and "q" not in again.questions  # the copy made for the ship isn't taken for main's
+    world.restore_remote()
     again.tick()
     assert again.run["tasks"]["a"]["held"] == "q" and "triage" not in world.runner.roles()
 
@@ -6943,6 +7009,62 @@ def test_a_force_is_refused_when_what_it_printed_changed_before_the_drivers_pass
     said = {"head": "c: not forced, the head to resume changed", "claim": "c: not forced, its claim changed", "pr": "c: not forced, it has an open PR now (#7)"}
     assert any(t.startswith(said[change]) for t in texts(d)) and world.runner.roles() == ["worker"]
     assert world.final(d) == {"c": "dropped"} and not remote_ref(world, "refs/sdd/owner/c")
+
+
+def edited_worktree(world, d):
+    """The user's checkout of c's branch at the task's path, with an uncommitted file."""
+    wt = d.worktree("c")
+    if not world.at(wt).is_dir():
+        vcs(world.repo).worktree_add(wt, branch="c")
+    (world.at(wt) / "edit.txt").write_text("mine\n")
+    return wt
+
+
+def test_a_force_is_refused_when_its_worktree_was_edited_before_the_drivers_pass(world, monkeypatch):
+    d = dropped_claimed(world)
+    head = sha(world.repo, "refs/heads/c")
+    orchestrate_add(world, monkeypatch, "c", "--force")
+    wt = edited_worktree(world, d)
+    d.tick()
+    assert any(t.startswith(f"c: not forced, the uncommitted work in {wt} changed") for t in texts(d))
+    assert sha(world.repo, "refs/heads/c") == head and world.runner.roles() == ["worker"]
+
+
+@pytest.mark.parametrize("args", [(), ("--from", "local")], ids=["as it stands", "from local"])
+def test_a_forced_take_the_host_cut_short_after_its_wip_commit_is_tried_again(world, monkeypatch, args):
+    d = dropped_claimed(world)
+    if args:
+        pushed_branch(world, "c", "diverged")
+    edited_worktree(world, d)
+    orchestrate_add(world, monkeypatch, "c", "--force", *args)
+    lines, seen = d.resume_lines, {}
+
+    def out_of_reach(*a):
+        monkeypatch.setattr(d, "resume_lines", lines)
+        raise so.Unreachable(["gh"], "Could not resolve host: api.github.com")
+
+    monkeypatch.setattr(d, "resume_lines", out_of_reach)
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    tick_apart(world, d, 2)
+    assert not [t for t in texts(d) if "not forced" in t]
+    assert seen["branch"] == "c" and shown(world.repo, seen["head"], "edit.txt") == "mine"
+
+
+def test_from_local_resumes_work_that_is_only_uncommitted(world, monkeypatch):
+    d = dropped_claimed(world, leave="")
+    vcs(world.repo).branch_force("c", "refs/remotes/origin/main")
+    edited_worktree(world, d)
+    seen = {}
+    world.runner.behaviours["worker"] = takes_back(world, seen)
+    orchestrate_add(world, monkeypatch, "c", "--force", "--from", "local")
+    d.tick()
+    assert shown(world.repo, seen["head"], "edit.txt") == "mine"
+
+
+def test_from_a_ref_is_refused_for_a_task_and_a_target_together(world, monkeypatch):
+    world.plan(("a",), ("b",))
+    with pytest.raises(SystemExit, match="--from some-ref is one task's"):
+        start_detached(world, monkeypatch, "a", "--target", "b", "--from", "some-ref")
 
 
 @pytest.mark.parametrize("holder, said", [
