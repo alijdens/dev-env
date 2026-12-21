@@ -4468,13 +4468,14 @@ def page_rule(selector):
     raise AssertionError(f"no rule for {selector}")
 
 
-@pytest.mark.parametrize("state, colour", [("merged", "--ok"), ("user", "--warn"), ("closed", "--muted"), ("dropped", "--bad")])
-def test_the_progress_page_colours_each_outcome_in_the_done_table_and_the_graph(state, colour):
+@pytest.mark.parametrize("state, colour, legend", [("merged", "--ok", "merged"), ("user", "--warn", "left to you"),
+                                                   ("closed", "--muted", "closed by you"), ("dropped", "--bad", "ended otherwise")])
+def test_the_progress_page_colours_each_outcome_in_the_done_table_and_the_graph(state, colour, legend):
     # The Done table's cell and the graph's node take their class from the final state; a merge by the user is `merged`.
     assert page_rule(f".{state}") == f"color: var({colour});"
     node = "ended" if state == "dropped" else state
     assert f"stroke: var({colour});" in page_rule(f".node.{node} rect")
-    assert f'<i style="border-color: var({colour})' in cli.UI_PAGE
+    assert re.search(rf'<i style="border-color: var\({colour}\)[^"]*"></i>{legend}<', cli.UI_PAGE)
 
 
 def test_a_task_whose_pr_the_run_took_on_from_an_ended_run_and_left_to_the_user_is_taken_again_once_released(world):
