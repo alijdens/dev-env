@@ -4402,13 +4402,79 @@ def test_a_run_whose_only_pr_is_left_to_the_user_stays_until_they_merge_it_or_ta
     if user == "merges it":
         world.land(1)
         world.clock.t += so.REFRESH_SECONDS + 1
-        assert d.tick() and d.run["finished"]["how"] == "done" and world.final(d) == {"a": "user"}
+        assert d.tick() and d.run["finished"]["how"] == "done" and world.final(d) == {"a": "merged"}
         return
     move_on_main(world, "a", "in-progress", "todo")
     world.runner.behaviours["worker"] = lambda call: "RUNNING"
     world.clock.t += so.REFRESH_SECONDS + 1
     assert not d.tick()
     assert d.run["blocked"] is None and d.run["tasks"]["a"]["agent"]["role"] == "worker"
+
+
+def left_to_user_twice(world):
+    """A run with two PRs left to the user for their review, blocked on them: a's PR #1 and b's PR #2."""
+    world.plan(("a", "--user-review", "check the layout"), ("b", "--user-review", "try the deploy"))
+    return world.until_blocked(world.driver())
+
+
+def done_rows(d):
+    return {r["slug"]: f"{r['state']}: {r['reason']}" for r in d.status()["done"]}
+
+
+def test_a_pr_left_to_the_user_that_main_has_done_reads_as_merged_by_them_with_no_host_call_and_leaves_their_review(world, capsys):
+    d = left_to_user_twice(world)
+    world.land(1)
+    asked = len(world.host_calls("pr-state"))
+    world.clock.t += so.REFRESH_SECONDS + 1
+    d.tick()
+    assert len(world.host_calls("pr-state")) == asked
+    assert world.final(d) == {"a": "merged", "b": "user"}
+    assert done_rows(d) == {"a": "merged: by you (PR #1)", "b": "user: approved; you review this task: try the deploy"}
+    assert d.vcs.rev_parse("refs/heads/a", check=False) is None and d.vcs.rev_parse("refs/heads/b", check=False)
+    d.write_status()
+    cli.print_status(d.store, False)
+    assert "  a\tmerged: by you (PR #1)\n" in capsys.readouterr().out
+    stop(world, d)
+    report = d.store.read_text("report.md")
+    assert "| a | #1 | low | merged: by you (PR #1) |" in report
+    assert "## Left for your review\n- b: try the deploy\n" in report
+
+
+def test_a_pr_left_to_the_user_that_they_closed_reads_as_closed_by_them_once_the_host_is_next_asked(world):
+    d = left_to_user_twice(world)
+    world.fake.close(1)
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + so.USER_PR_CHECK_SECONDS - 1)
+    assert world.final(d) == {"a": "user", "b": "user"}
+    world.tick_until(d, world.clock.t + so.REFRESH_SECONDS + 1)
+    assert world.final(d) == {"a": "closed", "b": "user"}
+    assert done_rows(d)["a"] == "closed: by you (PR #1)"
+    stop(world, d)
+    assert "## Left for your review\n- b: try the deploy\n" in d.store.read_text("report.md")
+
+
+def test_a_pr_still_open_stays_left_to_the_user_and_the_host_is_asked_of_it_once_every_check_interval(world):
+    d = left_to_user_twice(world)
+    # A check comes at the first pass once the interval is over, so each may come a pass late.
+    world.tick_until(d, d.run["tasks"]["a"]["final"]["at"] + 3 * (so.USER_PR_CHECK_SECONDS + so.REFRESH_SECONDS + 1))
+    assert world.host_calls("pr-state").count(["pr-state", "1"]) == 3
+    assert world.final(d) == {"a": "user", "b": "user"}
+
+
+def page_rule(selector):
+    """The declarations of the progress page's CSS rule whose selector list has `selector`."""
+    for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", cli.UI_PAGE.split("<style>")[1].split("</style>")[0]):
+        if selector in [s.strip() for s in selectors.split(",")]:
+            return body.strip()
+    raise AssertionError(f"no rule for {selector}")
+
+
+@pytest.mark.parametrize("state, colour", [("merged", "--ok"), ("user", "--warn"), ("closed", "--muted"), ("dropped", "--bad")])
+def test_the_progress_page_colours_each_outcome_in_the_done_table_and_the_graph(state, colour):
+    # The Done table's cell and the graph's node take their class from the final state; a merge by the user is `merged`.
+    assert page_rule(f".{state}") == f"color: var({colour});"
+    node = "ended" if state == "dropped" else state
+    assert f"stroke: var({colour});" in page_rule(f".node.{node} rect")
+    assert f'<i style="border-color: var({colour})' in cli.UI_PAGE
 
 
 def test_a_task_whose_pr_the_run_took_on_from_an_ended_run_and_left_to_the_user_is_taken_again_once_released(world):
