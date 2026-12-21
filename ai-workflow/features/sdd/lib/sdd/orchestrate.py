@@ -1651,7 +1651,7 @@ class Driver:
         for slug, t in list(self.tasks()):
             self.check_task_on_main(slug, t, changed, rel, new)
         for slug, t in self.run["tasks"].items():
-            if (t["final"] or {}).get("state") == "user" and t["pr"]:
+            if (t["final"] or {}).get("state") in LEFT_TO_USER and t["pr"]:
                 self.follow_left_pr(slug, t)
         for slug, t in self.run["tasks"].items():
             if t["final"] or t["held"]:
@@ -2524,13 +2524,14 @@ class Driver:
 
     def follow_left_pr(self, slug, t):
         """What the user did with a PR the run left to them, which stays out of the run's hands: main having the task done
-        says they merged it, with no host call; whether they closed it is asked of the host, every USER_PR_CHECK_SECONDS."""
+        says they merged it, with no host call, even one they closed first; whether they closed it is asked of the host,
+        every USER_PR_CHECK_SECONDS."""
         final = t["final"]
         if self.list.get(slug, {}).get("state") == "done":
             self.merged_by_user(slug, t)
             return
         now = self.clock()
-        if now - final.get("checked", final["at"]) < USER_PR_CHECK_SECONDS:
+        if final["state"] != "user" or now - final.get("checked", final["at"]) < USER_PR_CHECK_SECONDS:
             return
         final["checked"] = now
         state = quietly(self.hosted, "pr-state", t["pr"], default="", failing=Error).split()[:1]
@@ -2543,7 +2544,7 @@ class Driver:
         """Records the merge as one the run made would be, keeping when the run let the task go, and cleans up as `finalize`
         would have: the branch once its worktree is gone, unless that worktree has changes nobody committed."""
         final = t["final"]
-        t["final"] = {"state": "merged", "by": "user", "reason": f"by you (PR #{t['pr']})", "left": final["reason"], "at": final["at"]}
+        t["final"] = {"state": "merged", "by": "user", "reason": f"by you (PR #{t['pr']})", "left": final.get("left", final["reason"]), "at": final["at"]}
         t["dropped_on"] = None
         if self.vcs.is_dir(t["worktree"]):
             try:
