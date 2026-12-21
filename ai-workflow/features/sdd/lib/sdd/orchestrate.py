@@ -1285,13 +1285,12 @@ class Driver:
     def check_claims(self):
         """A task this run works on with no PR yet that another run here took since (`free_left_claim`, while this run's
         driver wasn't running) is that run's now: it ends here as taken, its worktree left to that run, as `check_locks` does
-        for a PR. Before a PR, no lock says so, only that run's newer record of the task, still in flight: a task this run
-        takes again keeps the `started` of its first pick, so a record another run let go since seems newer, though this run
-        took the task from it."""
+        for a PR. Before a PR, no lock says so, only that run's record of the task from after this pick (`picked_at`: a task
+        this run takes again keeps the `started` of its first pick)."""
         runs = self.runs()
         for slug, t in list(self.tasks()):
             other = None if t["pr"] else newest_record(runs, slug, self.name)
-            if other and not other[2].get("final") and had_since(other[2]) > had_since(t):
+            if other and had_since(other[2]) > t.get("picked_at", had_since(t)):
                 who = f"run {other[0]}" if other[0] else "an unnamed run"
                 self.finalize(slug, "taken", f"{who} took it on while this run's driver wasn't running", keep_worktree=True)
                 self.notice(f"{slug}: {t['final']['reason']}", slug=slug)
@@ -1320,7 +1319,7 @@ class Driver:
         task = {"worktree": wt, "pr": None, "checks": None, "agent": None, "session": None, "attempts": {}, "inbox": [], "for_fix": [],
                 "for_review": [], "disputed": [], "kept_work": [], "held": None, "merge_returns": 0, "approved": False, "queued": False, "merging": None,
                 "final": None, "report": [], "seen_in_progress": False, "owner_ref": None, "started": self.clock(), "agents": [],
-                "held_since": None, "user_seconds": 0, "changed_on_main": {},
+                "held_since": None, "user_seconds": 0, "changed_on_main": {}, "picked_at": self.clock(),
                 "after": sorted(self.list[slug]["after"]) if slug in self.list else None}
         self.run["tasks"][slug] = task
         return task
